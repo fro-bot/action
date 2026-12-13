@@ -240,7 +240,7 @@ async function persistRunState(logger: Logger, span: LifecycleSpan, outcome: Pos
   if (cacheSaved === 'durable' || cacheSaved === 'store-only' || cacheSaved === 'skipped') {
     // durable: the cache write itself already persisted -- nothing left to do.
     // store-only: the database is durable in the object store independently of the cache
-    //   write -- only opencode.db travels through the store (DB_TRANSPORTABLE_BASENAMES),
+    //   write -- only opencode.db travels through the store (DB_V2_TRANSPORTABLE_BASENAMES),
     //   not .git/opencode or the rest of the storage dir the Actions cache carries; those
     //   Actions-cache-only files are simply rebuilt on the next run. The skip here is
     //   justified by that database durability, NOT by an inference that retrying the cache

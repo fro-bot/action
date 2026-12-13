@@ -75,7 +75,7 @@ describe('cleanup + post integration: the object-store boundary is touched at mo
     const storagePath = path.join(openCodeDir, 'storage')
     await fs.mkdir(storagePath, {recursive: true})
     await fs.writeFile(path.join(storagePath, 'session.db'), 'session content')
-    // The single file syncSessionsToStore ever uploads (DB_TRANSPORTABLE_BASENAMES) --
+    // The single file syncSessionsToStore ever uploads (DB_V2_TRANSPORTABLE_BASENAMES) --
     // present and non-empty so the real object-store sync has something to upload.
     await fs.writeFile(path.join(openCodeDir, 'opencode.db'), 'main db content')
 

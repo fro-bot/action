@@ -62,26 +62,21 @@ V2 writes no synthetic run summary (see [Run Summary Writeback](#run-summary-wri
 
 ## Cache Strategy
 
-The data directory (`~/.local/share/opencode/`) is cached using generation-specific, agent- and branch-qualified keys (`src/services/cache/cache-key.ts`):
+The data directory (`~/.local/share/opencode/`) is cached using agent- and branch-qualified keys (`src/services/cache/cache-key.ts`):
 
 ```text
-V1: opencode-storage-{agent}-{repo}-{branch}-{os}
-V2: opencode-v2-storage-{agent}-{repo}-{branch}-{os}
+opencode-v2-storage-{agent}-{repo}-{branch}-{os}
 ```
 
-The repository segment replaces its slash with a dash. Branch-specific restore is preferred, with repository-wide fallback for continuity; branch scoping is not an absolute isolation boundary. The OS component distinguishes cross-platform runners. V1 and V2 prefixes never overlap, so a V1 run cannot accidentally restore a V2 archive.
+The repository segment replaces its slash with a dash. Branch-specific restore is preferred, with repository-wide fallback for continuity; branch scoping is not an absolute isolation boundary. The OS component distinguishes cross-platform runners.
 
-For a V2 run, restore first checks the configured object store's `sessions-v2/` object, then its V1 `sessions/` object. Only after those miss does Actions-cache restore try V2 branch, V1 branch, V2 repository, and V1 repository, in that order. Each cache tier has its own path list and call because Actions cache derives an archive version from those paths. V2 saves only to its own namespace, leaving V1 backups available. Both generations currently name the main database `opencode.db`, but share neither cache prefix nor object-store prefix.
-
-V2 is now the default in cache-key and content-sync helpers, not a choice derived from a saved version string. The main step and post hook always save V2 paths; V1 is requested explicitly only by restore fallback tiers. This retains migration without retaining a V1 execution backend.
+Session history comes only from V2 saves. Restore first checks the configured object store's `sessions-v2/` object. Only after that misses does Actions-cache restore try the V2 branch tier, then the V2 repository tier, one call each with the same path list. Objects under the V1 `sessions/` prefix and cache entries under `opencode-storage-` are never read, listed or deleted, so a repository whose only history is there starts fresh. The main step and post hook always save V2 paths.
 
 `skip-cache: true` (or the legacy `SKIP_CACHE=true`) bypasses session restore and save, including the S3 session object. The Action saves the input in step state so the post hook honors it even if the main step stopped before recording a save result. Logs and run metadata remain eligible under their own rules.
 
 ### V1 history import on a V2 run
 
-The Action's default now selects V2, so an existing V1-only repository reaches this import path without an explicit version override. V2 saves remain isolated from V1 archives, preserving the old namespace for a consumer that pins the previous harness build. The default switch does not change the workspace image's generation or make its fresh per-spawn database part of Action persistence.
-
-Restoring a V1 database into a V2 invocation begins a history import, not a prompt. `src/harness/phases/v1-import-wait.ts` polls `/api/experimental/migration/v1` until it reports completed. Required or running states keep waiting; errors fail immediately. The whole wait is bounded to 300 seconds, reported progress that stalls for 60 seconds fails earlier, and five consecutive unreadable observations fail rather than count as success. No prompt and no session save follow a failed import gate.
+A V1-format `opencode.db` already on disk (for example on a persistent self-hosted runner) is still imported when a V2 invocation starts. The import is a history import, not a prompt. `src/harness/phases/v1-import-wait.ts` polls `/api/experimental/migration/v1` until it reports completed. Required or running states keep waiting; errors fail immediately. The whole wait is bounded to 300 seconds, reported progress that stalls for 60 seconds fails earlier, and five consecutive unreadable observations fail rather than count as success. No prompt and no session save follow a failed import gate.
 
 Before spawning, restored V2 held execution claims are cleared (`held-claims-v2.ts`), preventing a killed invocation's claimed work from automatically resuming. Provider secrets use external key files on ordinary runs and a separate key proxy on isolated runs. Stale `auth.json` is removed so it cannot be imported into the persisted database. These are separate preparation steps: clearing claims is not deleting session history. [[Setup and Configuration]] describes credential and permission gates.
 
@@ -240,7 +235,7 @@ Symbol-level reference for mechanisms that [ARCHITECTURE.md](../../ARCHITECTURE.
 
 A checkpoint is not evidence that a writer stopped: an idle process can write again afterwards. Current release therefore confirms the V2 child process exit (`packages/runtime/src/agent/server-v2.ts`) before saving, and isolated runs additionally confirm namespace and uid teardown. Unconfirmed release declines persistence; the old V1 listening-port shutdown probe is not the current safety boundary.
 
-The write-ahead log itself no longer crosses either transport on save. The transportable-basename constants in `packages/runtime/src/session/version.ts` include only the main database, and `buildCachePathsV2` (`src/services/cache/paths.ts`) is shared by V2 cache restore and save. V1 fallback tiers explicitly use `buildCachePathsV1Sqlite` to match the older archive path hash. The object store's overwrites are not atomic across files, so restore removes downloaded WAL and SHM sidecars before opening a database; an old sidecar must not be paired with a newer main file.
+The write-ahead log itself no longer crosses either transport on save. The transportable-basename constants in `packages/runtime/src/session/version.ts` include only the main database, and `buildCachePathsV2` (`src/services/cache/paths.ts`) is shared by V2 cache restore and save. The object store's overwrites are not atomic across files, so restore removes downloaded WAL and SHM sidecars before opening a database; an old sidecar must not be paired with a newer main file.
 
 `src/services/cache/integrity.ts` (`verifyDatabaseUsable`) closes the gap a hot WAL would otherwise mask: a structurally corrupt database with no pending write-ahead data reports `nothing-to-checkpoint` and would sail through unprobed, later getting re-persisted under a fresh key. It runs only on the restore path (`SELECT count(*) FROM sqlite_master`, a schema-page read, not a full `PRAGMA integrity_check`) and only when `checkpointDatabase` itself reports `nothing-to-checkpoint`.
 
