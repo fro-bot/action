@@ -1,7 +1,7 @@
 /**
  * The V2 execution loop, end to end against a scripted server: session setup, subscribe-before-prompt, text without
  * reasoning, form cancel, permission reject, retry on a stream that never connects, provider-error mapping and the
- * deadline interrupt. The V1 counterparts live in `execution.test.ts` and `execution.stream-connect.test.ts`.
+ * deadline interrupt.
  */
 import type {OpenCodeV2ServerHandle, V2CallError} from '@fro-bot/runtime'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'

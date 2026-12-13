@@ -30,7 +30,7 @@ export const TRACE_RELAY_PATH = '/v1/traces'
 /**
  * The status the relay answers the sender with, and nothing else about the upstream.
  *
- * Chosen against the OTLP HTTP exporter's own rules (`@opentelemetry/otlp-exporter-base` 0.219.0,
+ * Chosen against the OTLP HTTP exporter's own rules (`@opentelemetry/otlp-exporter-base`,
  * `is-export-retryable.js` and `transport/http-transport-utils.js`): a status up to 299 is success; exactly 429, 502,
  * 503 and 504 are retryable, with the exporter's own backoff when no `retry-after` is present; every other status is a
  * final failure. So `delivered` is 200, `retry` is 503, and `dropped` is 422, a final failure the exporter counts as

@@ -245,9 +245,9 @@ describe('runReleaseV2', () => {
     // #then
     expect(mocks.pruneSessionsV2.mock.calls[0]?.[0]).toMatchObject({
       directory: '/workspace',
-      config: {maxSessions: 7},
+      config: {maxSessions: 7, maxAgeDays: 30},
     })
-    expect(mocks.pruneSessionsV2.mock.calls[1]?.[0]).toMatchObject({config: {maxSessions: 50}})
+    expect(mocks.pruneSessionsV2.mock.calls[1]?.[0]).toMatchObject({config: {maxSessions: 50, maxAgeDays: 30}})
   })
 
   it('prunes once the directory is quiet and before the server goes down, and writes nothing into the session (#2029)', async () => {

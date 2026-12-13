@@ -169,12 +169,7 @@ export type {
   V2SessionListInput,
   V2SessionListPage,
 } from './ledger-reconcile-v2.js'
-export {
-  createLedgerReconciler,
-  createSdkLedgerReconcileAdapter,
-  DEFAULT_LEDGER_RECONCILE_INTERVAL_MS,
-  reconcileLedgerOnce,
-} from './ledger-reconcile.js'
+export {createLedgerReconciler, DEFAULT_LEDGER_RECONCILE_INTERVAL_MS, reconcileLedgerOnce} from './ledger-reconcile.js'
 export type {
   CreateLedgerReconcilerOptions,
   LedgerReconcileAdapter,
@@ -257,11 +252,8 @@ export type {
   V2SessionSummary,
   V2ShellSummary,
 } from './remote-client-v2.js'
-export {createRemoteOpenCodeHandle} from './remote-client.js'
 export {buildQuestionFormAnswer, createRemoteQuestionClientV2} from './remote-question-client-v2.js'
 export type {RemoteQuestionClientV2, RemoteQuestionResponseV2} from './remote-question-client-v2.js'
-export {createRemoteQuestionClient} from './remote-question-client.js'
-export type {RemoteQuestionClient, RemoteQuestionResponse} from './remote-question-client.js'
 export {resolveResponseDelivery} from './response-delivery.js'
 export type {CredentialDisposition, ResponseDelivery, ResponseDeliveryDecision} from './response-delivery.js'
 export {
@@ -366,8 +358,6 @@ export type {
   OpenCodeV2Timeouts,
   StartOpenCodeV2ServerOptions,
 } from './server-v2.js'
-export {bootstrapOpenCodeServer} from './server.js'
-export type {OpenCodeServerHandle, ShutdownResult} from './server.js'
 export type {SetupAdapter} from './setup-adapter.js'
 export {reconcileShellsOnce} from './shell-jobs-v2.js'
 export type {ReconcileShellsOptions, ShellApi, ShellReconcileObservation} from './shell-jobs-v2.js'
@@ -482,6 +472,5 @@ export {
   WORKING_LABEL_COLOR,
   WORKING_LABEL_DESCRIPTION,
 } from './types.js'
-export {withScrubbedEnv} from './with-scrubbed-env.js'
 export {buildWorkspaceConfigV2} from './workspace-config-v2.js'
 export type {WorkspaceConfigV2Inputs} from './workspace-config-v2.js'

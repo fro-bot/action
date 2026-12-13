@@ -27,7 +27,7 @@ describe('createPushSender', () => {
   // #then the outcome is accepted with the status code
   it('maps a 2xx response to accepted', async () => {
     vi.doMock('web-push', () => ({
-      default: {sendNotification: vi.fn(async () => ({statusCode: 201, body: '', headers: {}}))},
+      sendNotification: vi.fn(async () => ({statusCode: 201, body: '', headers: {}})),
       WebPushError: class WebPushError extends Error {},
     }))
     const {createPushSender} = await import('./push-sender.js')
@@ -119,11 +119,9 @@ describe('createPushSender', () => {
   // #then the outcome is error and a coarse warning is logged without sensitive detail
   it('maps a thrown generic error to error and coarse-logs it', async () => {
     vi.doMock('web-push', () => ({
-      default: {
-        sendNotification: vi.fn(async () => {
-          throw new Error('network reset')
-        }),
-      },
+      sendNotification: vi.fn(async () => {
+        throw new Error('network reset')
+      }),
       WebPushError: class WebPushError extends Error {},
     }))
     const {createPushSender} = await import('./push-sender.js')
@@ -147,7 +145,7 @@ describe('createPushSender', () => {
       headers: {},
     }))
     vi.doMock('web-push', () => ({
-      default: {sendNotification},
+      sendNotification,
       WebPushError: class WebPushError extends Error {},
     }))
     const {createPushSender} = await import('./push-sender.js')
@@ -201,19 +199,17 @@ describe('createPushSender', () => {
       return {default: {Agent: FakeAgent}}
     })
     vi.doMock('web-push', () => ({
-      default: {
-        sendNotification: vi.fn(async (_sub: unknown, _payload: unknown, options: {readonly agent: FakeAgentLike}) => {
-          return new Promise((resolve, reject) => {
-            options.agent.createConnection({host: 'push.example.com'}, (error: Error | null) => {
-              if (error !== null) {
-                reject(error)
-                return
-              }
-              resolve({statusCode: 201, body: '', headers: {}})
-            })
+      sendNotification: vi.fn(async (_sub: unknown, _payload: unknown, options: {readonly agent: FakeAgentLike}) => {
+        return new Promise((resolve, reject) => {
+          options.agent.createConnection({host: 'push.example.com'}, (error: Error | null) => {
+            if (error !== null) {
+              reject(error)
+              return
+            }
+            resolve({statusCode: 201, body: '', headers: {}})
           })
-        }),
-      },
+        })
+      }),
       WebPushError: class WebPushError extends Error {},
     }))
     const {createPushSender} = await import('./push-sender.js')
@@ -258,19 +254,17 @@ describe('createPushSender', () => {
       return {default: {Agent: FakeAgent}}
     })
     vi.doMock('web-push', () => ({
-      default: {
-        sendNotification: vi.fn(async (_sub: unknown, _payload: unknown, options: {readonly agent: FakeAgentLike}) => {
-          return new Promise((resolve, reject) => {
-            options.agent.createConnection({host: 'push.example.com'}, (error: Error | null) => {
-              if (error !== null) {
-                reject(error)
-                return
-              }
-              resolve({statusCode: 201, body: '', headers: {}})
-            })
+      sendNotification: vi.fn(async (_sub: unknown, _payload: unknown, options: {readonly agent: FakeAgentLike}) => {
+        return new Promise((resolve, reject) => {
+          options.agent.createConnection({host: 'push.example.com'}, (error: Error | null) => {
+            if (error !== null) {
+              reject(error)
+              return
+            }
+            resolve({statusCode: 201, body: '', headers: {}})
           })
-        }),
-      },
+        })
+      }),
       WebPushError: class WebPushError extends Error {},
     }))
     const {createPushSender} = await import('./push-sender.js')
@@ -317,19 +311,17 @@ describe('createPushSender', () => {
       return {default: {Agent: FakeAgent}}
     })
     vi.doMock('web-push', () => ({
-      default: {
-        sendNotification: vi.fn(async (_sub: unknown, _payload: unknown, options: {readonly agent: FakeAgentLike}) => {
-          return new Promise((resolve, reject) => {
-            options.agent.createConnection({host: 'push.example.com'}, (error: Error | null) => {
-              if (error !== null) {
-                reject(error)
-                return
-              }
-              resolve({statusCode: 201, body: '', headers: {}})
-            })
+      sendNotification: vi.fn(async (_sub: unknown, _payload: unknown, options: {readonly agent: FakeAgentLike}) => {
+        return new Promise((resolve, reject) => {
+          options.agent.createConnection({host: 'push.example.com'}, (error: Error | null) => {
+            if (error !== null) {
+              reject(error)
+              return
+            }
+            resolve({statusCode: 201, body: '', headers: {}})
           })
-        }),
-      },
+        })
+      }),
       WebPushError: class WebPushError extends Error {},
     }))
     const {createPushSender} = await import('./push-sender.js')
@@ -382,19 +374,17 @@ describe('createPushSender', () => {
       return {default: {Agent: FakeAgent}}
     })
     vi.doMock('web-push', () => ({
-      default: {
-        sendNotification: vi.fn(async (_sub: unknown, _payload: unknown, options: {readonly agent: FakeAgentLike}) => {
-          return new Promise((resolve, reject) => {
-            options.agent.createConnection({host: 'push.example.com'}, (error: Error | null) => {
-              if (error !== null) {
-                reject(error)
-                return
-              }
-              resolve({statusCode: 201, body: '', headers: {}})
-            })
+      sendNotification: vi.fn(async (_sub: unknown, _payload: unknown, options: {readonly agent: FakeAgentLike}) => {
+        return new Promise((resolve, reject) => {
+          options.agent.createConnection({host: 'push.example.com'}, (error: Error | null) => {
+            if (error !== null) {
+              reject(error)
+              return
+            }
+            resolve({statusCode: 201, body: '', headers: {}})
           })
-        }),
-      },
+        })
+      }),
       WebPushError: class WebPushError extends Error {},
     }))
     const {createPushSender} = await import('./push-sender.js')
@@ -442,19 +432,17 @@ describe('createPushSender', () => {
       return {default: {Agent: FakeAgent}}
     })
     vi.doMock('web-push', () => ({
-      default: {
-        sendNotification: vi.fn(async (_sub: unknown, _payload: unknown, options: {readonly agent: FakeAgentLike}) => {
-          return new Promise((resolve, reject) => {
-            options.agent.createConnection({host: 'push.example.com'}, (error: Error | null) => {
-              if (error !== null) {
-                reject(error)
-                return
-              }
-              resolve({statusCode: 201, body: '', headers: {}})
-            })
+      sendNotification: vi.fn(async (_sub: unknown, _payload: unknown, options: {readonly agent: FakeAgentLike}) => {
+        return new Promise((resolve, reject) => {
+          options.agent.createConnection({host: 'push.example.com'}, (error: Error | null) => {
+            if (error !== null) {
+              reject(error)
+              return
+            }
+            resolve({statusCode: 201, body: '', headers: {}})
           })
-        }),
-      },
+        })
+      }),
       WebPushError: class WebPushError extends Error {},
     }))
     const {createPushSender} = await import('./push-sender.js')
@@ -482,11 +470,9 @@ function buildFakeModule(statusCode: number) {
   }
   return {
     createFakeWebPushModule: {
-      default: {
-        sendNotification: vi.fn(async () => {
-          throw new FakeWebPushError(statusCode)
-        }),
-      },
+      sendNotification: vi.fn(async () => {
+        throw new FakeWebPushError(statusCode)
+      }),
       WebPushError: FakeWebPushError,
     },
   }

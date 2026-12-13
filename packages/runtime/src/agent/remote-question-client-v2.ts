@@ -10,8 +10,7 @@ import type {RemoteOpenCodeV2Client, V2CallError, V2FormValue} from './remote-cl
  * as "unanswered". A reply is `POST /api/session/:id/form/:formID/reply`; a cancel is `DELETE` on the same form. A
  * cancel without a message dismisses the question and ends the asking step, which is what a V1 reject did.
  *
- * This is the V2 sibling of `remote-question-client.ts`. The answer mapping lives here because the Action will need
- * the same one.
+ * Only the gateway uses this client. The Action denies `question` and cancels any form itself (`cancelFormV2`).
  */
 
 /** The outcome of a reply or cancel. `error` is a call-error kind, never response text. */

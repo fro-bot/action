@@ -1,22 +1,11 @@
 import type {TriggerContext} from '../agent/types.js'
-import type {Logger} from '../shared/logger.js'
-import type {SessionClient} from './backend.js'
-import type {SessionInfo} from './types.js'
 import {createHash} from 'node:crypto'
-import * as path from 'node:path'
-import {toErrorMessage} from '../shared/errors.js'
-import {listSessionsForProject} from './storage.js'
 
 export interface LogicalSessionKey {
   readonly key: string
   readonly entityType: 'discussion' | 'dispatch' | 'issue' | 'pr' | 'schedule'
   readonly entityId: string
 }
-
-export type SessionResolution =
-  | {readonly status: 'found'; readonly session: SessionInfo}
-  | {readonly status: 'not-found'}
-  | {readonly status: 'error'; readonly error: string}
 
 function buildEntityKey(entityType: LogicalSessionKey['entityType'], entityId: string): LogicalSessionKey {
   return {
@@ -122,61 +111,4 @@ export function buildLogicalKey(context: TriggerContext, invocationIdentity: str
 
 export function buildSessionTitle(key: LogicalSessionKey): string {
   return `fro-bot: ${key.key}`
-}
-
-export function findSessionByTitle(sessions: readonly SessionInfo[], title: string): SessionInfo | null {
-  const matchingSessions = sessions.filter(session => session.title === title)
-  if (matchingSessions.length === 0) {
-    return null
-  }
-
-  return matchingSessions.reduce((latest, current) => (current.time.updated > latest.time.updated ? current : latest))
-}
-
-function normalizeWorkspacePath(workspacePath: string): string {
-  const resolved = path.resolve(workspacePath)
-  if (resolved.endsWith(path.sep) && resolved.length > 1) {
-    return resolved.slice(0, -1)
-  }
-  return resolved
-}
-
-export async function resolveSessionForLogicalKey(
-  client: SessionClient,
-  workspacePath: string,
-  key: LogicalSessionKey,
-  logger: Logger,
-): Promise<SessionResolution> {
-  try {
-    const sessions = await listSessionsForProject(client, workspacePath, logger)
-    const title = buildSessionTitle(key)
-    const normalizedWorkspacePath = normalizeWorkspacePath(workspacePath)
-    const matchingWorkspaceSessions = sessions.filter(
-      session => normalizeWorkspacePath(session.directory) === normalizedWorkspacePath,
-    )
-    const eligibleWorkspaceSessions = matchingWorkspaceSessions.filter(
-      session => session.time.archived == null && session.time.compacting == null,
-    )
-    const matchedSession = findSessionByTitle(eligibleWorkspaceSessions, title)
-
-    if (matchedSession == null) {
-      const eligibleSessions = sessions.filter(
-        session => session.time.archived == null && session.time.compacting == null,
-      )
-      const staleDirectoryMatch = findSessionByTitle(eligibleSessions, title)
-      if (staleDirectoryMatch != null) {
-        logger.warning('Session continuity: matching session has different workspace directory, ignoring', {
-          sessionId: staleDirectoryMatch.id,
-          sessionDirectory: staleDirectoryMatch.directory,
-          workspacePath,
-        })
-      }
-      return {status: 'not-found'}
-    }
-
-    return {status: 'found', session: matchedSession}
-  } catch (error: unknown) {
-    const message = toErrorMessage(error)
-    return {status: 'error', error: message}
-  }
 }

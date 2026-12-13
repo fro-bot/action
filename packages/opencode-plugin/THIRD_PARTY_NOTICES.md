@@ -4,12 +4,12 @@
 
 | Package                               | Version | Licence    | Source                                             |
 | ------------------------------------- | ------- | ---------- | -------------------------------------------------- |
-| `@opentelemetry/api`                  | 1.9.0   | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
-| `@opentelemetry/core`                 | 2.8.0   | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
-| `@opentelemetry/otlp-exporter-base`   | 0.219.0 | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
-| `@opentelemetry/otlp-transformer`     | 0.219.0 | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
-| `@opentelemetry/resources`            | 2.8.0   | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
-| `@opentelemetry/sdk-trace-base`       | 2.8.0   | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
+| `@opentelemetry/api`                  | 1.10.0  | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
+| `@opentelemetry/core`                 | 3.1.2   | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
+| `@opentelemetry/otlp-exporter-base`   | 0.302.0 | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
+| `@opentelemetry/otlp-transformer`     | 0.302.0 | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
+| `@opentelemetry/resources`            | 3.1.2   | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
+| `@opentelemetry/sdk-trace`            | 3.1.2   | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
 | `@opentelemetry/semantic-conventions` | 1.43.0  | Apache-2.0 | https://github.com/open-telemetry/opentelemetry-js |
 | `@bfra.me/es`                         | 0.1.0   | MIT        | https://github.com/bfra-me/works (`packages/es`)   |
 

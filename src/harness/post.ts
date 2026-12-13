@@ -267,7 +267,7 @@ async function persistRunState(logger: Logger, span: LifecycleSpan, outcome: Pos
     // subagent ownership, unconfirmed OpenCode server quiescence, or a failed coordination
     // lease renewal -- see runCleanup, src/harness/phases/cleanup.ts). This post hook must
     // honor that decline rather than override it: it runs with strictly LESS information
-    // than cleanup had -- no OpenCodeServerHandle, no ownership ledger, no lease -- so it
+    // than cleanup had -- no OpenCodeV2ServerHandle, no ownership ledger, no lease -- so it
     // cannot be more confident that persisting now is safe than the step that just declined.
     // A process-boundary argument does not rescue a blind retry here: a failed lease
     // renewal means another Action run (e.g. a retried run) may hold
@@ -329,7 +329,7 @@ async function persistRunState(logger: Logger, span: LifecycleSpan, outcome: Pos
       decide(span, outcome, 'retry-save', {outcome: 'failed', reason: 'save-failed'})
       try {
         // No shutdown()/quiescence wait happens here, unlike cleanup.ts. There is no
-        // OpenCodeServerHandle in this process at all -- runPost is the Action's separate
+        // OpenCodeV2ServerHandle in this process at all -- runPost is the Action's separate
         // `post:` step, invoked by the runner as a fresh process well after the main step
         // (and everything it spawned, including the OpenCode child cleanup.ts shut down)
         // has already exited.

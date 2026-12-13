@@ -1,4 +1,4 @@
-/** V2 sibling of `storage-message-mappers.ts`: flatten V2 session messages (user, synthetic, assistant, compaction). */
+/** Flatten V2 session messages (user, synthetic, assistant, compaction). */
 
 import type {MessageV2, PartV2, TodoItemV2} from './types-v2.js'
 

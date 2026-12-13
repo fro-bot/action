@@ -9,9 +9,8 @@ import {isShellStatus} from './shell-notice.js'
 /**
  * Client for an OpenCode V2 (v2.2.0) server reached through a proxy that injects the server's own credentials.
  *
- * This is the V2 sibling of `remote-client.ts`. The gateway does not spawn the server: it holds a bearer token for the
- * workspace proxy and sends it on every request. There is no SDK here. The V2 server speaks `/api/*` over plain HTTP,
- * so each call is one `fetch` against a route in `packages/protocol/src/groups/{session,permission,event}.ts` at
+ * The gateway does not spawn the server: it holds a bearer token for the workspace proxy and sends it on every
+ * request. There is no SDK here. The V2 server speaks `/api/*` over plain HTTP, so each call is one `fetch` against a route in `packages/protocol/src/groups/{session,permission,event}.ts` at
  * `anomalyco/opencode@v2.2.0`:
  *
  * - `POST /api/session` creates a session (`location` in the body).

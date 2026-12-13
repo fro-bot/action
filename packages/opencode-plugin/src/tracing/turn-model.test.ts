@@ -1396,7 +1396,7 @@ describe('turn model on constructed orderings', () => {
     expect(tools(records)[0]?.gaps).toEqual(expect.arrayContaining(['call-event', 'input']))
   })
 
-  it('cleanup with spans open closes them as interrupted and leaves no state', () => {
+  it('cleanup with spans open closes them as unknown and leaves no state', () => {
     // #given a turn cut off mid-request and mid-tool, and a buffered child
     const s = script()
     s.prompt('a', 'm1')
@@ -1413,12 +1413,12 @@ describe('turn model on constructed orderings', () => {
     // #when flushed
     const {records, model} = replay(s.out)
 
-    // #then every span closed (interrupted and incomplete), the buffered child got a trace, and no state remains
-    for (const root of roots(records)) expect(root).toMatchObject({status: 'interrupted'})
+    // #then every span closed (unknown, incomplete and shutdown), the buffered child got a trace, and no state remains
+    for (const root of roots(records)) expect(root).toMatchObject({status: 'unknown'})
     expect(
       records
         .filter(record => record.kind !== 'invoke_agent')
-        .every(record => record.marks.includes('incomplete') || record.status === 'interrupted'),
+        .every(record => record.marks.includes('incomplete') && record.status === 'unknown'),
     ).toBe(true)
     expect(
       roots(records)
@@ -1432,6 +1432,239 @@ describe('turn model on constructed orderings', () => {
       bufferedBytes: 0,
       tombstones: 0,
       unresolvedDispatches: 0,
+    })
+  })
+
+  /** A parent that dispatched `kid` and ended ok, with the child's request still open: the trace waits on the child. */
+  const runningChild = () => {
+    const s = script()
+    s.prompt('p', 'mp')
+    s.enqueued('p', 'mp', 'user')
+    s.started('p')
+    s.delivered('p', 'mp')
+    s.request('p')
+    s.stepStarted('p', 'sp')
+    s.toolBefore('p', 'c1', 'subagent')
+    s.toolAfter('p', 'c1', 'subagent', 'kid')
+    s.toolEnded('p', 'c1', {childSessionId: 'kid'})
+    s.stepEnded('p', 'sp')
+    s.ended('p')
+    s.created('kid', 'p')
+    s.prompt('kid', 'mk')
+    s.enqueued('kid', 'mk', 'user')
+    s.started('kid')
+    s.delivered('kid', 'mk')
+    s.request('kid')
+    return s
+  }
+
+  describe('a root closed by the inactivity sweep', () => {
+    const past = (s: ReturnType<typeof script>) => [
+      ...s.out,
+      {kind: 'tick' as const, at: lastAt(s.out) + DEFAULT_LIMITS.rootInactivityMs + 1},
+    ]
+
+    it('keeps the parent ok when its execution ended and only a child is still running, and ends the child unknown', () => {
+      // #given a parent whose execution succeeded, and a child whose execution never ended, with a request and a tool open
+      const s = runningChild()
+      s.toolBefore('kid', 'c9', 'read')
+
+      // #when the inactivity bound passes
+      const {records} = replay(past(s), {flush: false})
+
+      // #then the root keeps its outcome, incomplete only
+      const [root] = roots(records)
+      expect(root).toMatchObject({status: 'ok'})
+      expect(root?.marks).toContain('incomplete')
+      expect(root?.marks).not.toContain('inactive')
+
+      // #and the child invoke and its open spans end unknown, incomplete and inactive
+      const child = invokes(records).find(record => record.role === 'child')
+      const open = [
+        child,
+        ...chats(records).filter(chat => chat.sessionId === 'kid'),
+        ...tools(records).filter(tool => tool.callId === 'c9'),
+      ]
+      expect(open).toHaveLength(3)
+      for (const span of open) {
+        expect(span?.status).toBe('unknown')
+        expect(span?.error).toBeUndefined()
+        expect(span?.marks).toEqual(expect.arrayContaining(['incomplete', 'inactive']))
+      }
+
+      // #and nothing is interrupted
+      expect(records.some(record => record.status === 'interrupted')).toBe(false)
+    })
+
+    it('ends unknown, incomplete and inactive when its execution never ended, with its open spans unknown too', () => {
+      // #given a turn that went quiet mid-execution: a tool call (a pending question) and a request still open, no execution.ended
+      const s = script()
+      s.prompt('a', 'm1')
+      s.enqueued('a', 'm1', 'user')
+      s.started('a')
+      s.delivered('a', 'm1')
+      s.request('a')
+      s.stepStarted('a', 's1')
+      s.toolBefore('a', 'q1', 'question')
+
+      // #when the inactivity bound passes
+      const {records, model} = replay(past(s), {flush: false})
+
+      // #then the root, its request and its tool end unknown, never ok, with no error, marked incomplete and inactive
+      const swept = [...roots(records), ...chats(records), ...tools(records)]
+      expect(swept).toHaveLength(3)
+      for (const span of swept) {
+        expect(span.status).toBe('unknown')
+        expect(span.error).toBeUndefined()
+        expect(span.marks).toEqual(expect.arrayContaining(['incomplete', 'inactive']))
+        expect(span.marks).not.toContain('shutdown')
+      }
+      expect(tools(records)[0]?.outcome).toBe('unknown')
+      expect(model.stats().openTraces).toBe(0)
+    })
+
+    it('keeps ok when its execution had already ended and only a report is outstanding', () => {
+      // #given a dispatch whose execution ended and whose child never reports
+      const {s} = quietDispatch()
+
+      // #when the inactivity bound passes
+      const {records} = replay(past(s), {flush: false})
+
+      // #then the swept root keeps its outcome and is marked incomplete only
+      expect(roots(records)[0]).toMatchObject({status: 'ok'})
+      expect(roots(records)[0]?.marks).toContain('incomplete')
+      expect(roots(records)[0]?.marks).not.toContain('inactive')
+    })
+
+    it('keeps a root that execution.interrupted ended interrupted', () => {
+      // #given an interrupted turn, then the bound passes
+      const s = script()
+      s.prompt('a', 'm1')
+      s.enqueued('a', 'm1', 'user')
+      s.started('a')
+      s.delivered('a', 'm1')
+      s.request('a')
+      s.ended('a', 'interrupted')
+
+      // #when
+      const {records} = replay(past(s), {flush: false})
+
+      // #then the sweep has nothing to close and the abort stands
+      expect(roots(records)).toHaveLength(1)
+      expect(roots(records)[0]).toMatchObject({status: 'interrupted'})
+      expect(roots(records)[0]?.marks).not.toContain('inactive')
+    })
+  })
+
+  describe('spans still open at flush', () => {
+    it('ends an open root and its open children unknown, incomplete and shutdown, with no error', () => {
+      // #given a root waiting on a running child, a child request still open, and a tool call still running in the child
+      const s = runningChild()
+      s.toolBefore('kid', 'c9', 'read')
+
+      // #when the recorder flushes
+      const {records} = replay(s.out)
+
+      // #then the open root, the child invoke, the child's request and its tool all end unknown, marked incomplete and shutdown
+      const open = [
+        ...roots(records),
+        ...invokes(records).filter(record => record.role === 'child'),
+        ...chats(records).filter(chat => chat.sessionId === 'kid'),
+        ...tools(records).filter(tool => tool.callId === 'c9'),
+      ]
+      expect(open).toHaveLength(4)
+      for (const span of open) {
+        expect(span.status).toBe('unknown')
+        expect(span.error).toBeUndefined()
+        expect(span.marks).toEqual(expect.arrayContaining(['incomplete', 'shutdown']))
+      }
+      expect(tools(records).find(tool => tool.callId === 'c9')?.outcome).toBe('unknown')
+      expect(records.some(record => record.status === 'interrupted')).toBe(false)
+    })
+
+    it('keeps a root that execution.interrupted ended interrupted, with no shutdown mark', () => {
+      // #given a turn whose execution was interrupted while a tool and a request were open
+      const s = script()
+      s.prompt('a', 'm1')
+      s.enqueued('a', 'm1', 'user')
+      s.started('a')
+      s.delivered('a', 'm1')
+      s.request('a')
+      s.stepStarted('a', 's1')
+      s.toolBefore('a', 'c1', 'read')
+      s.ended('a', 'interrupted')
+
+      // #when the recorder flushes afterwards
+      const afterEnd = replay(s.out, {flush: false})
+      const {records} = replay(s.out)
+
+      // #then flushing adds nothing and changes nothing: the root is interrupted by the abort, not by the shutdown
+      expect(records).toEqual(afterEnd.records)
+      expect(roots(records)[0]).toMatchObject({status: 'interrupted', error: {type: 'interrupted'}})
+      expect(records.some(record => record.marks.includes('shutdown'))).toBe(false)
+    })
+
+    it('keeps a child that execution.interrupted ended interrupted while the open root ends unknown', () => {
+      // #given a running child whose execution was interrupted, under a root that is still open
+      const s = runningChild()
+      s.ended('kid', 'interrupted')
+
+      // #when the recorder flushes
+      const {records} = replay(s.out)
+
+      // #then the child is interrupted by its abort and the root, which saw none, is unknown
+      expect(invokes(records).find(record => record.role === 'child')).toMatchObject({
+        status: 'interrupted',
+        error: {type: 'interrupted'},
+      })
+      expect(invokes(records).find(record => record.role === 'child')?.marks).not.toContain('shutdown')
+      expect(roots(records)[0]).toMatchObject({status: 'unknown'})
+      expect(roots(records)[0]?.marks).toEqual(expect.arrayContaining(['incomplete', 'shutdown']))
+    })
+
+    it('leaves spans that already settled as they were', () => {
+      // #given a root with a finished tool, a failed tool, a finished request and a failed child, then one open tool
+      const s = script()
+      s.prompt('p', 'mp')
+      s.enqueued('p', 'mp', 'user')
+      s.started('p')
+      s.delivered('p', 'mp')
+      s.request('p')
+      s.stepStarted('p', 'sp')
+      s.text('p', 'sp', 'done')
+      s.toolBefore('p', 'ok', 'read')
+      s.toolAfter('p', 'ok', 'read')
+      s.toolEnded('p', 'ok')
+      s.toolBefore('p', 'bad', 'read')
+      s.toolEnded('p', 'bad', {succeeded: false, errorType: 'tool.execution', message: 'nope'})
+      s.toolBefore('p', 'c1', 'subagent')
+      s.toolAfter('p', 'c1', 'subagent', 'kid')
+      s.stepEnded('p', 'sp')
+      s.created('kid', 'p')
+      s.prompt('kid', 'mk')
+      s.enqueued('kid', 'mk', 'user')
+      s.started('kid')
+      s.delivered('kid', 'mk')
+      s.request('kid')
+      s.ended('kid', 'failed')
+      s.toolBefore('p', 'open', 'read')
+      const before = replay(s.out, {flush: false}).records
+
+      // #when the recorder flushes
+      const {records} = replay(s.out)
+      const flushed = records.slice(before.length)
+
+      // #then every span that had closed is the same record, and every span flush adds was open and ends unknown
+      expect(records.slice(0, before.length)).toEqual(before)
+      expect(before.map(record => record.status)).toEqual(expect.arrayContaining(['ok', 'error']))
+      expect(flushed.length).toBeGreaterThan(0)
+      expect(flushed.every(record => record.status === 'unknown')).toBe(true)
+      const settled = new Set(before.map(record => record.spanId))
+      expect(flushed.some(record => settled.has(record.spanId))).toBe(false)
+      expect(tools(records).find(tool => tool.callId === 'open')).toMatchObject({status: 'unknown'})
+      expect(tools(records).find(tool => tool.callId === 'ok')).toMatchObject({status: 'ok', outcome: 'success'})
+      expect(tools(records).find(tool => tool.callId === 'bad')).toMatchObject({status: 'error', outcome: 'error'})
+      expect(invokes(records).find(record => record.role === 'child')).toMatchObject({status: 'error'})
     })
   })
 
@@ -1655,7 +1888,7 @@ describe('the tool span lifecycle comes from session tool events', () => {
     expect(tools(records).map(span => span.outcome)).toEqual(['interrupted', 'rejected'])
   })
 
-  it('closes a call with an open span at cleanup as interrupted, whether a hook ever fired or not', () => {
+  it('closes a call with an open span at cleanup as unknown, whether a hook ever fired or not', () => {
     // #given one call with a hook and one with events only, both unfinished
     const s = openTurn()
     s.toolBefore('a', 'c1')
@@ -1665,11 +1898,12 @@ describe('the tool span lifecycle comes from session tool events', () => {
     // #when cleanup runs
     const {records} = replay(s.out)
 
-    // #then both closed as interrupted, incomplete
-    expect(tools(records).map(span => [span.outcome, span.marks])).toEqual([
-      ['interrupted', ['incomplete']],
-      ['interrupted', ['incomplete']],
+    // #then both closed as unknown, incomplete and shutdown, and neither is an error
+    expect(tools(records).map(span => [span.outcome, span.status, span.marks])).toEqual([
+      ['unknown', 'unknown', ['incomplete', 'shutdown']],
+      ['unknown', 'unknown', ['incomplete', 'shutdown']],
     ])
+    expect(tools(records).map(span => span.error)).toEqual([undefined, undefined])
   })
 
   it('a code-execution call is one span: no nested call is published in this release', () => {

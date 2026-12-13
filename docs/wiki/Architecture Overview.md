@@ -59,9 +59,8 @@ sources:
   - packages/gateway/src/approvals/coordinator.ts
   - packages/gateway/src/approvals/request-gate.ts
   - packages/gateway/src/approvals/question-registry.ts
-  - packages/runtime/src/agent/remote-client.ts
+  - packages/runtime/src/agent/remote-client-v2.ts
   - packages/runtime/src/agent/filter-env.ts
-  - packages/runtime/src/agent/with-scrubbed-env.ts
   - packages/runtime/src/agent/error-format/types.ts
   - src/features/triggers/skip-conditions-pr.ts
   - src/features/delegated/brokered-push.ts
@@ -198,11 +197,11 @@ Cancellation normally goes straight to process take-back. When tracing is active
 
 The runtime package exports five module groups:
 
-**Agent** (`agent/`) — Prompt construction, output-mode and response-delivery resolution, server bootstrapping, and reference file management (see [[Prompt Architecture]]). The runtime supplies the _primitives_ an execution needs; it no longer owns an execution orchestrator. A `refactor(agent)` pass (commit `f5b8d69`) collapsed a previously duplicated execution stack — the runtime once exported its own `executeOpenCode`, retry, and prompt-sender modules that ran in parallel with the action layer's — down to a single owning implementation in `src/features/agent/`. That layer now drives the SDK session, retry policy, and continuation prompt itself, calling the runtime for the lower-level pieces below; the retry backoff constants live beside the retry logic that consumes them rather than being declared in two places. Spawns of the OpenCode child are wrapped in a deny-by-default environment filter (`filter-env.ts` / `with-scrubbed-env.ts`) so credential-shaped variables never reach the agent process (see [[Setup and Configuration]]). Error classification lives in a dedicated `error-format/` submodule that canonically owns the `ErrorType` union and `ErrorInfo` shape (re-exported from `types.ts` for callers), so the action and gateway share failure formatting (see [[Execution Lifecycle]]). Quota exhaustion, provider authentication failures, and unresolvable models stop Action retries; classifiers project structured markers or validated identifiers into trusted diagnostics rather than echoing raw provider text. Also provides `remote-client.ts`, which wraps a remote OpenCode server as an `OpenCodeServerHandle` so the gateway can execute runs without owning the server process.
+**Agent** (`agent/`) — Prompt construction, output-mode and response-delivery resolution, server bootstrapping, and reference file management (see [[Prompt Architecture]]). The runtime supplies the _primitives_ an execution needs; it no longer owns an execution orchestrator. A `refactor(agent)` pass (commit `f5b8d69`) collapsed a previously duplicated execution stack — the runtime once exported its own `executeOpenCode`, retry, and prompt-sender modules that ran in parallel with the action layer's — down to a single owning implementation in `src/features/agent/`. That layer drives the V2 session and its pre-send retry policy itself, calling the runtime for the lower-level pieces below; a turn that fails after the prompt is sent ends the run, so there is no continuation prompt. The retry backoff constants live beside the retry logic that consumes them rather than being declared in two places. Spawns of the OpenCode child are wrapped in a deny-by-default environment filter (`filter-env.ts`, applied when `server-v2.ts` builds the child's environment) so credential-shaped variables never reach the agent process (see [[Setup and Configuration]]). Error classification lives in a dedicated `error-format/` submodule that canonically owns the `ErrorType` union and `ErrorInfo` shape (re-exported from `types.ts` for callers), so the action and gateway share failure formatting (see [[Execution Lifecycle]]). Quota exhaustion, provider authentication failures, and unresolvable models stop Action retries; classifiers project structured markers or validated identifiers into trusted diagnostics rather than echoing raw provider text. Also provides `remote-client-v2.ts`, which wraps a remote OpenCode V2 server so the gateway can execute runs without owning the server process.
 
 **Ownership** (`agent/ownership-ledger.ts`, `agent/ledger-reconcile.ts`) — A per-invocation, three-state ledger tracking background subagent executions the run owns, plus the reconciler that settles entries whose completion event the SSE stream never delivered. Both surfaces share it: the Action drains against it before publishing or persisting, and the gateway holds its concurrency slot against it. It is keyed on the child session id rather than the dispatch job id, because upstream reuses job ids and a job-keyed entry could be settled by a notification for a different execution. See [[Background Subagents and Ownership]].
 
-**Session** (`session/`) — SDK-backed session storage, search, pruning, writeback, and mapper layers (see [[Session Persistence]]).
+**Session** (`session/`) — V2 session reads, search, and mappers over a structural `SessionClientV2`, plus logical-key and database-version helpers (see [[Session Persistence]]). Pruning and logical-key resolution run in the Action's `prune-v2.ts` and `session-v2.ts`; V2 writes no run summary.
 
 **Object Store** (`object-store/`) — S3-compatible persistence: adapter, key builder, content sync, and endpoint/key validation (see [[Session Persistence]]).
 
@@ -254,7 +253,7 @@ The full, unabridged symbol rows for entries that [ARCHITECTURE.md](../../ARCHIT
 | `startActionOpenCodeV2` | Function | `src/harness/phases/v2-server.ts` | Start and verify the Action's V2 server |
 | `createOwnershipLedger` | Function | `packages/runtime/src/agent/ownership-ledger.ts` | In-memory 3-state (outstanding/settled/unknown) ledger for background subagent executions, keyed by child session id |
 | `reconcileLedgerOnce` / `createLedgerReconciler` | Function | `packages/runtime/src/agent/ledger-reconcile.ts` | Settles tracked ledger entries whose settlement event the SSE stream never delivered, against `children()`/`liveSessionIds()` (both scoped to the run's directory); never adopts an untracked session |
-| `createRemoteQuestionClient` | Function | `packages/runtime/src/agent/remote-question-client.ts` | Narrow v2-SDK client over OpenCode's `question` reply/reject endpoints (the v1 client does not expose them); every call carries the workspace `directory` |
+| `createRemoteQuestionClientV2` | Function | `packages/runtime/src/agent/remote-question-client-v2.ts` | Narrow client over OpenCode V2's `question` form reply and cancel routes |
 | `DEFAULT_OPENCODE_VERSION` | Constant | `packages/runtime/src/shared/constants.ts` | Stock OpenCode V2 pin, derived from `opencode-v2-pin.json` (Action default) |
 
 ### `packages/gateway/`

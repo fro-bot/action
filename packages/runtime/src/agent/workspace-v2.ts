@@ -1,6 +1,6 @@
 /**
  * The OpenCode V2 pieces the workspace agent runs on, published as the `@fro-bot/runtime/workspace-v2` subpath so the
- * agent skips the full barrel (and with it the V1 SDK).
+ * agent skips the full barrel.
  */
 
 export {

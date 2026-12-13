@@ -314,7 +314,7 @@ describe('the sender-facing contract', () => {
   })
 
   it('answers with three distinct statuses, so the exporter can tell retry from final', () => {
-    // The OTLP HTTP exporter (otlp-exporter-base 0.219.0, is-export-retryable.js) treats exactly 429, 502, 503 and 504
+    // The OTLP HTTP exporter (otlp-exporter-base, is-export-retryable.js) treats exactly 429, 502, 503 and 504
     // as retryable and any other status above 299 as final. Delivered must be 2xx, retry must be one of the four, and
     // dropped must be a final status that is neither 2xx nor retryable.
     const retryable = new Set([429, 502, 503, 504])

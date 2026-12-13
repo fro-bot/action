@@ -21,6 +21,8 @@ export interface FixtureConfig {
   readonly silent?: boolean
   /** Exit with this code before printing anything. */
   readonly exitBeforeListen?: number
+  /** Lines written to stderr first, before anything else. */
+  readonly stderrLines?: readonly string[]
   /** Advertise this port instead of the real one. */
   readonly advertisePort?: number
   /** `/api/agent` answers 503 until this long after listening. Default 0. */
@@ -56,6 +58,8 @@ export interface FixtureRecord {
   readonly argv: readonly string[]
   readonly env: Readonly<Record<string, string | undefined>>
   readonly pid: number
+  /** Whether the child's stderr was `/dev/null` (the spawn's 'ignore') rather than a pipe. */
+  readonly stderrIgnored: boolean
 }
 
 export interface Fixture {
@@ -76,7 +80,8 @@ const log = line => fs.appendFileSync(cfg.logPath, line + '\n')
 const args = process.argv.slice(2)
 const port = Number(args[args.indexOf('--port') + 1])
 const password = process.env.OPENCODE_PASSWORD
-fs.writeFileSync(cfg.recordPath, JSON.stringify({argv: args, env: {...process.env}, pid: process.pid}))
+fs.writeFileSync(cfg.recordPath, JSON.stringify({argv: args, env: {...process.env}, pid: process.pid, stderrIgnored: fs.fstatSync(2).isCharacterDevice()}))
+for (const line of cfg.stderrLines ?? []) fs.writeSync(2, line + '\n')
 // Upstream --stdio deletes the credential from its own environment so tools never inherit it.
 delete process.env.OPENCODE_PASSWORD
 

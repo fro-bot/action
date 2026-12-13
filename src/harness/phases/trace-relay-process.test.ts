@@ -198,12 +198,23 @@ describe('trace-relay-process', () => {
       await relay.stop()
     })
 
-    it('keeps the credential out of the child argv and environment, which is empty', async () => {
+    it('keeps the credential out of the child argv and environment, which is empty without proxy settings', async () => {
       // #given a parent environment that holds a canary
       process.env.TRACE_RELAY_PARENT_CANARY = 'parent-canary-value'
       cleanups.push(async () => {
         delete process.env.TRACE_RELAY_PARENT_CANARY
       })
+      // no proxy setting or CA bundle in the parent either, so the child's environment must be empty
+      for (const name of [
+        'HTTP_PROXY',
+        'HTTPS_PROXY',
+        'NO_PROXY',
+        'http_proxy',
+        'https_proxy',
+        'no_proxy',
+        'NODE_EXTRA_CA_CERTS',
+      ])
+        vi.stubEnv(name, '')
       const {started} = await startWith(realLauncher())
       const relay = unwrapOk(started)
       trackedPids.push(relay.pid)
@@ -769,6 +780,44 @@ describe('trace-relay-process', () => {
       // the relay's own numbers could be short of what the plugin tried to send, so none are offered
       expect(stopped).toEqual({outcome: 'stopped', counts: 'incomplete'})
       expect(loggedAt(logger, 'info').at(-1)).toEqual(['Trace relay stopped', {countIncomplete: true}])
+    })
+
+    it('gives the child only the proxy settings and NODE_EXTRA_CA_CERTS that are set, and nothing else of the Action’s environment', async () => {
+      // #given a child that records its whole environment, and an Action environment with proxy settings beside secrets
+      const envFile = path.join(dir, 'env.json')
+      const launcher = await fakeChild(
+        String.raw`import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(envFile)}, JSON.stringify(process.env)); process.stdout.write('{"ready":true,"port":4321}\n'); process.stdin.resume(); setInterval(() => {}, 1000)`,
+      )
+      const timeouts = {readyMs: 3000, exitGraceMs: 200, killConfirmMs: 2000}
+      const run = async (env: NodeJS.ProcessEnv): Promise<Record<string, string>> => {
+        const {started} = await startWith(launcher, {timeouts, env})
+        await unwrapOk(started).stop()
+        const seen = JSON.parse(await fs.readFile(envFile, 'utf8')) as Record<string, string>
+        // macOS adds this one to every process it starts; it is not the Action's.
+        delete seen.__CF_USER_TEXT_ENCODING
+        return seen
+      }
+
+      // #when it starts with proxy settings (one empty), a token, a path and an unrelated name
+      const withProxy = await run({
+        HTTPS_PROXY: 'http://proxy.example:8080',
+        no_proxy: '.corp.example',
+        NODE_EXTRA_CA_CERTS: '/etc/ssl/corp-ca.pem',
+        HTTP_PROXY: '',
+        GITHUB_TOKEN: 'token-canary',
+        PATH: '/usr/bin',
+        TRACE_RELAY_PARENT_CANARY: 'parent-canary-value',
+      })
+      await fs.rm(envFile)
+      const without = await run({PATH: '/usr/bin', GITHUB_TOKEN: 'token-canary'})
+
+      // #then the child's environment is exactly the proxy settings and CA bundle path that were set, and empty when there were none
+      expect(withProxy).toEqual({
+        HTTPS_PROXY: 'http://proxy.example:8080',
+        no_proxy: '.corp.example',
+        NODE_EXTRA_CA_CERTS: '/etc/ssl/corp-ca.pem',
+      })
+      expect(without).toEqual({})
     })
 
     it('does not leak the credential into argv, the handle or the logs', async () => {

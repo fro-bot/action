@@ -35,8 +35,7 @@ import {
 /**
  * Spawn, authenticate to, gate and shut down a stock OpenCode V2 server (`serve --stdio`).
  *
- * A sibling of `bootstrapOpenCodeServer` in `server.ts`, which stays untouched for V1. Raw HTTP with a few
- * minimal response parsers: only the endpoints this lifecycle needs, no SDK dependency.
+ * Raw HTTP with a few minimal response parsers: only the endpoints this lifecycle needs, no SDK dependency.
  *
  * Facts this module is built on, all measured against v2.2.0 (probe results P1, P10, P11, P13, P15):
  * - `--stdio` exits when stdin closes, and exits after about 150 ms if stdin is `ignore`, so stdin is a held pipe.
@@ -328,6 +327,11 @@ export interface StartOpenCodeV2ServerOptions {
    * outlives that process's own signals, so whoever tears the launch down needs the pid to find its mount namespace.
    */
   readonly onSpawn?: (pid: number) => void
+  /**
+   * TEST HOOK: receives the server's stderr as it arrives, unscrubbed (a test's credentials are fake). Production never passes
+   * it, and without it stderr is discarded. Not for any caller that holds a real credential.
+   */
+  readonly onStderr?: (chunk: string) => void
 }
 
 const LOOPBACK = '127.0.0.1'
@@ -760,9 +764,9 @@ export async function startOpenCodeV2Server(
     child = spawn(launch.command, launch.args, {
       cwd: options.directory,
       env: launch.env,
-      // A held pipe: with 'ignore' the server exits after about 150 ms (P15). stderr is not captured because the
-      // server may echo config content, which can hold provider credentials.
-      stdio: ['pipe', 'pipe', 'ignore'],
+      // A held pipe: with 'ignore' the server exits after about 150 ms (P15). stderr is discarded because the server may
+      // echo config content, which can hold provider credentials; only a test that passes `onStderr` may read it.
+      stdio: ['pipe', 'pipe', options.onStderr === undefined ? 'ignore' : 'pipe'],
       detached: process.platform !== 'win32',
       ...(options.uid === undefined ? {} : {uid: options.uid}),
       ...(options.gid === undefined ? {} : {gid: options.gid}),
@@ -787,6 +791,19 @@ export async function startOpenCodeV2Server(
   )
   // The server closing its end of the pipe at exit raises EPIPE on a late write; there is nothing to do about it.
   child.stdin?.on('error', () => undefined)
+  // Opt-in only (`stdio` above): a pipe nobody reads would fill and block the server, so it is read as long as it lives.
+  const {onStderr} = options
+  if (onStderr !== undefined) {
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk: string) => {
+      try {
+        onStderr(chunk)
+      } catch {
+        // A throwing hook must not stop the drain.
+      }
+    })
+    child.stderr?.on('error', () => undefined)
+  }
 
   const spawnFailure = new Promise<OpenCodeV2StartError>(resolve => {
     child.once('error', error => {

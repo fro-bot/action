@@ -38,7 +38,6 @@ vi.mock('@fro-bot/runtime', async importOriginal => {
   return {
     ...original,
     createS3Adapter: vi.fn(),
-    pruneSessions: vi.fn(async () => ({prunedCount: 0, remainingCount: 0})),
     syncArtifactsToStore: vi.fn(async () => ({uploaded: 0, failed: 0})),
     syncMetadataToStore: vi.fn(async () => ({success: true})),
     releaseLock: vi.fn(async () => ok(undefined)),
@@ -179,18 +178,5 @@ describe('runCleanup on an OpenCode V2 server', () => {
 
     // #then
     expect(saveCache).not.toHaveBeenCalled()
-  })
-
-  it('does not prune through the V1 session client (a V2 handle has none)', async () => {
-    // #given
-    const {handle} = v2Handle('graceful')
-    const {pruneSessions} = await import('@fro-bot/runtime')
-    const {runCleanup} = await import('./cleanup.js')
-
-    // #when
-    await runCleanup(options(handle))
-
-    // #then
-    expect(pruneSessions).not.toHaveBeenCalled()
   })
 })

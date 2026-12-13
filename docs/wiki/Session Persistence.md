@@ -10,6 +10,7 @@ sources:
   - src/harness/phases/execute-v2.ts
   - packages/runtime/src/session/version.ts
   - packages/runtime/src/session/generation.ts
+  - packages/runtime/src/session/backend-v2.ts
   - packages/runtime/src/session/storage-v2.ts
   - packages/runtime/src/session/storage-mappers-v2.ts
   - packages/runtime/src/session/storage-message-mappers-v2.ts
@@ -22,19 +23,10 @@ sources:
   - src/harness/phases/prune-v2.ts
   - src/services/cache/cache-key.ts
   - src/shared/cache-save-result.ts
-  - packages/runtime/src/session/storage.ts
-  - packages/runtime/src/session/search.ts
-  - packages/runtime/src/session/prune.ts
   - packages/runtime/src/session/logical-key.ts
   - packages/runtime/src/shared/invocation-identity.ts
   - src/services/artifact/upload.ts
-  - packages/runtime/src/session/archive.ts
-  - packages/runtime/src/session/writeback.ts
   - packages/runtime/src/session/types.ts
-  - packages/runtime/src/session/discovery.ts
-  - packages/runtime/src/session/backend.ts
-  - packages/runtime/src/session/storage-mappers.ts
-  - packages/runtime/src/session/storage-message-mappers.ts
   - packages/runtime/src/object-store/content-sync.ts
   - packages/runtime/src/object-store/s3-adapter.ts
   - packages/runtime/src/object-store/sanitize-s3-error.ts
@@ -66,7 +58,7 @@ Current session persistence combines transport and native V2 readers:
 1. **Cache layer** (`src/services/cache/`) — Saves and restores the OpenCode storage directory to/from GitHub Actions cache, with optional S3 write-through backup.
 2. **Session layer** (`packages/runtime/src/session/`) — Reads, searches, and manages active session context through native V2 routes and mappers. Part of `@fro-bot/runtime` (see [[Architecture Overview]]).
 
-Older SDK readers remain for compatibility, but the Action does not execute V1. V2 writes no synthetic run summary (see [Run Summary Writeback](#run-summary-writeback)); future discovery uses the conversation that was actually delivered.
+V2 writes no synthetic run summary (see [Run Summary Writeback](#run-summary-writeback)); future discovery uses the conversation that was actually delivered.
 
 ## Cache Strategy
 
@@ -173,18 +165,18 @@ The copy admits only regular runner-owned files and spends one budget across the
 
 The common settings parser (`packages/runtime/src/object-store/settings.ts`) gives the Action, gateway, and backfill the same prefix, endpoint, expected-owner, and encryption validation. A supplied expected owner is a 12-digit AWS account ID, and a KMS key requires an effective `aws:kms` mode; custom endpoints therefore need that mode explicitly when using KMS. Surface-specific credential reads and region requirements stay outside the parser. See [[Setup and Configuration]].
 
-## SDK Session Operations
+## Session Operations
 
-On V1, session operations go through `@opencode-ai/sdk`; V2 uses the native session API through `SessionClientV2`. Ordinary listing and message retrieval do not directly inspect database rows. Transport repair and held-claim cleanup are explicit exceptions outside those read APIs.
+Session operations use the native V2 session API through `SessionClientV2` (`packages/runtime/src/session/backend-v2.ts`), a structural client that callers adapt to the server's HTTP routes. Ordinary listing and message retrieval do not directly inspect database rows. Transport repair and held-claim cleanup are explicit exceptions outside those read APIs.
 
-The key operations:
+The key operations (`packages/runtime/src/session/storage-v2.ts`):
 
-- **`listSessionsForProject`** — Lists sessions for the current workspace, filtered by project directory. Returns `SessionInfo` objects mapped from SDK types.
-- **`getSession` / `getSessionMessages`** — Retrieves a single session's metadata or its full message history.
-- **`getSessionTodos`** — Reads the todo list from a session (uses an untyped SDK endpoint, hence the explicit `unknown` mapping).
-- **`deleteSession`** — Removes a session (used during pruning).
+- **`listSessionsForDirectoryV2`** — Lists root, unarchived sessions created in the workspace directory, newest first, following up to `SESSION_LIST_MAX_PAGES` pages.
+- **`getSessionV2` / `getSessionMessagesV2`** — Retrieves a single session's metadata or the messages of its active window.
+- **`getSessionTodosV2`** — Recovers the todo list from the last completed `todowrite` in the readable messages, because V2 has no todo endpoint.
+- **`listSessionsForPruningV2`** — Lists root sessions for retention, archived ones included.
 
-All SDK operations return empty arrays or `null` on failure — they never throw. This null-safe pattern prevents a single bad session from crashing the entire run.
+Every read returns a `Result`, so an outage is never mistaken for an empty list. The mappers never throw, which keeps one malformed session from crashing the run.
 
 These runtime-side operations are distinct from the native agent tools described below: the operations above are invoked by harness/runtime code outside of model tool calls, never by the model directly. The native tools are what the model itself calls mid-run.
 
@@ -192,58 +184,49 @@ These runtime-side operations are distinct from the native agent tools described
 
 V2 provides the same four tool names through `@fro.bot/opencode-plugin`, backed by `storage-v2.ts`, `search-v2.ts`, and the V2 mappers. Reads and searches cover the active context window since the latest compaction, including its compaction summary, rather than promising an unlimited original transcript. Todos are recovered from the last completed `todowrite` in that window. The Action's eager context lookup uses those same reader primitives, so plugin tools and injected history agree on session IDs and titles. The plugin must be active before a V2 run is admitted.
 
-The former V1 config-directory file tool and its setup writer were removed with the V1 execution path. Current tool availability comes from the required Fro Bot plugin and its activation gate, not a best-effort copied JavaScript asset.
+Tool availability comes from the required Fro Bot plugin and its activation gate, not a best-effort copied JavaScript asset.
 
 ## Mapper Architecture
 
-V2 has sibling `storage-mappers-v2.ts` and `storage-message-mappers-v2.ts` modules for its session and active-context responses. Its logical-key resolver (`src/harness/phases/session-v2.ts`) matches the latest eligible root titled `fro-bot: <logical key>`, and execution reasserts that title after a prompt because V2 can regenerate it. A listing failure is explicitly different from no matching session.
+The mappers `storage-mappers-v2.ts` and `storage-message-mappers-v2.ts` parse the server's raw session and active-context payloads. Every mapper takes `unknown` and returns the local `SessionInfoV2`, `MessageV2` and `TodoItemV2` shapes (`types-v2.ts`) without throwing. Its logical-key resolver (`src/harness/phases/session-v2.ts`) matches the latest eligible root titled `fro-bot: <logical key>`, and execution reasserts that title after a prompt because V2 can regenerate it. A listing failure is explicitly different from no matching session.
 
-SDK types don't perfectly match the project's local types. The mapper layer in `packages/runtime/src/session/` (`storage-mappers.ts`, `storage-message-mappers.ts`) translates between them:
-
-- **Session mappers** convert `SdkSessionExtended` (which includes fields the SDK type definitions omit, like `permission` and `time.archived`) into the local `SessionInfo` type.
-- **Message mappers** convert SDK messages into local `Message` types, sorting chronologically by `time.created`. The SDK returns messages unsorted, so this step is essential.
-- **Part mappers** handle the polymorphic message parts (text, tool calls, tool results) with their associated tool state.
-- **Todo mapper** operates on `unknown` because the session todos endpoint isn't typed in the SDK.
-
-The local types in `types.ts` are authoritative — they define the canonical shapes that all downstream code consumes.
+The local types in `types-v2.ts` are authoritative — they define the canonical shapes that all downstream code consumes. `types.ts` keeps the shapes shared with prompt construction (`SessionSummary`, `SessionSearchResult`, `SessionMatch`).
 
 ## Session Search
 
-The search module (`packages/runtime/src/session/search.ts`) provides two capabilities consumed by both the prompt builder and the native `session_list` / `session_search` agent tools:
+The search module (`packages/runtime/src/session/search-v2.ts`) provides two capabilities consumed by both the prompt builder and the native `session_list` / `session_search` agent tools:
 
-- **`listSessions`** — Returns recent non-child sessions sorted by `updatedAt`. Child sessions (those with a `parentID`, representing agent-spawned branches) are filtered out of the main listing, and so are sessions marked _archived_ or _compacting_ (`session.time.archived` or `session.time.compacting` set). A session that has been retired by overflow recovery (below) therefore disappears from the listing while remaining in storage for history.
-- **`searchSessions`** — Full-text search across session message content. Returns excerpts with context so the agent can decide which prior sessions are relevant without reading every message. Callers can pass an `excludeSessionIds` set to skip specific sessions — used by recovery flows that must not re-surface the session they are replacing.
+- **`listSessionsV2`** — Returns recent non-child sessions sorted by `updatedAt`. Child sessions (those with a `parentID`, representing agent-spawned branches) are filtered out of the main listing, and so are archived sessions (`session.time.archived` set). A session that has been retired by overflow recovery (below) therefore disappears from the listing while remaining in storage for history.
+- **`searchSessionsV2`** — Full-text search across session message content, reading at most `SEARCH_MAX_SESSIONS` sessions. Returns excerpts with context so the agent can decide which prior sessions are relevant without reading every message. Callers can pass an `excludeSessionIds` set to skip specific sessions — used by recovery flows that must not re-surface the session they are replacing.
 
 During the session-prep phase of each run (see [[Execution Lifecycle]]), the system searches for sessions related to the current issue or PR. Matching excerpts are injected into the prompt as "Relevant Prior Work," giving the agent a lightweight summary of past interactions. Mid-run, the agent can additionally reach for the same search directly via the native `session_search` tool instead of waiting on the pre-injected excerpts.
 
 ### Archiving and Overflow Recovery
 
-When a session grows past the model's context window, continuing to resume it would fail on every attempt. The archive helper (`packages/runtime/src/session/archive.ts`) retires such a session by stamping `time.archived` on it. Because the v1 SDK session client can _read_ `time.archived` but its typed update body only exposes `{title?}`, archiving is written through the v2 `session.update` endpoint — this is the one place the runtime reaches past v1 for a write. Once archived, the session is invisible to `listSessions` and, crucially, to logical-key resolution (below), so the next run resolves to a fresh thread instead of resuming the overflowed one. The retired session is not deleted; it stays available for audit and for `searchSessions` history until pruning eventually reclaims it.
+When a session grows past the model's context window, continuing to resume it would fail on every attempt. The execution backend (`src/harness/phases/execute-v2.ts`) retires such a session by stamping `time.archived` on it through `updateSession({archived: true})`. The call is bounded and best-effort: a session left unarchived is re-continued next run. Once archived, the session is invisible to `listSessionsV2` and, crucially, to logical-key resolution (below), so the next run resolves to a fresh thread instead of resuming the overflowed one. The retired session is not deleted; it stays in storage for audit until pruning eventually reclaims it.
 
 ## Logical Session Keys
 
-Continuity depends on each run resolving to a stable _logical session key_ derived from the triggering context (`packages/runtime/src/session/logical-key.ts`). For entity-bound events — issue comments, PR reviews, and the like — the key is built from the issue or PR identity, so a follow-up comment resumes the same thread the agent was already working in. Resolution filters candidate sessions for eligibility — dropping any that are archived or compacting — _before_ matching by title, in both the workspace-scoped and global lookups. This means an overflowed session that was archived by recovery can never be re-selected by title, even though its title still matches; the resolver skips past it to an eligible thread or starts fresh.
+Continuity depends on each run resolving to a stable _logical session key_ derived from the triggering context (`packages/runtime/src/session/logical-key.ts`). For entity-bound events — issue comments, PR reviews, and the like — the key is built from the issue or PR identity, so a follow-up comment resumes the same thread the agent was already working in. The V2 resolver (`resolveSessionForLogicalKeyV2`, `src/harness/phases/session-v2.ts`) lists the unarchived root sessions of the workspace directory and matches by title, so an overflowed session that was archived by recovery can never be re-selected, even though its title still matches; the resolver skips past it to an eligible thread or starts fresh.
 
 Time-based triggers are subtler. Earlier, `schedule` runs keyed their logical session on the cron expression alone. Every scheduled run therefore resumed one ever-growing thread. As that single session's history bloated, the agent would read it, conclude the work was already done, and exit without making any tool calls — reporting success while silently doing nothing. To fix this, the schedule key now appends the workflow run ID to the cron-derived hash. Each scheduled run starts a fresh thread, while same-run reruns (which share a run ID) still resume correctly. The key is also qualified by the job's invocation identity (see [Invocation Identity](#invocation-identity-job-qualified-keys)): two jobs of one scheduled run — say, Remediate then Observe — are different tasks, and without the job component the second resolved the first's key and continued its root session. The trade-off is deliberate: scheduled maintenance tasks are expected to be idempotent against the repository state they inspect, not against an accumulating conversation, so cross-run memory flows through persisted conversation text and native session search rather than a shared thread.
 
 ## Pruning
 
-V2 applies the retention policy through `src/harness/phases/prune-v2.ts` during its bounded, quiet-directory pre-shutdown phase. It does not wait until Finalize after the server has exited. The SDK-specific pruning module below remains the V1 implementation.
+V2 applies the retention policy through `src/harness/phases/prune-v2.ts` during its bounded, quiet-directory pre-shutdown phase. It does not wait until Finalize after the server has exited.
 
-Without pruning, the storage directory would grow unboundedly. The pruning module (`packages/runtime/src/session/prune.ts`) uses a dual-condition retention policy:
+Without pruning, the storage directory would grow unboundedly. The pruning module uses a dual-condition retention policy:
 
 A session is kept if **either**:
 
 - Its age is below the maximum age cutoff (default: 30 days), **or**
-- Its index is within the maximum session count (default: 50, configurable via the `session-retention` input).
+- It is among the newest `session-retention` root sessions (default: 50).
 
-This "age OR count" approach prevents both unbounded growth (count limit) and premature deletion of recent sessions (age limit). When a parent session is pruned, its child sessions are cascade-deleted to avoid orphans.
+The count is a floor, not a cap: the newest 50 survive even once they age out, and every session inside the age window survives however many there are. `session-retention` therefore cannot bound storage during a burst of runs. `DELETE /api/session/:id` removes a session together with its child sessions, so one call per root avoids orphans.
 
 ## Run Summary Writeback
 
 The current `ExecutionBackend` contract in `src/harness/phases/execute-v2.ts` has no summary-write capability. V2 release still observes late work, refreshes usage, and prunes sessions before shutdown; it does not enqueue a synthetic summary. Cross-run discovery therefore relies on delivered conversation text and the session-history tools rather than a harness-generated writeback message. See [[Background Subagents and Ownership]].
-
-Historical V1 runs wrote a structured summary while the server was available. That describes pre-cut archives, not an operation performed by the current Action.
 
 V2 writes no summary. Its only route for adding text to a session, `POST /api/session/:id/synthetic`, admits the text to the session inbox and delivers it as a message at the next step boundary. With `resume: false` and the server about to shut down, nothing delivers it, so the old V2 write never reached the transcript. It stayed as a queued inbox row in the saved database, and a run that started within ten minutes read that row as queued work on every pass and never drained quiet (#2029). Nothing on V2 read the summary: prior-work search matches message text, and no summary message ever existed.
 

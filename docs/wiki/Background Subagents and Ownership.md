@@ -89,7 +89,7 @@ Finally, the server is shut down and its exit confirmed. An unconfirmed director
 
 An isolated Action adds process-level confirmation after this OpenCode-level release. `src/harness/phases/sandbox-lifecycle.ts` stops the recorded mount namespace as root, confirms it is empty even if the launcher already exited, then kills and checks every process of the sandbox uid before restoring files to the runner. This catches processes outside OpenCode's session and shell accounting. The provider-key proxy is stopped after take-back; uncertain teardown blocks response-file reads, pushes, and session saving rather than treating a drained ledger as sufficient.
 
-On cancellation, a traced isolated server gets up to three seconds to exit after stdin closes, giving its plugin a chance to flush the interrupted turn before the namespace kill. That wait is for trace delivery; the namespace and uid checks still determine whether take-back is safe.
+On cancellation, a traced isolated server gets up to three seconds to exit after stdin closes, giving its plugin a chance to flush the open turn (exported with outcome `unknown`) before the namespace kill. That wait is for trace delivery; the namespace and uid checks still determine whether take-back is safe.
 
 Overflow recovery uses the same V2 backend and server as the original execution. It refuses to archive and restart when stopping the old session's work cannot be confirmed, preventing a replacement session from racing the old writer.
 

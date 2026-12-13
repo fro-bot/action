@@ -30,7 +30,7 @@ export default defineConfig({
       // transitive dependencies, pinned by the lockfile.
       '@opentelemetry/api',
       '@opentelemetry/resources',
-      '@opentelemetry/sdk-trace-base',
+      '@opentelemetry/sdk-trace',
       '@opentelemetry/otlp-exporter-base',
       '@opentelemetry/otlp-transformer',
       '@opentelemetry/core',

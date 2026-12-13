@@ -57,7 +57,6 @@ sources:
   - src/services/setup/auth-json.ts
   - src/services/setup/tools-cache.ts
   - packages/runtime/src/agent/filter-env.ts
-  - packages/runtime/src/agent/with-scrubbed-env.ts
   - packages/runtime/src/agent/response-delivery.ts
   - packages/harness/harness.config.json
   - packages/harness/src/version.ts
@@ -395,7 +394,7 @@ Treat everything the agent produces as untrusted, including restored session sta
 
 ### Environment scrubbing at agent spawn
 
-Independently of whether a credential is provisioned, the OpenCode child process is spawned under a **deny-by-default environment filter** (`packages/runtime/src/agent/filter-env.ts`, applied via `with-scrubbed-env.ts`). Only an enumerated allowlist of keys survives — GitHub Actions context, a handful of standard shell and locale variables, proxy/CA-bundle settings (including `NODE_EXTRA_CA_CERTS`, admitted by exact name), and the `OPENCODE_*`, `RUNNER_*`, `XDG_*`, and `LC_*` prefixes. No other `NODE_*` key is admitted. Anything ending in a credential-shaped suffix (`_TOKEN`, `_API_KEY`, `_SECRET`, `_KEY`, and similar), the `AWS_*` and `INPUT_*` prefixes, and `GITHUB_TOKEN`, `GH_TOKEN`, `OPENCODE_PURE`, and `NODE_OPTIONS` by exact name are stripped even if they would otherwise match. The reduction is scoped: the harness restores its own environment immediately after the spawn so it can still reach the S3 backend, and it fails closed — if the scrub cannot complete, the child is never spawned.
+Independently of whether a credential is provisioned, the OpenCode child process is spawned under a **deny-by-default environment filter** (`packages/runtime/src/agent/filter-env.ts`, applied when `server-v2.ts` builds the child's environment). Only an enumerated allowlist of keys survives — GitHub Actions context, a handful of standard shell and locale variables, proxy/CA-bundle settings (including `NODE_EXTRA_CA_CERTS`, admitted by exact name), and the `OPENCODE_*`, `RUNNER_*`, `XDG_*`, and `LC_*` prefixes. No other `NODE_*` key is admitted. Anything ending in a credential-shaped suffix (`_TOKEN`, `_API_KEY`, `_SECRET`, `_KEY`, and similar), the `AWS_*` and `INPUT_*` prefixes, and `GITHUB_TOKEN`, `GH_TOKEN`, `OPENCODE_PURE`, and `NODE_OPTIONS` by exact name are stripped even if they would otherwise match. The filter builds the child's environment as a copy; the harness's own `process.env` is never reduced, so it can still reach the S3 backend.
 
 The agent's `PATH` also starts with a guard directory holding an `opencode` command (`packages/runtime/src/agent/cli-shim.ts`), because the OpenCode 2.4 CLI otherwise starts a second, detached server on the run's state when the agent's shell runs `opencode api …` (#2369). The guard runs the real binary only for `--version`, `-v`, `version`, `--help`, `-h` and `help` given alone (the `ce:connect` host check runs `opencode --version`) and refuses everything else with exit 2 and one line on stderr. It is a runner-owned `0755` directory, made at server start under `RUNNER_TEMP` (the workspace: beside the per-spawn database; an `isolate-agent` run: granted to the sandbox user read-only like the other read grants) and removed when the server stops. The Action runs it once, as the user that will run the server, and leaves it off the `PATH` with one warning if it cannot run (a `noexec` `RUNNER_TEMP`, say); the run goes on without it. It is not a security boundary: the real binary can still be run by its absolute path, and without `isolate-agent` the agent runs as the same user and could rewrite the guard.
 
@@ -413,6 +412,7 @@ The Action can send an OpenTelemetry trace of each run to a collector you operat
 - `trace-endpoint` is the full URL of the collector's OTLP/HTTP traces route. It must be `https`. Plain `http` is accepted only for a loopback IP address such as `127.0.0.1`, for a collector running in the same job.
 - `trace-headers` holds the collector credential, one `Name: value` header per line, for example `Authorization: Bearer <token>`. Keep it in a secret. It is refused with an `http` endpoint, because a loopback collector cannot prove who it is. For the same reason, do not put a token in the path or query of an `http` endpoint. An `Authorization` header that is only a scheme word (`Bearer`, `Basic` or `Token`), as happens when the secret it reads is unset, turns tracing off for the run with a warning, so nothing is sent. An empty `trace-headers` is not that case: tracing stays on with a notice, and spans go out with no credential.
 - A value that is not accepted turns tracing off with one warning. It never fails the run.
+- Collector exports honour `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, whether the run's own trace, the plugin's spans in a local session or the relay's forward of the plugin's spans. Loopback endpoints never use a proxy. The relay child gets only these proxy settings and `NODE_EXTRA_CA_CERTS` from the Action's environment.
 
 ### What a trace contains
 

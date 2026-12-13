@@ -139,7 +139,6 @@
       matchPackageNames: [
         '@bfra.me/tsconfig',
         '@fro.bot/systematic',
-        '@opencode-ai/sdk',
         '@semantic-release/git',
         'anomalyco/opencode',
         'conventional-changelog-conventionalcommits',
@@ -152,11 +151,11 @@
     },
     {
       // Cap the V1 line at the validated release: the harness base_version
-      // (packages/harness/harness.config.json) and the V1 SDK. OpenCode ships breaking
+      // (packages/harness/harness.config.json). OpenCode ships breaking
       // changes in patch releases, so moves past the validated release must be deliberate
       // and reviewed. Raise after validating a newer release. The Action default derives
       // from the V2 pin file below, so this cap no longer touches it.
-      matchPackageNames: ['@opencode-ai/sdk', 'anomalyco/opencode'],
+      matchPackageNames: ['anomalyco/opencode'],
       allowedVersions: '<=1.19.5',
     },
     {
@@ -189,12 +188,13 @@
       },
     },
     {
-      // The plugin inlines the OpenTelemetry SDK into its lazily loaded tracing chunk, so these packages move together:
-      // the SDK packages pin each other's versions and `deps.onlyBundle` in the plugin's tsdown config names them all.
-      // A release that adds a transitive package fails the plugin build until that list is updated, which is the point.
-      matchFileNames: ['packages/opencode-plugin/package.json'],
+      // `@fro-bot/runtime` pins the OpenTelemetry SDK (its exporter imports it), and the plugin and the Action inline it, so
+      // these packages move together: the SDK packages pin each other's versions and `deps.onlyBundle` in the plugin's tsdown
+      // config names them all. A release that adds a transitive package fails the plugin build until that list is updated,
+      // which is the point.
+      matchFileNames: ['packages/runtime/package.json'],
       matchPackageNames: ['@opentelemetry/**'],
-      groupName: 'OpenTelemetry SDK (opencode-plugin)',
+      groupName: 'OpenTelemetry SDK',
       semanticCommitType: 'build',
     },
     {

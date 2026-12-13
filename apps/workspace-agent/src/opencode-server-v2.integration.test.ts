@@ -324,6 +324,9 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
   const controller = new AbortController()
   const databasePaths: string[] = []
   const startErrors: OpenCodeV2StartError[] = []
+  // The last 4 KiB of the newest server's stderr. Unscrubbed on purpose: this test's credentials are fake. Production passes no
+  // `onStderr` and discards stderr.
+  let stderrTail = ''
   const port = await freePort()
 
   const run = runSupervisedOpencodeV2({
@@ -358,7 +361,14 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
       // not root and the real home is not ours to touch.
       startServer: async (options: StartOpenCodeV2ServerOptions, log) => {
         // Drop the agent identity (not ours to take), keep everything else.
-        const sandboxed: StartOpenCodeV2ServerOptions = {...options, env: sandboxEnv(options.env ?? {})}
+        stderrTail = ''
+        const sandboxed: StartOpenCodeV2ServerOptions = {
+          ...options,
+          env: sandboxEnv(options.env ?? {}),
+          onStderr: chunk => {
+            stderrTail = (stderrTail + chunk).slice(-4096)
+          },
+        }
         delete (sandboxed as {uid?: number}).uid
         delete (sandboxed as {gid?: number}).gid
         const started = await startOpenCodeV2Server(sandboxed, log)
@@ -377,17 +387,30 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
   await proxy.listen(0, '127.0.0.1')
   const proxyUrl = `http://127.0.0.1:${(proxy.server.address() as AddressInfo).port}`
 
+  const stop = async (): Promise<void> => {
+    controller.abort()
+    await run
+    proxy.server.closeAllConnections()
+    await proxy.close()
+  }
+
+  // `vi.waitFor` retries every thrown error until its timeout, so a callback that throws on `degraded` reports a server
+  // that died within seconds only after the full timeout. `degraded` is terminal (the supervisor gave up): end the wait
+  // on it by returning, and raise the failure after the wait.
   await vi.waitFor(
     () => {
-      if (outcome === 'refused') {
-        expect(statusRef.status).toBe('degraded')
-        return
-      }
-      if (statusRef.status === 'degraded') throw new Error(`supervisor degraded: ${JSON.stringify(startErrors)}`)
-      expect(statusRef.status).toBe('ready')
+      if (statusRef.status === 'degraded') return
+      expect(statusRef.status).toBe(outcome === 'refused' ? 'degraded' : 'ready')
     },
     {timeout: 120_000, interval: 250},
   )
+
+  if (outcome === 'ready' && statusRef.status !== 'ready') {
+    // The caller never gets a handle to stop the supervisor and the proxy, so stop them here.
+    await stop()
+    const stderr = stderrTail === '' ? '' : `\nserver stderr (last 4 KiB): ${stderrTail}`
+    throw new Error(`supervisor degraded before it was ready: ${JSON.stringify(startErrors)}${stderr}`)
+  }
 
   return {
     statusRef,
@@ -397,12 +420,7 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
     upstreamUrl: `http://127.0.0.1:${port}`,
     databasePaths,
     startErrors,
-    stop: async () => {
-      controller.abort()
-      await run
-      proxy.server.closeAllConnections()
-      await proxy.close()
-    },
+    stop,
   }
 }
 

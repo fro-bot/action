@@ -743,7 +743,8 @@ describe('the step join over generated sessions', () => {
               (chat.texts.length > 0 ||
                 chat.messageId !== undefined ||
                 chat.usage !== undefined ||
-                chat.status !== 'interrupted')
+                // Closed with its execution: interrupted. Still open at the flush: unknown, marked shutdown.
+                (chat.status !== 'interrupted' && !(chat.status === 'unknown' && chat.marks.includes('shutdown'))))
             ) {
               problems.push({session, hook: hook.index, uncertainWithData: chat.texts, status: chat.status})
             }

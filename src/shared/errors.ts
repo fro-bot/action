@@ -1,1 +1,1 @@
-export {formatSdkError, toError, toErrorMessage} from '@fro-bot/runtime'
+export {toError, toErrorMessage} from '@fro-bot/runtime'

@@ -10,6 +10,9 @@ import type {
 import {Buffer} from 'node:buffer'
 import http from 'node:http'
 import https from 'node:https'
+import process from 'node:process'
+import {abandonSocket, trackConnections} from '../net/connection-tracker.js'
+import {isLoopbackEndpoint, proxyEnvFor} from '../net/proxy-env.js'
 import {err, ok} from '../shared/types.js'
 import {isForwardableTarget} from './forwardable-target.js'
 import {
@@ -140,13 +143,19 @@ export async function startTraceRelay(options: StartTraceRelayOptions): Promise<
   const credentialHeaders: http.OutgoingHttpHeaders = {}
   for (const header of options.headers) credentialHeaders[header.name] = header.value
 
+  // The collector is reached through HTTP(S)_PROXY, honouring NO_PROXY, as the exporter's own transport does, except a loopback
+  // collector, which never uses a proxy. The child's environment holds only the proxy settings (see `trace-relay-process.ts`).
+  const proxyEnv = isLoopbackEndpoint(upstreamUrl.href) ? undefined : proxyEnvFor(process.env)
   const agent = useTls
     ? new https.Agent({
         keepAlive: false,
         rejectUnauthorized: true,
         ...(options.ca === undefined ? {} : {ca: options.ca}),
+        ...(proxyEnv === undefined ? {} : {proxyEnv}),
       })
-    : new http.Agent({keepAlive: false})
+    : new http.Agent({keepAlive: false, ...(proxyEnv === undefined ? {} : {proxyEnv})})
+  // Through a proxy the socket to it is not the request's until the tunnel is up, so it is tracked to be closed with the request.
+  const connections = trackConnections(agent)
   const inflight = new Set<ClientRequest>()
   const counts = {delivered: 0, retry: 0, dropped: 0}
   let totalBytes = 0
@@ -193,6 +202,7 @@ export async function startTraceRelay(options: StartTraceRelayOptions): Promise<
       let connectTimer: ReturnType<typeof setTimeout> | undefined
       let upstreamTimer: ReturnType<typeof setTimeout> | undefined
       let request: ClientRequest | undefined
+      let sockets: readonly Duplex[] = []
       const settle = (outcome: Outcome): void => {
         if (settled) return
         settled = true
@@ -203,6 +213,8 @@ export async function startTraceRelay(options: StartTraceRelayOptions): Promise<
       const abandon = (outcome: Outcome): void => {
         settle(outcome)
         request?.destroy()
+        // A tunnel still being set up is not the request's socket yet: close it here, or a stalled proxy keeps it open.
+        for (const socket of sockets) abandonSocket(socket)
       }
 
       // The configured credential goes first and carries only names the config parser allowed; the relay's own framing
@@ -215,14 +227,18 @@ export async function startTraceRelay(options: StartTraceRelayOptions): Promise<
       }
       if (encoding !== null) headers['content-encoding'] = encoding
 
-      request = transport.request({
-        agent,
-        hostname: upstreamHost,
-        port: upstreamPort,
-        method: 'POST',
-        path: upstreamPath,
-        headers,
-      })
+      const opened = connections.capture(() =>
+        transport.request({
+          agent,
+          hostname: upstreamHost,
+          port: upstreamPort,
+          method: 'POST',
+          path: upstreamPath,
+          headers,
+        }),
+      )
+      request = opened.result
+      sockets = opened.sockets
       inflight.add(request)
       const started = request
       // A sender that went away before the answer takes its upstream request with it: nothing is waiting for the result.
@@ -415,6 +431,7 @@ export async function startTraceRelay(options: StartTraceRelayOptions): Promise<
     close: async () => {
       closed ??= (async () => {
         for (const request of inflight) request.destroy()
+        connections.destroyAll()
         for (const socket of detached) socket.destroy()
         agent.destroy()
         await new Promise<void>(resolve => {

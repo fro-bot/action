@@ -60,7 +60,7 @@ Symbols verified against the live source tree. Where a symbol has moved to `pack
 | `createLeaseLoop` | Function | `packages/runtime/src/coordination/lease-loop.ts` | Shared lock-lease renewal loop (Action and gateway) |
 | `createOwnershipLedger` | Function | `packages/runtime/src/agent/ownership-ledger.ts` | Background subagent ownership ledger |
 | `reconcileLedgerOnce` / `createLedgerReconciler` | Function | `packages/runtime/src/agent/ledger-reconcile.ts` | Settle dropped ledger entries |
-| `createRemoteQuestionClient` | Function | `packages/runtime/src/agent/remote-question-client.ts` | v2-SDK `question` reply/reject client |
+| `createRemoteQuestionClientV2` | Function | `packages/runtime/src/agent/remote-question-client-v2.ts` | `question` form reply/cancel client |
 | `TriggerDirective` | Interface | `packages/runtime/src/agent/prompt.ts` | Directive + appendMode for triggers |
 | `DEFAULT_SYSTEMATIC_VERSION` | Constant | `packages/runtime/src/shared/constants.ts` | Pinned Systematic version |
 | `DEFAULT_OPENCODE_VERSION` | Constant | `packages/runtime/src/shared/constants.ts` | Stock OpenCode V2 pin, derived from `opencode-v2-pin.json` (the only version the Action runs; a V1 `opencode-version` is rejected at input parsing) |
@@ -228,7 +228,7 @@ The invariant system policy (`buildSystemPolicy`, `packages/runtime/src/agent/sy
 
 ### Two-Layer Session Management
 
-Session persistence spans two layers that are easy to conflate. The **agent-side** layer is a set of always-on native OpenCode file tools that let the model query prior sessions during execution. The **action-side** layer is a set of runtime utilities that summarize, prune and write session state around it. Both share the same SDK-backed session store; neither calls the other directly.
+Session persistence spans two layers that are easy to conflate. The **agent-side** layer is the Fro Bot plugin's native session tools, which let the model query prior sessions during execution. The **action-side** layer is the Action's V2 session reads (prior-work search, logical-key resolution) and pruning around the run; it writes no run summary. Both read the same V2 session store through the server's HTTP routes; neither calls the other directly.
 
 > See also: [Session Persistence](docs/wiki/Session%20Persistence.md) — canonical reference for the native tool inventory, config-dir registration, fallback behavior, and detailed session lifecycle.
 
@@ -237,7 +237,7 @@ Session persistence spans two layers that are easy to conflate. The **agent-side
 `checkpointDatabase` (`src/services/cache/checkpoint.ts`) merges the session database's write-ahead log into `opencode.db` in `saveCache` (`src/services/cache/save.ts`) and again in `runCacheRestore` (`src/harness/phases/cache-restore.ts`), so a poisoned newest cache entry heals in place.
 
 - Success is judged by the WAL's on-disk size, never the pragma's `checkpointed` count. Only `opencode.db` crosses either transport (`DB_TRANSPORTABLE_BASENAMES`, `buildCachePaths`).
-- The server must be quiescent first: `OpenCodeServerHandle.shutdown()` (`packages/runtime/src/agent/server.ts`) polls the port until refused, and `cleanup.ts` awaits it before saving.
+- The server must be quiescent first: `OpenCodeV2ServerHandle.shutdown()` (`packages/runtime/src/agent/server-v2.ts`) waits for the child to exit, and `cleanup.ts` awaits it before saving.
 - `src/services/cache/integrity.ts` and `sqlite-errors.ts` wipe session history only on a positively classified corruption.
 
 > See also: [Session Persistence](docs/wiki/Session%20Persistence.md#sqlite-wal-checkpoint-repair-cache-bootstrap-trap)
@@ -329,15 +329,9 @@ Gateway runs share one checkout per repository and record what they started from
 
 > See also: [Operator Web Control Surface](docs/wiki/Operator%20Web%20Control%20Surface.md#checkout-provenance-gateway--workspace)
 
-### OpenCode File Watcher Disabled By Default
-
-The Action and the workspace do not consume file-change events, so `bootstrapOpenCodeServer` (`packages/runtime/src/agent/server.ts`) sets `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=true` before spawn, only when the value is unset or empty, so an explicit operator value (including `false`) wins. The workspace's V2 server keeps V2's default (probe P3: no difference, and its allowlisted environment does not forward the flag). Accepted tradeoff: OpenCode's cached VCS branch can go stale after a checkout.
-
-> See also: [Background Subagents and Ownership](docs/wiki/Background%20Subagents%20and%20Ownership.md#opencode-file-watcher-disabled-by-default)
-
 ### OpenCode Question Tool Disabled (Action)
 
-Nobody can answer an interactive `question` in CI, so `bootstrapOpenCodeServer` (`pinQuestionToolOff`, `packages/runtime/src/agent/server.ts`) pins `OPENCODE_CLIENT=fro-bot-action` and deletes `OPENCODE_ENABLE_QUESTION_TOOL` before spawn; upstream then never registers the tool. Unlike the watcher default, an operator value does **not** win (overridden with a warning). The gateway keeps the tool.
+Nobody can answer an interactive `question` in CI, so the Action denies it in its effective permissions (`buildPermissionRulesV2`, `packages/runtime/src/agent/permission-rules-v2.ts`) and cancels any form request that still reaches the CI stream. The gateway keeps the tool.
 
 > See also: [Setup and Configuration](docs/wiki/Setup%20and%20Configuration.md#opencode-question-tool-disabled-action)
 

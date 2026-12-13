@@ -1,56 +1,42 @@
 # SESSION PERSISTENCE
 
-OpenCode session persistence layer — storage, search, pruning, and run summary writeback.
+OpenCode session layer — reads, search, pruning and logical-key continuity over the V2 server's HTTP routes. The code lives in `packages/runtime/src/session/` (published as the `@fro-bot/runtime/session-v2` subpath) and the Action phases `src/harness/phases/{session-v2,prune-v2}.ts`.
 
 ## WHERE TO LOOK
 
-| Component       | File                         | Responsibility                                            |
-| --------------- | ---------------------------- | --------------------------------------------------------- |
-| **Storage**     | `storage.ts`                 | SDK session list/get/messages/todos/delete operations     |
-| **Mappers**     | `storage-mappers.ts`         | Session and todo mappers (SDK → local types)              |
-| **Msg Mappers** | `storage-message-mappers.ts` | Message, part, and tool state mappers (SDK → local types) |
-| **Discovery**   | `discovery.ts`               | Project directory and session discovery via SDK           |
-| **Search**      | `search.ts`                  | `listSessions()`, `searchSessions()`, `getSessionInfo()`  |
-| **Pruning**     | `prune.ts`                   | Dual-condition retention (Age OR Count)                   |
-| **Writeback**   | `writeback.ts`               | Synthetic run summary messages for agent discovery        |
-| **Types**       | `types.ts`                   | SessionInfo, Message, Part, TodoItem (authoritative)      |
-| **Version**     | `version.ts`                 | Storage format versioning and migrations                  |
-| **Backend**     | `backend.ts`                 | SDK client type alias                                     |
+| Component | File | Responsibility |
+| --- | --- | --- |
+| **Client** | `packages/runtime/src/session/backend-v2.ts` | `SessionClientV2`: the structural client surface reads adapt to |
+| **Storage** | `packages/runtime/src/session/storage-v2.ts` | List, get, messages and todos reads, each returning a `Result` |
+| **Mappers** | `packages/runtime/src/session/storage-mappers-v2.ts`, `storage-message-mappers-v2.ts` | Parse raw V2 payloads; take `unknown`, never throw |
+| **Search** | `packages/runtime/src/session/search-v2.ts` | `listSessionsV2()`, `searchSessionsV2()`, `getSessionInfoV2()` |
+| **Logical key** | `packages/runtime/src/session/logical-key.ts` | `buildLogicalKey()`, `buildSessionTitle()` |
+| **Resolution** | `src/harness/phases/session-v2.ts` | Logical-key continuity over `handle.fetch` |
+| **Pruning** | `src/harness/phases/prune-v2.ts` | Dual-condition retention (Age OR Count) |
+| **Types** | `packages/runtime/src/session/types.ts`, `types-v2.ts` | Search and summary shapes; V2 session, message and part shapes |
+| **Version** | `packages/runtime/src/session/version.ts` | Database basenames and generation helpers |
 
 ## KEY EXPORTS
 
-- `listSessions(directory, options, logger)` — Recent main sessions (no children) by `updatedAt`.
-- `searchSessions(directory, query, options)` — Cross-session full-text search with context excerpts.
-- `pruneSessions(directory, config, logger)` — Dual-condition retention with child cascade deletion.
-- `writeSessionSummary(summary, logger)` — Injects `role: 'user'` summary into session history.
-- `getSession(projectID, sessionId, logger)` — Retrieve single session metadata.
-- `getSessionMessages(sessionId, logger)` — Chronological message list sorted by `time.created`.
-- `deleteSession(projectID, sessionID, logger)` — Delete session via SDK.
-- `findLatestSession(afterTimestamp, logger)` — Inference logic to find newly created sessions.
-
-## MAPPER ARCHITECTURE
-
-Mappers convert SDK types to local types. Typed endpoints use SDK types as input; untyped endpoints use `unknown`:
-
-- **Typed mappers**: `mapSdkSessionToSessionInfo(SdkSessionExtended)`, `mapSdkMessageToMessage(SdkMessageExtended)`, `mapSdkPartToPart(SdkPart)`, `mapSdkToolState(SdkToolState)`
-- **Untyped mapper**: `mapSdkTodos(unknown)` — `session.todos()` endpoint is not typed in SDK
-- **Extension types**: `SdkSessionExtended` and `SdkMessageExtended` add fields the server returns but SDK omits (`permission`, `time.archived`, `agent` on AssistantMessage, `variant` on UserMessage)
+- `listSessionsForDirectoryV2(client, directory, ...)` — Root, unarchived sessions created in a directory, newest first, bounded by `SESSION_LIST_MAX_PAGES`.
+- `listSessionsForPruningV2(client, directory, ...)` — Root sessions for retention, archived ones included.
+- `getSessionV2` / `getSessionMessagesV2` / `getSessionTodosV2` — One session, its messages in the active window, and the todos of the last completed `todowrite`.
+- `searchSessionsV2(query, client, directory, options, logger)` — Cross-session full-text search with context excerpts.
+- `pruneSessionsV2(options)` — Dual-condition retention; one `DELETE /api/session/:id` per root.
 
 ## PATTERNS
 
-- **SDK-First**: All storage operations go through `@opencode-ai/sdk` client, never direct file I/O.
-- **Null-Safe Returns**: Functions return empty arrays or `null` on SDK errors; never throw.
-- **Chronological Sort**: Messages sorted by `time.created` (unsorted from SDK).
+- **Result Returns**: Reads return a `Result`, so an outage is never read as "no sessions".
+- **Parse, Don't Trust**: Mappers take `unknown` and never throw.
+- **Active Window**: Messages cover the window since the latest compaction, not an unlimited transcript.
 - **Dual-Condition Pruning**: Keep if `(age < cutoff OR index < maxSessions)` to prevent bloat.
 - **Child Tracking**: Sessions with `parentID` represent branches; filtered from main lists.
-- **Local Types Authoritative**: `types.ts` defines the canonical types; SDK types are inputs only.
+- **Title Continuity**: A V2 session is titled `fro-bot: <logical key>`, and the title is re-asserted after each prompt because V2 may regenerate it.
 
 ## ANTI-PATTERNS
 
-| Forbidden                     | Reason                                                                    |
-| ----------------------------- | ------------------------------------------------------------------------- |
-| Extending SDK types directly  | `readonly` mismatch, field name differences, structural incompatibilities |
-| Throwing on SDK errors        | SDK errors are expected; return empty/null instead                        |
-| Unsorted message access       | Messages unordered from SDK; always sort by time                          |
-| Ignoring child sessions       | Must cascade-delete children when parent is pruned                        |
-| Time-only OR count-only prune | Dual-condition needed for balanced retention                              |
+| Forbidden                     | Reason                                             |
+| ----------------------------- | -------------------------------------------------- |
+| Treating a failed list as []  | A listing failure differs from no matching session |
+| Reading database rows         | Ordinary reads go through the server's HTTP routes |
+| Time-only OR count-only prune | Dual-condition needed for balanced retention       |

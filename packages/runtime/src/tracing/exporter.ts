@@ -10,7 +10,7 @@
  * processor drops silently when full. Here every span ends up counted exactly once, as exported (its batch was accepted)
  * or dropped (queue overflow, a failed batch, the circuit open, or abandoned at shutdown).
  *
- * What the SDK's delegate does with a response (read from `@opentelemetry/otlp-exporter-base` 0.219.0, and pinned by
+ * What the SDK's delegate does with a response (read from `@opentelemetry/otlp-exporter-base`, and pinned by
  * `exporter.test.ts`): status up to 299 is success; 429, 502, 503 and 504 and these network errors (ECONNRESET,
  * ECONNREFUSED, EPIPE, ETIMEDOUT, EAI_AGAIN, ENOTFOUND, ENETUNREACH, EHOSTUNREACH) are retried with backoff (1 s growing
  * by 1.5, at most five retries) until the per-batch timeout; every other status is final, a 3xx included: Node's `http`
@@ -21,7 +21,7 @@
  * the next one starts only after the delegate has finished with the last (see `startBatch`).
  */
 
-import type {ReadableSpan, SpanProcessor} from '@opentelemetry/sdk-trace-base'
+import type {ReadableSpan, SpanProcessor} from '@opentelemetry/sdk-trace'
 import type {ScrubbedSpan} from './scrub.js'
 
 import {Buffer} from 'node:buffer'
@@ -29,10 +29,12 @@ import {Buffer} from 'node:buffer'
 import {ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, TraceFlags} from '@opentelemetry/api'
 import {OTLPExporterBase} from '@opentelemetry/otlp-exporter-base'
 import {createOtlpHttpExportDelegate, httpAgentFactoryFromOptions} from '@opentelemetry/otlp-exporter-base/node-http'
-import {JsonTraceSerializer} from '@opentelemetry/otlp-transformer'
+import {JsonTraceSerializer, TraceExporterMetricsHelper} from '@opentelemetry/otlp-transformer'
 import {resourceFromAttributes} from '@opentelemetry/resources'
-import {AlwaysOnSampler, BasicTracerProvider} from '@opentelemetry/sdk-trace-base'
+import {AlwaysOnSampler, TracerProvider} from '@opentelemetry/sdk-trace'
 
+import {trackConnections} from '../net/connection-tracker.js'
+import {isLoopbackEndpoint} from '../net/proxy-env.js'
 import {CONTENT_ATTRIBUTE_NAMES, MARKER, validSpanLinks} from './scrub.js'
 
 /**
@@ -153,6 +155,9 @@ interface Queued {
   readonly size: number
 }
 
+/** The `otel.component.type` the SDK's own OTLP HTTP JSON trace exporter reports (`@opentelemetry/exporter-trace-otlp-http`). */
+const OTLP_HTTP_JSON_SPAN_EXPORTER = 'otlp_http_json_span_exporter'
+
 /** The most content attributes omitted from one span to bring it under the body limit, and the smallest one worth omitting. */
 /** How long the delegate may take to let go of a cancelled request before the transport is given up on. */
 const DRAIN_GRACE_MS = 1_000
@@ -230,7 +235,14 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
   // Set while the request of a batch the watchdog gave up on is being cancelled: nothing may be sent until the delegate lets go.
   let cancelling = false
   let agent: {readonly destroy: () => void} | undefined
-  const makeAgent = httpAgentFactoryFromOptions({keepAlive: true, rejectUnauthorized: true})
+  // The SDK's node transport reads HTTP(S)_PROXY and NO_PROXY into the agent's `proxyEnv`. That default stands for every
+  // endpoint but a loopback one, which is never proxied: Node would send it through HTTP_PROXY like any other host, and the
+  // relay and a same-job collector are only reachable directly. The explicit `undefined` overrides the SDK's own `proxyEnv`.
+  const makeAgent = httpAgentFactoryFromOptions({
+    keepAlive: true,
+    rejectUnauthorized: true,
+    ...(isLoopbackEndpoint(options.url) ? {proxyEnv: undefined} : {}),
+  })
 
   const exporter = new OTLPExporterBase<ReadableSpan[]>(
     createOtlpHttpExportDelegate(
@@ -251,11 +263,27 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
         // turn it off: the credential in a local-mode header goes only to a destination whose certificate verified.
         agentFactory: async protocol => {
           const made = await makeAgent(protocol)
-          agent = options.testing?.ignoreAgentDestroy === true ? undefined : made
+          if (options.testing?.ignoreAgentDestroy === true) {
+            agent = undefined
+          } else {
+            // Through a proxy the socket to it is in no pool until the tunnel is up, so `destroy` alone leaves a pending one open.
+            const connections = trackConnections(made)
+            agent = {
+              destroy: () => {
+                made.destroy()
+                connections.destroyAll()
+              },
+            }
+          }
           return made
         },
       },
       JsonTraceSerializer,
+      // The component type and metrics helper the SDK's own OTLP HTTP trace exporter passes. No meter provider: the exporter's
+      // self-observability metrics are a no-op.
+      OTLP_HTTP_JSON_SPAN_EXPORTER,
+      TraceExporterMetricsHelper,
+      undefined,
     ),
   )
 
@@ -271,16 +299,12 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
     forceFlush: async () => {},
     shutdown: async () => {},
   }
-  const provider = new BasicTracerProvider({
+  const provider = new TracerProvider({
     // Hand-built: no detectors, so no process arguments, host name or environment-derived attributes.
     resource: resourceFromAttributes({...options.resourceAttributes, 'service.name': options.serviceName}),
     sampler: new AlwaysOnSampler(),
     idGenerator,
     spanLimits: SDK_SPAN_LIMITS,
-    generalLimits: {
-      attributeCountLimit: SDK_SPAN_LIMITS.attributeCountLimit,
-      attributeValueLengthLimit: Number.POSITIVE_INFINITY,
-    },
     spanProcessors: [processor],
   })
   const tracer = provider.getTracer(options.serviceName)
@@ -433,7 +457,7 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
       {
         kind: span.kind === 'client' ? SpanKind.CLIENT : SpanKind.INTERNAL,
         startTime: hrTime(span.startMs),
-        attributes: {...span.attributes} as Record<string, string | number | boolean | string[]>,
+        attributes: {...span.attributes},
         // Re-checked here: an id the SDK cannot use would otherwise be dropped without a trace.
         ...(links.length === 0
           ? {}
@@ -544,7 +568,7 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
       // been accepted: a dropped count is an upper bound, and the Action-mode counts header, which only has exported and
       // dropped, reports it the same way).
       // What this does not cancel: the SDK's retry wait. `retrying-transport.js` holds it as a plain, referenced `setTimeout`
-      // (v0.219.0, no handle exposed, and the package's exports map allows no deep import to build the transport ourselves), so
+      // (no handle exposed, and the package's exports map allows no deep import to build the transport ourselves), so
       // a host that waits for its event loop to drain stays up until it fires. That timer is bounded by the request timeout
       // (`requestTimeoutMs`, 10 s): the wait is at most 5 s of backoff, or a server-sent `Retry-After` up to the time left of the
       // request. Measured with `Retry-After: 9`: the process exits about 7.4 s after cleanup returns; without it, about 0.5 to

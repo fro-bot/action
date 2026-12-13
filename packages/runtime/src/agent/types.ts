@@ -8,9 +8,8 @@ export type {LogicalSessionKey, SessionSearchResult, SessionSummary} from '../se
 export type {OutputMode, ResolvedOutputMode, ResponseMode} from '../shared/types.js'
 
 /**
- * A file attached to a prompt: the `{type, mime, url, filename}` shape the OpenCode V1 SDK's `FilePartInput` had, kept
- * as a local structural type so nothing in the shared code depends on the SDK. The V2 prompt takes `{uri, name}`, and
- * the Action maps this shape onto it (`execution-v2.ts`).
+ * A file attached to a prompt, as `{type, mime, url, filename}`. The V2 prompt takes `{uri, name}`, and the Action maps
+ * this shape onto it (`execution-v2.ts`).
  */
 export interface FilePartInput {
   readonly type: 'file'
@@ -19,7 +18,7 @@ export interface FilePartInput {
   readonly filename?: string
 }
 
-/** A text part of a prompt, in the same V1 SDK-compatible shape as {@link FilePartInput}. */
+/** A text part of a prompt, alongside {@link FilePartInput}. */
 export interface TextPartInput {
   readonly type: 'text'
   readonly text: string

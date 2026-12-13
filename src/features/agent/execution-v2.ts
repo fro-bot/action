@@ -51,10 +51,10 @@ const FORM_CANCEL_MESSAGE = 'This run cannot answer questions. Continue without 
 const PERMISSION_REJECT_MESSAGE = "This automated run does not allow this action. Don't retry it; continue without it."
 
 /**
- * Run a prompt to completion on OpenCode V2: the sibling of `executeOpenCode`. The deadline, the one-comment protocol and
- * the result shape are V1's; the retry policy is not: a turn that fails after the send ends the run (V2 retries transient
- * provider errors itself), and only a prompt that never reached a turn is sent again; what changes is the wire (`/api/*` through the runtime remote
- * client over the server handle's authenticated fetch) and where the model and agent live (the session, not the prompt).
+ * Run a prompt to completion on OpenCode V2. A turn that fails after the send ends the run (V2 retries transient
+ * provider errors itself), and only a prompt that never reached a turn is sent again. The wire is `/api/*` through the
+ * runtime remote client over the server handle's authenticated fetch, and the model and agent live on the session, not
+ * the prompt.
  *
  * Release boundary: after the attempt this returns, and `releaseRunV2` (`drain-v2.ts`, called from `run.ts`) decides when
  * the server may go. Root idle is not terminal on V2 (a background child's notice starts a second turn, probe P2), so

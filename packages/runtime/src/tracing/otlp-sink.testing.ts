@@ -4,13 +4,18 @@
  * plugin's `integration.fixture.ts` re-exports it).
  */
 
+import type {Duplex} from 'node:stream'
 import {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
+import dns from 'node:dns'
 import {mkdtempSync, readFileSync, rmSync} from 'node:fs'
 import {createServer} from 'node:http'
 import {createServer as createHttpsServer} from 'node:https'
+import net from 'node:net'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
+import tls from 'node:tls'
 
 export interface SinkRequest {
   readonly method: string
@@ -146,7 +151,9 @@ export function opensslAvailable(): boolean {
  * committed). A client that validates certificates refuses it. Throws when the certificate cannot be made: callers skip
  * only when `opensslAvailable()` is false.
  */
-export async function startTlsSink(options: OtlpSinkOptions = {}): Promise<TlsSink> {
+export async function startTlsSink(
+  options: OtlpSinkOptions & {readonly dnsNames?: readonly string[]} = {},
+): Promise<TlsSink> {
   const dir = mkdtempSync(path.join(tmpdir(), 'tls-sink-'))
   const keyFile = path.join(dir, 'key.pem')
   const certFile = path.join(dir, 'cert.pem')
@@ -168,7 +175,7 @@ export async function startTlsSink(options: OtlpSinkOptions = {}): Promise<TlsSi
         '-subj',
         '/CN=127.0.0.1',
         '-addext',
-        'subjectAltName=IP:127.0.0.1',
+        `subjectAltName=${['IP:127.0.0.1', ...(options.dnsNames ?? []).map(name => `DNS:${name}`)].join(',')}`,
       ],
       {stdio: 'ignore'},
     )
@@ -227,6 +234,115 @@ export async function startTlsSink(options: OtlpSinkOptions = {}): Promise<TlsSi
           rmSync(dir, {recursive: true, force: true})
           resolve()
         })
+      }),
+  }
+}
+
+/**
+ * Makes `host` resolve to 127.0.0.1 for this process, so a test can reach a local sink by a name that does not look like
+ * loopback (a collector that `NO_PROXY` names). It replaces `dns.lookup`, which `net` calls to connect. Returns the restore.
+ */
+export function resolveHostToLoopback(host: string): () => void {
+  const original = dns.lookup
+  const patched = (hostname: string, ...rest: unknown[]): unknown => {
+    if (hostname !== host) return (original as (...args: unknown[]) => unknown)(hostname, ...rest)
+    const callback = rest.at(-1) as (...args: unknown[]) => void
+    const options = rest.length > 1 ? (rest[0] as {all?: boolean} | number | undefined) : undefined
+    process.nextTick(() => {
+      if (typeof options === 'object' && options.all === true) callback(null, [{address: '127.0.0.1', family: 4}])
+      else callback(null, '127.0.0.1', 4)
+    })
+    return undefined
+  }
+  dns.lookup = patched as typeof dns.lookup
+  return () => {
+    dns.lookup = original
+  }
+}
+
+/**
+ * Adds the PEM certificate in `certFile` to this process's default trust, as `NODE_EXTRA_CA_CERTS` does for a child (which
+ * cannot be set in a running process). Returns the restore.
+ */
+export function trustCertificate(certFile: string): () => void {
+  const before = tls.getCACertificates('default')
+  tls.setDefaultCACertificates([...before, readFileSync(certFile, 'utf8')])
+  return () => {
+    tls.setDefaultCACertificates(before)
+  }
+}
+
+export interface FakeProxy {
+  /** `http://127.0.0.1:<port>`: the value for `HTTP_PROXY`. */
+  readonly url: string
+  /** Every request the proxy received: `METHOD target` for a plain one, `CONNECT host:port` for a tunnel, in order. */
+  readonly seen: string[]
+  /** Tunnel sockets the proxy has accepted that are still open on its side (a `stall` proxy's, which it never answers). */
+  readonly openTunnels: () => number
+  readonly stop: () => Promise<void>
+}
+
+/**
+ * A loopback forward proxy that records what it is asked for. A plain request is answered 200 `{}`. A `CONNECT` is refused with
+ * 502, or, with `stall`, accepted and never answered (all of them, or the first n when it is a number), or, with `tunnelTo`, really tunnelled to that loopback port whatever the host asked for (the name is only reachable
+ * through the proxy), so a TLS collector behind it can be reached end to end.
+ */
+export async function startFakeProxy(
+  options: {readonly tunnelTo?: number; readonly stall?: boolean | number} = {},
+): Promise<FakeProxy> {
+  const seen: string[] = []
+  const sockets = new Set<Duplex>()
+  const open = new Set<Duplex>()
+  let stalled = 0
+  const server = createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`)
+    res.writeHead(200, {'content-type': 'application/json'})
+    res.end('{}')
+  })
+  server.on('connect', (req, client) => {
+    seen.push(`CONNECT ${req.url}`)
+    stalled += 1
+    if (options.stall === true || (typeof options.stall === 'number' && stalled <= options.stall)) {
+      // Accepts the CONNECT and never answers: the client's tunnel stays pending until the client closes it.
+      open.add(client)
+      sockets.add(client)
+      client.on('close', () => {
+        open.delete(client)
+        sockets.delete(client)
+      })
+      client.on('error', () => client.destroy())
+      // Read, and ended when the client ends: a proxy socket is half-open and unread until then, so it never reports a close.
+      client.resume()
+      client.on('end', () => client.end())
+      return
+    }
+    if (options.tunnelTo === undefined) {
+      client.end('HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n')
+      return
+    }
+    const upstream = net.connect(options.tunnelTo, '127.0.0.1', () => {
+      client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      upstream.pipe(client)
+      client.pipe(upstream)
+    })
+    for (const socket of [client, upstream]) {
+      sockets.add(socket)
+      socket.on('close', () => sockets.delete(socket))
+      socket.on('error', () => socket.destroy())
+    }
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (address == null || typeof address === 'string') throw new Error('fake proxy did not bind a TCP port')
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    seen,
+    openTunnels: () => open.size,
+    stop: async () =>
+      new Promise<void>(resolve => {
+        for (const socket of sockets) socket.destroy()
+        server.closeAllConnections()
+        server.close(() => resolve())
       }),
   }
 }

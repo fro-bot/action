@@ -1,4 +1,4 @@
-/** V2 sibling of `storage.ts`: reads against a `SessionClientV2`, returning a `Result` so an outage is not "no sessions". */
+/** Reads against a `SessionClientV2`, returning a `Result` so an outage is not "no sessions". */
 
 import type {Result} from '@bfra.me/es/result'
 import type {Logger} from '../shared/logger.js'
