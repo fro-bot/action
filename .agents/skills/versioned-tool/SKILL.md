@@ -14,12 +14,10 @@ This project manages external CLI tools through a **single-source-of-truth versi
 | Tool | Constant | User-facing input | Renovate datasource |
 | --- | --- | --- | --- |
 | OpenCode (action default) | `DEFAULT_OPENCODE_VERSION`, derived from `version` in `packages/runtime/src/shared/opencode-v2-pin.json` | `opencode-version` | Pin-coupled: Renovate bumps the JSON file (see below) |
-| OpenCode (workspace image, V1 default) | `ARG OPENCODE_VERSION` in `deploy/workspace.Dockerfile` | _(internal only)_ | _Release-job coupled — NOT Renovate (see below)_ |
 | OpenCode (workspace image, V2) | `version` in `packages/runtime/src/shared/opencode-v2-pin.json`, read by the workspace build's `version-gate` stage (`OPENCODE_VERSION` build-arg defaults to it) | _(internal only)_ | `github-releases` (`anomalyco/opencode`, major 2 only; custom manager on the JSON file) |
 | Systematic | `DEFAULT_SYSTEMATIC_VERSION` | `systematic-version` | `npm` (`@fro.bot/systematic`) |
-| OpenCode (harness base) | `base_version` in `packages/harness/harness.config.json` | _(internal only — config-JSON, not a TS constant)_ | `github-releases` (`anomalyco/opencode`) |
 
-**Release-job coupled site (not Renovate-tracked):** the workspace `ARG OPENCODE_VERSION` holds the V1 harness build version (`<base>+harness.<sha>`) and is edited by hand; V2 is selected by build-arg instead. Renovate cannot order SemVer build-metadata tags, and `harness-release.yaml` no longer rewrites the ARG or `DEFAULT_OPENCODE_VERSION` (the former `sync-default-version` job is gone). Do not add Renovate `customManager` entries for the ARG — they would be dropped. **Action default and V2 pin:** `DEFAULT_OPENCODE_VERSION` is not a literal; it reads the pin file, so there is nothing to bump in TypeScript. Renovate bumps the JSON file's `version`; its per-asset digests are not Renovate-tracked, so the rule's `postUpgradeTasks` run `bun run postupgrade` (`scripts/sync-opencode-v2-pin.ts`) to regenerate them on the update branch. Any command added there must match the runner's `allowedCommands` (see `scripts/renovate-v2-pin-postupgrade.test.ts`; `node scripts/...` is not allowed). **Plugin `effect` pin:** `@opencode/plugin` pins `effect` exactly, and `packages/opencode-plugin` must match it or `tsc` sees two effect v4 copies; its Renovate rule runs `bun run postupgrade` (`scripts/sync-opencode-plugin-effect.ts`) between two installs, and standalone `effect` updates are disabled in that manifest. See `deploy/README.md` § OpenCode V2. See `docs/solutions/best-practices/cross-libc-build-and-release-safety-2026-06-14.md` §4 and `docs/solutions/workflow-issues/harness-base-version-source-of-truth-2026-06-12.md`.
+**Action default and V2 pin:** `DEFAULT_OPENCODE_VERSION` is not a literal; it reads the pin file, so there is nothing to bump in TypeScript. Renovate bumps the JSON file's `version`; its per-asset digests are not Renovate-tracked, so the rule's `postUpgradeTasks` run `bun run postupgrade` (`scripts/sync-opencode-v2-pin.ts`) to regenerate them on the update branch. Any command added there must match the runner's `allowedCommands` (see `scripts/renovate-v2-pin-postupgrade.test.ts`; `node scripts/...` is not allowed). **Plugin `effect` pin:** `@opencode/plugin` pins `effect` exactly, and `packages/opencode-plugin` must match it or `tsc` sees two effect v4 copies; its Renovate rule runs `bun run postupgrade` (`scripts/sync-opencode-plugin-effect.ts`) between two installs, and standalone `effect` updates are disabled in that manifest. See `deploy/README.md` § OpenCode V2. See `docs/solutions/best-practices/cross-libc-build-and-release-safety-2026-06-14.md` §4.
 
 ## Quick Start
 
@@ -74,13 +72,13 @@ All default versions live in `packages/runtime/src/shared/constants.ts` (re-expo
 export const DEFAULT_SYSTEMATIC_VERSION = "3.26.4"
 ```
 
-Rules: semver string, no `v` prefix, named `DEFAULT_<TOOL>_VERSION`. This is the ONLY place the version literal appears. (Exception: `DEFAULT_OPENCODE_VERSION` carries the harness build format `<base>+harness.<sha>` and is bumped by the release job, not by hand.)
+Rules: semver string, no `v` prefix, named `DEFAULT_<TOOL>_VERSION`. This is the ONLY place the version literal appears.
 
 #### 2. Import from Installer
 
 Each installer imports the constant. Never duplicate the same version string across files.
 
-**OpenCode derives its constants from a JSON pin file:** `DEFAULT_OPENCODE_VERSION` (runtime constants) reads `opencode-v2-pin.json`, which also records the per-asset sha256 digests. Do not re-introduce a literal; the V1 harness build is selected only by pinning `opencode-version` explicitly.
+**OpenCode derives its constants from a JSON pin file:** `DEFAULT_OPENCODE_VERSION` (runtime constants) reads `opencode-v2-pin.json`, which also records the per-asset sha256 digests. Do not re-introduce a literal.
 
 #### 3. Add Renovate Tracking
 

@@ -42,7 +42,7 @@ export async function ensureOpenCodeAvailable(
   }
 
   // These take different halves of the same install on purpose. `addToPath` wants the directory;
-  // OPENCODE_PATH is read back as an executable — by @fro.bot/harness's `resolveBinary()` and by every child
+  // OPENCODE_PATH is read back as an executable by every child
   // that inherits it (filterAgentEnv allows the OPENCODE_ prefix through). Assigning the directory here made
   // them exec it.
   setupAdapter.addToPath(setupResult.opencodePath)

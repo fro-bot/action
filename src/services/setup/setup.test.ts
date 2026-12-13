@@ -466,9 +466,8 @@ describe('setup', () => {
       expect(vi.mocked(core.setOutput).mock.calls.map(call => call[0])).not.toContain('auth-json-path')
 
       // #and the setup action does not export OPENCODE_PATH. RFC-012 says so, and that claim is
-      // load-bearing: the variable is read back as an executable by verifyOpenCodeAvailable and by
-      // @fro.bot/harness's resolveBinary(), while this action's own value here is the directory.
-      // Exporting it would put a directory somewhere three consumers spawn.
+      // load-bearing: the variable is read back as an executable by verifyOpenCodeAvailable, while
+      // this action's own value here is the directory. Exporting it would put a directory somewhere it is spawned.
       // Asserted on the call arguments rather than with `not.toHaveBeenCalledWith(..., anything())`:
       // expect.anything() does not match undefined, so an export wired to an optional field --
       // exactly the shape a regression would take -- would slip past that form.
