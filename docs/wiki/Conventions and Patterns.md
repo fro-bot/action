@@ -70,7 +70,7 @@ export function restoreCache(options: CacheOptions, logger: Logger): Promise<Cac
 
 This injection pattern makes testing straightforward: tests pass a mock logger and can assert on log output without touching global state.
 
-Error rendering has a shared boundary too. `toErrorMessage` in `packages/runtime/src/shared/errors.ts` safely describes caught values, returning `[unprintable error]` if coercion itself fails. `formatSdkError` handles SDK response envelopes separately: it prefers their nested message, then message/name/type fields, and finally JSON, with a 500-character ceiling. These are diagnostic helpers, not classifiers or sanitizers; structured evidence and the injected logger's redaction still carry those responsibilities.
+Error rendering has a shared boundary too. `toErrorMessage` in `packages/runtime/src/shared/errors.ts` safely describes caught values, returning `[unprintable error]` if coercion itself fails. It is a diagnostic helper, not a classifier or sanitizer; structured evidence and the injected logger's redaction still carry those responsibilities.
 
 Small compatibility adapters remain beside their consumers. For example, `packages/gateway/src/execute/runtime-logger.ts` bridges gateway logging to runtime callbacks, while repository parsing and entity-reference interpretation live in shared runtime modules. This keeps transport-specific adaptation local without multiplying definitions of the same data contract.
 
@@ -90,7 +90,7 @@ The `!` operator is only allowed on actual `boolean` types. This eliminates an e
 
 Recoverable errors use `Result<T, E>` from `@bfra.me/es` rather than exceptions. This makes error handling explicit at the type level — callers must check the result before accessing the value.
 
-Exceptions are reserved for truly unexpected failures (programmer errors, system failures). SDK operations in the session module take this further: they return empty arrays or `null` on failure, never throwing.
+Exceptions are reserved for truly unexpected failures (programmer errors, system failures). Session reads in the runtime take this further: they return a `Result` and never throw, so an outage is not read as an empty list.
 
 ## Named Outcomes Over Booleans
 
@@ -145,7 +145,7 @@ A recurring distinction in the harness's safety logic is worth stating on its ow
 
 ## Defaulting on Unset or Empty
 
-Environment-driven defaults in this project check for **unset or empty**, never presence alone, and let an explicit operator value win in either direction. The reason is specific to the deployment surface: GitHub Actions materializes an unset `env:` input as an empty string rather than an absent key, so a presence-only check sees a variable that "exists" and skips its own default, while the downstream consumer's boolean parsing does not read an empty string as true. The result is a default that silently never applies. The convention was established for the OpenCode file-watcher flag and reused verbatim for background subagents (see [[Setup and Configuration]]).
+Environment-driven defaults in this project check for **unset or empty**, never presence alone, and let an explicit operator value win in either direction. The reason is specific to the deployment surface: GitHub Actions materializes an unset `env:` input as an empty string rather than an absent key, so a presence-only check sees a variable that "exists" and skips its own default, while the downstream consumer's boolean parsing does not read an empty string as true. The result is a default that silently never applies. The convention applies to every environment-driven default (see [[Setup and Configuration]]).
 
 ## Testing Conventions
 
@@ -159,7 +159,7 @@ Test files use BDD-style comments to structure assertions:
 // #then — returns hit: false
 ```
 
-External dependencies (`@actions/core`, `@actions/github`, `@opencode-ai/sdk`) are mocked with `vi.mock()`. Internal modules are not mocked — tests exercise real code paths through the layer below.
+External dependencies (`@actions/core`, `@actions/github`) are mocked with `vi.mock()`. Internal modules are not mocked — tests exercise real code paths through the layer below.
 
 The root `vitest.config.ts` supplies a setup file before each test file imports application modules. `scripts/vitest-home-isolation.ts` redirects HOME and the XDG config, data, state, and cache paths into a disposable temporary tree, so tests that exercise default path resolution do not touch a developer's OpenCode history or credentials. It verifies that `os.homedir()` follows the override and fails rather than running unisolated.
 

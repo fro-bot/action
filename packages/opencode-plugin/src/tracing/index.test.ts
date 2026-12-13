@@ -601,7 +601,7 @@ describe('startTracing', () => {
     })
   })
 
-  it('closes spans still open at stop as interrupted and incomplete', async () => {
+  it('closes spans still open at stop as unknown, incomplete and shutdown', async () => {
     // #given a turn that has started and not finished
     const target = await sink()
     const fake = fakeObserverHost()
@@ -625,11 +625,13 @@ describe('startTracing', () => {
     await handle.stop()
     fake.end()
 
-    // #then the root and the request were exported, marked interrupted and incomplete
+    // #then the root and the request were exported, outcome unknown, marked incomplete and shutdown
     const text = target.accepted()[0]?.text ?? ''
     expect(text).toContain('"incomplete"')
+    expect(text).toContain('"shutdown"')
     expect(text).toContain('fro_bot.outcome')
-    expect(text).toMatch(/interrupted/)
+    expect(text).toContain('"unknown"')
+    expect(text).not.toMatch(/interrupted/)
   })
 
   it('stays inside the cleanup bound when the destination never answers, and counts the spans dropped', async () => {

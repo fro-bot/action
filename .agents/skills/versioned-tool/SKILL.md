@@ -29,7 +29,7 @@ This project manages external CLI tools through a **single-source-of-truth versi
 2. Verify the installer imports that constant (not a duplicate string).
 3. For user-facing tools, verify `src/harness/config/inputs.ts` falls back to the constant.
 4. Update any docs that surface the pinned default.
-5. If the bump pulls an npm package published within the last 3 days (e.g. `@opencode-ai/sdk` on a same-day OpenCode bump), `bun install` refuses it under `bunfig.toml`'s `minimumReleaseAge` — add a temporary `minimumReleaseAgeExcludes = ["<pkg>"]` and file a removal reminder for when the window clears (precedent: PRs #1066, #1084).
+5. If the bump pulls an npm package published within the last 3 days (e.g. `@fro.bot/opencode-plugin` on a same-day plugin bump), `bun install` refuses it under `bunfig.toml`'s `minimumReleaseAge` — add a temporary `minimumReleaseAgeExcludes = ["<pkg>"]` and file a removal reminder for when the window clears (precedent: PRs #1066, #1084).
 6. Run: `bun run test && bun run lint && bun run build`.
 
 ### Add a new external tool

@@ -230,13 +230,13 @@ describe('checkBfraMeExemptions', () => {
   it('does not widen the @opencode scope to look-alikes, nested paths or versioned entries', () => {
     // #given entries that resemble the scope but are not a bare @opencode/<name> package
     const check = checkBfraMeExemptions(
-      ['@opencode-ai/sdk', '@opencode/', '@opencode/plugin/extra', '@opencode/plugin@2.2.0', 'opencode'],
+      ['@opencode-ai/plugin', '@opencode/', '@opencode/plugin/extra', '@opencode/plugin@2.2.0', 'opencode'],
       [],
     )
 
     // #when / #then
     expect(check.invalidExcludes).toEqual([
-      '@opencode-ai/sdk',
+      '@opencode-ai/plugin',
       '@opencode/',
       '@opencode/plugin/extra',
       '@opencode/plugin@2.2.0',

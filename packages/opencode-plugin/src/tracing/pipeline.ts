@@ -107,7 +107,7 @@ export interface TracePipeline {
   /** Cheap: appends and schedules. Never throws. */
   readonly observe: (observation: Observation) => void
   /**
-   * Runs what is pending, closes every open span as interrupted and incomplete, and stops, working for at most `budgetMs`
+   * Runs what is pending, closes every open span as unknown, incomplete and shutdown, and stops, working for at most `budgetMs`
    * (one scrub can run over it, never more). What it has not done by then is dropped and counted, and its snapshots
    * released, so the caller can give the exporter the rest of its own bound.
    */

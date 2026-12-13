@@ -30,17 +30,15 @@ import {classifyNoticeSettlement, createSubagentNoticeLog, readLedgerState} from
 import {toolArgumentV2} from './tool-argument-v2.js'
 
 /**
- * Event loop for a run on OpenCode V2: the sibling of `streaming.ts`.
+ * Event loop for a run on OpenCode V2.
  *
- * What V2 changes here, and what stays:
  * - The wire. Frames are mapped by the runtime mapper (`mapV2EventStream`), so this loop never reads a raw event name.
  * - Completion. There is no `session.idle`. A root turn ends with `session.execution.succeeded`, `.failed` or
  *   `.interrupted`; the loop records which on the tracker and tells the attempt (`onRootTerminal`). A new
- *   `execution.started` clears it, because a notice-triggered turn invalidates the earlier result the same way V1's
- *   renewed root activity invalidated an idle candidate.
+ *   `execution.started` clears it, because a notice-triggered turn invalidates the earlier result.
  * - Reasoning. It has its own events and carries no text into this loop, so it cannot reach the console or a response.
  * - Permissions and forms. The Action starts its own loopback server per run, so every ask this process observes
- *   belongs to the run (the same premise as V1). Every permission ask is rejected and every form is cancelled, from
+ *   belongs to the run. Every permission ask is rejected and every form is cancelled, from
  *   any session, fire-and-continue: awaiting either would starve the stream. A failed reply or cancel is logged and
  *   never fails the run.
  * - Ownership. The ledger is adopted from observed background dispatches and settled from notices, as the gateway
@@ -54,7 +52,7 @@ export type RootTerminalV2 =
   | {readonly kind: 'failed'}
   | {readonly kind: 'interrupted'; readonly reason: V2InterruptReason}
 
-/** Mutable by design — updated in place during stream processing, like V1's `ActivityTracker`. */
+/** Mutable by design — updated in place during stream processing. */
 export interface ActivityTrackerV2 {
   /** Any event of an owned session was observed: the turn reached the remote. */
   firstMeaningfulEventReceived: boolean

@@ -106,7 +106,7 @@ export function parseInputs(raw: Record<string, string>): Result<ActionInputs> {
 - RED → GREEN → REFACTOR; write the failing test first, always
 - Test files: colocated `*.test.ts` alongside source
 - BDD comments: `// #given`, `// #when`, `// #then`
-- `vi.mock()` only for external deps (`@actions/core`, `@actions/github`, `@opencode-ai/sdk`)
+- `vi.mock()` only for external deps (`@actions/core`, `@actions/github`)
 - Never delete a failing test — fix the code instead
 
 ## Build & Verification

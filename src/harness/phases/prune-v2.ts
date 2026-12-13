@@ -5,12 +5,11 @@ import {listSessionsForPruningV2} from '@fro-bot/runtime/session-v2'
 import {toErrorMessage} from '../../shared/errors.js'
 
 /**
- * Session pruning on OpenCode V2: the sibling of `pruneSessions` (runtime), which V1 runs before the cache save so the
- * saved database does not grow with every run.
+ * Session pruning on OpenCode V2, run before the cache save so the saved database does not grow with every run.
  *
- * The retention rule is V1's: keep a root session if it was updated within `maxAgeDays` OR it is among the newest
- * `maxSessions`; delete the rest. V1 deleted a root and then each of its children; on V2 `DELETE /api/session/:id` is
- * documented to delete the session and its child sessions, so one call per root is enough.
+ * The retention rule: keep a root session if it was updated within `maxAgeDays` OR it is among the newest
+ * `maxSessions`; delete the rest. `DELETE /api/session/:id` is documented to delete the session and its child sessions,
+ * so one call per root is enough.
  *
  * What it reads: the root sessions created in `directory`, archived ones included, up to the list page bound
  * (`SESSION_LIST_MAX_PAGES` pages of 100 per listing). An overflow-archived session ages out under the same rule as any

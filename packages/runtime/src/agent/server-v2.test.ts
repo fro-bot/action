@@ -643,6 +643,33 @@ describe('startOpenCodeV2Server', () => {
       expect(Date.now() - startedAt).toBeLessThan(3000)
     })
 
+    it('discards the server stderr by default', async () => {
+      // #given a server that writes to stderr, and a caller that does not ask for it
+      const created = fixture({stderrLines: ['never-seen']})
+
+      // #when it starts
+      const result = await start(created)
+
+      // #then stderr was /dev/null: nothing could read it
+      expect(result.success).toBe(true)
+      expect(created.readRecord().stderrIgnored).toBe(true)
+    })
+
+    it('hands the server stderr to a test that opts in with onStderr', async () => {
+      // #given a server that writes to stderr and exits before it listens
+      const created = fixture({exitBeforeListen: 1, stderrLines: ['boom: cannot open database', 'second line']})
+      const chunks: string[] = []
+
+      // #when started with the hook
+      const result = await start(created, {onStderr: chunk => chunks.push(chunk)})
+
+      // #then the hook got what the server wrote, and the child's stderr was a pipe
+      expect(errorOf(result)?.kind).toBe('exited-early')
+      await waitFor(() => chunks.join('').includes('second line'))
+      expect(chunks.join('')).toBe('boom: cannot open database\nsecond line\n')
+      expect(created.readRecord().stderrIgnored).toBe(false)
+    })
+
     it('reports a missing binary as a spawn failure', async () => {
       // #given
       const created = fixture()

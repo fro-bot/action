@@ -59,7 +59,6 @@ const sharedNoExternal = (id: string): boolean => {
   if (id.startsWith('@bfra.me/es')) return true
   if (id.startsWith('@actions/')) return true
   if (id.startsWith('@octokit/auth-app')) return true
-  if (id.startsWith('@opencode-ai/sdk')) return true
   if (id.startsWith('@aws-sdk/')) return true
   if (id.startsWith('@smithy/')) return true
   if (id.startsWith('@fro-bot/runtime')) return true

@@ -57,7 +57,6 @@ vi.mock('@fro-bot/runtime', async importOriginal => {
     ...original,
     createS3Adapter: vi.fn(),
     releaseLock: vi.fn(async () => ({success: true, data: undefined})),
-    pruneSessions: vi.fn(async () => ({prunedCount: 0, remainingCount: 0})),
     syncArtifactsToStore: vi.fn(async () => ({uploaded: 0, failed: 0})),
     syncMetadataToStore: vi.fn(async () => ({success: true})),
   }

@@ -1,6 +1,6 @@
 /**
  * The ONLY module in the Gateway operator push surface allowed to import
- * `web-push`. Wraps `webpush.sendNotification` with:
+ * `web-push`. Wraps its `sendNotification` with:
  *
  *   1. A connect-time SSRF guard — a custom `https.Agent` whose DNS lookup
  *      is intercepted so the address that gets classified is the EXACT
@@ -24,7 +24,7 @@ import type {PushSubscription, RequestOptions} from 'web-push'
 import dns from 'node:dns'
 import https from 'node:https'
 import {isBlockedResolvedAddress} from '@fro-bot/runtime'
-import webpush, {WebPushError} from 'web-push'
+import {sendNotification as sendWebPush, WebPushError} from 'web-push'
 
 /** Maps the string-form family Node's typings allow to the numeric form `dns.lookup` requires. */
 function toNumericFamily(family: LookupOptions['family']): number | undefined {
@@ -117,7 +117,7 @@ function createGuardedLookup(): LookupFunction {
 }
 
 /**
- * Builds the `https.Agent` passed as `options.agent` to `webpush.sendNotification`.
+ * Builds the `https.Agent` passed as `options.agent` to web-push's `sendNotification`.
  *
  * Deliberately never paired with `options.proxy` — web-push IGNORES the
  * agent entirely when a proxy is configured, which would silently reopen
@@ -131,7 +131,7 @@ function createGuardedAgent(): https.Agent {
   // https.Agent#createConnection ultimately forwards its options to
   // tls.connect / net.connect, both of which honor a `lookup` override for
   // hostname resolution. Injecting it here — rather than passing `lookup`
-  // to `webpush.sendNotification` (which has no such option) — is what lets
+  // to web-push's `sendNotification` (which has no such option) — is what lets
   // one custom agent enforce the guard for every request it services.
   agent.createConnection = (...args: Parameters<typeof baseCreateConnection>) => {
     const [options, callback] = args
@@ -182,7 +182,7 @@ export function createPushSender(deps: CreatePushSenderDeps): PushSender {
         // NEVER set `proxy` here — web-push ignores `agent` entirely when
         // `proxy` is set, which would bypass the connect-time SSRF guard.
       }
-      const result = await webpush.sendNotification(subscription, payload, options)
+      const result = await sendWebPush(subscription, payload, options)
       return {outcome: 'accepted', statusCode: result.statusCode}
     } catch (error: unknown) {
       if (error instanceof WebPushError) {

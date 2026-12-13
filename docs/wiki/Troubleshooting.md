@@ -196,7 +196,7 @@ Tracing is independent of the run result. No `Trace relay started` line can mean
 
 A `failed` span on the lifecycle trace means its work failed. A `cache save` span reading `succeeded` with reason `store-only` is a rejected Actions cache write whose object-store copy landed. An `isolation take-back` phase reading `skipped` with reason `never-started` belongs to a run that stopped before the sandbox existed, such as a dedup skip, and does not count toward `failed_phases`. Neither is a fault. Earlier builds marked both as failed. [[Setup and Configuration#Tracing a run]] lists the phases.
 
-A cancelled isolated run can still show its interrupted turn: the Action gives a tracing-enabled server up to three seconds to exit through stdin before killing the namespace. A missing turn after cancellation can still reflect a flush that did not finish or reach the collector in time.
+A cancelled isolated run can still show its turn, with outcome `unknown` and the `incomplete` and `shutdown` marks (the plugin cannot tell a cancel from a restart): the Action gives a tracing-enabled server up to three seconds to exit through stdin before killing the namespace. A missing turn after cancellation can still reflect a flush that did not finish or reach the collector in time.
 
 ### `github-auth-unavailable`
 
@@ -232,8 +232,6 @@ The Action couldn't prove the answer either way. The usual causes:
 - A target has more than 5,000 comments to page through without a match.
 
 ## Model Resolution Failures
-
-SDK failures now retain readable envelope details in diagnostics rather than collapsing to `[object Object]`. The shared `formatSdkError` helper prefers the nested SDK message and bounds the result to 500 characters; an unreadable or unserializable value becomes `[unprintable error]`. These strings are diagnostic descriptions, while retry and terminal-failure decisions retain their structured evidence (`packages/runtime/src/shared/errors.ts`).
 
 `model_not_found` means OpenCode could not resolve the configured provider/model identifier, not that a network request to the model timed out. The Action stops immediately and reports structured diagnostics through `src/features/agent/execution-v2.ts` and the shared formatter in `packages/runtime/src/agent/error-format/format.ts`. The two usual causes are an incorrect identifier and a model catalog that did not load; the latter can occur when the job cannot reach `models.opencode.ai` and the model is not defined explicitly in OpenCode config. Repeating the same turn or increasing its timeout does not repair either configuration problem.
 

@@ -681,7 +681,7 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
     })
   }, 90_000)
 
-  it('exports the final batch, spans still open marked interrupted, when stdin closes, before the server is killed', async () => {
+  it('exports the final batch, spans still open marked unknown, when stdin closes, before the server is killed', async () => {
     // #given a turn whose model response stalls, so the root and the model request are still open, and nothing exported yet
     const steps: FakeStep[] = [{all: ['H-ONE'], text: 'partial answer', hangMs: 60_000}]
     await run({steps}, async h => {
@@ -700,11 +700,14 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
       const spans = h.spans()
       const root = spans.find(isRoot)
       expect(root).toBeDefined()
-      // #and the spans that were open are exported as interrupted and incomplete, none left out
-      expect(root?.attrs['fro_bot.outcome']).toBe('interrupted')
+      // #and the spans that were open are exported as unknown, incomplete and shutdown, none left out, and none as an error
+      expect(root?.attrs['fro_bot.outcome']).toBe('unknown')
       expect(root?.attrs['fro_bot.span.marks']).toContain('incomplete')
+      expect(root?.attrs['fro_bot.span.marks']).toContain('shutdown')
+      expect(root?.status.code).not.toBe(2)
       const chats = spans.filter(span => span.attrs['gen_ai.operation.name'] === 'chat')
-      expect(chats.some(span => span.attrs['fro_bot.outcome'] === 'interrupted')).toBe(true)
+      expect(chats.some(span => span.attrs['fro_bot.outcome'] === 'unknown')).toBe(true)
+      expect(spans.some(span => span.attrs['fro_bot.outcome'] === 'interrupted')).toBe(false)
       expect(h.server.stderr()).toMatch(/tracing stopped, exported [1-9]\d* spans/)
     })
   }, 90_000)

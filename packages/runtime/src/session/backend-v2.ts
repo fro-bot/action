@@ -1,4 +1,4 @@
-/** V2 sibling of `backend.ts`: the smallest structural client surface the storage layer needs; callers adapt to it. */
+/** The smallest structural client surface the storage layer needs; callers adapt to it. */
 
 export interface SessionListQueryV2 {
   /** Exact-string match on the directory the session was created with. */

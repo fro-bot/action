@@ -367,6 +367,25 @@ describe('tool spans', () => {
     expect(interrupted.attributes['fro_bot.outcome']).toBe('interrupted')
   })
 
+  it('exports an unknown span as neither an error nor an interruption', () => {
+    // #given a chat, a tool and an invoke closed unknown at shutdown
+    const marks = ['incomplete', 'shutdown']
+    const chatSpan = exported(chat({status: 'unknown', finishReason: undefined, rawFinishReason: undefined, marks}))
+    const toolSpan = exported(tool({outcome: 'unknown', status: 'unknown', result: undefined, marks}))
+
+    // #then OTel status is unset, no error attributes or events, and no finish reason is invented
+    for (const span of [chatSpan, toolSpan]) {
+      expect(span.status).toEqual({code: 'unset'})
+      expect(span.attributes['fro_bot.outcome']).toBe('unknown')
+      expect(span.attributes['fro_bot.span.marks']).toEqual(marks)
+      expect(span.attributes).not.toHaveProperty(['error.type'])
+      expect(span.attributes).not.toHaveProperty(['langfuse.observation.level'])
+      expect(span.events).toEqual([])
+    }
+    expect(chatSpan.attributes).not.toHaveProperty(['gen_ai.response.finish_reasons'])
+    expect(toolSpan.attributes['fro_bot.tool.outcome']).toBe('unknown')
+  })
+
   it('names the child session a subagent dispatch started', () => {
     // #given
     const span = exported(tool({tool: 'subagent', childSessionId: 'ses_kid'}))

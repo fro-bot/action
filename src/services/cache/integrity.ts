@@ -14,7 +14,7 @@ export type DatabaseUsability = {readonly usable: true} | {readonly usable: fals
  * before anything ever opens it, which is exactly right for a healthy database but says
  * nothing about a structurally corrupt one with no hot WAL to betray it through a failed
  * checkpoint attempt. This probe exists to close that specific gap on the restore path,
- * where a corrupt database would otherwise reach `bootstrapOpenCodeServer` untouched and
+ * where a corrupt database would otherwise reach the OpenCode server untouched and
  * later get re-persisted by `saveCache` under a fresh key — the same self-perpetuating
  * loop this module's checkpoint repair already breaks for the hot-WAL case.
  *

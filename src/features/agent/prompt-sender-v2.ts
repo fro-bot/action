@@ -13,10 +13,10 @@ import {createDeadlineExceededError} from './execution-deadline.js'
 import {runPromptAttemptV2} from './retry-v2.js'
 
 /**
- * Prompt submission on OpenCode V2: the sibling of `prompt-sender.ts`.
+ * Prompt submission on OpenCode V2.
  *
  * The V2 prompt carries only text and files (`PromptInput`): the model and agent are properties of the session, set
- * where the session is created or continued (`execution-v2.ts`), not per prompt as on V1.
+ * where the session is created or continued (`execution-v2.ts`), not per prompt.
  *
  * A failed call is classified by its kind, never by response text: a transport failure, a 5xx, a 408 or a 429 is the
  * retryable `llm_fetch_error` that the loop resends under `MAX_LLM_RETRIES` (the server answered, so nothing was

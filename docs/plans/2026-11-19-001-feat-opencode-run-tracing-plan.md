@@ -352,10 +352,10 @@ Span shape for one turn:
 - Session tool events are the lifecycle of a tool span: the call event opens it and the success or failure event closes it, keyed by call id. The before and after hooks add input and result where they fire. A call the provider executes itself has no hooks and is built from events alone. A call this plugin's own reuse guard rejects is a span with the rejected outcome.
 - Calls made inside a code-execution tool are not separate spans in this release. The outer call's span carries its input and result.
 - Retries are separate model spans with an attempt number where OpenCode exposes the attempt, which it does for a session's model steps. Generate, title and compaction requests are prepared once and retried below the plugin's view, so each is one span whose attempt count is marked unknown. Model output joins its request by order within session and kind, and is left absent when order is not proven.
-- A root closes on idle with nothing outstanding, on failure or interruption after its open children, or on the inactivity bound, marked incomplete. A late report for a closed root starts a continuation trace that names the first. A report delivered inside a later turn's execution has its follow-on work in that turn's trace, naming the dispatching turn. The origin document states both exceptions.
+- A root closes on idle with nothing outstanding, on failure or interruption after its open children, or on the inactivity bound, marked incomplete. At the bound, a root whose execution never ended is `unknown` and also marked inactive; one whose execution ended keeps its outcome. A late report for a closed root starts a continuation trace that names the first. A report delivered inside a later turn's execution has its follow-on work in that turn's trace, naming the dispatching turn. The origin document states both exceptions.
 - Manual compaction and generate requests outside any execution get a small standalone trace.
 - Tool results cut by the tool itself keep that fact as a marker, separate from the plugin's own truncation.
-- Cleanup closes every open span as interrupted and incomplete, and releases all state.
+- Cleanup closes every open span as unknown, incomplete and shutdown, and releases all state. `interrupted` is kept for an observed abort.
 
 **Execution note:** Record the fixtures first, then build the model test-first from them.
 
@@ -381,7 +381,7 @@ Span shape for one turn:
 - Edge case: a restored session's first new turn yields spans for that turn only.
 - Error path: an execution failure closes the root with an error status after its open children.
 - Edge case: a subagent that never reports leaves its root closed by the inactivity bound and marked incomplete; a later report starts a continuation trace.
-- Edge case: cleanup with spans open closes them as interrupted and leaves no state.
+- Edge case: cleanup with spans open closes them as unknown and leaves no state; a span already settled, or interrupted by `execution.interrupted`, keeps its outcome.
 - Integration: the long-session fixture, with a compaction, a retry, a background subagent and several large tool results, yields every model and tool span with its identity.
 
 **Verification:** Every recorded fixture replays to the expected span tree with exact parents. A closed root leaves only a bounded record of its trace id, kept so a continuation can name it. When that record has expired, a late report starts an unattributed trace.
@@ -465,7 +465,7 @@ Span shape for one turn:
 - Edge case: pending copies over their bound export the span with content marked omitted.
 - Edge case: `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_RESOURCE_ATTRIBUTES` in the environment change nothing the plugin sends.
 - Edge case: a sink that echoes the request body in an error response does not get that body into the log.
-- Integration: the server is stopped with stdin close; the final batch reaches the sink before the kill, and spans still open are exported as interrupted.
+- Integration: the server is stopped with stdin close; the final batch reaches the sink before the kill, and spans still open are exported as unknown.
 - Edge case: the exported resource carries no process arguments.
 
 **Verification:** The real-binary suite passes three times in a row against the loopback sink.

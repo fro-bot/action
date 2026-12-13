@@ -401,9 +401,19 @@ flowchart LR
 - The `Workspace Image Smoke Test` and `Gateway Image Smoke Test` required checks run and pass on the PR.
 - After release, the infra pin bump deploys, and a plain mention plus a Deny on an approval both behave as before.
 
-- [ ] **Unit 5: Delete the V1 runtime and `@opencode-ai/sdk`**
+- [x] **Unit 5: Delete the V1 runtime and `@opencode-ai/sdk`**
 
 **Goal:** No source file, lockfile entry or bundle references `@opencode-ai/sdk`.
+
+**As built:** these differ from the file list below.
+
+- `session/backend.ts` was the SDK client type behind every V1 session reader, so its readers went with it: `discovery.ts`, `storage.ts`, `search.ts`, `prune.ts`, `title-reassert.ts` and `writeback.ts`, with their tests and `discovery-integration.test.ts` (it covered only the deleted V1 modules). `logical-key.ts` keeps `buildLogicalKey` and `buildSessionTitle`, which the V2 path uses.
+- `session/types.ts` keeps only the shapes that prompt building and `search-v2.ts` use. The V1 session, message and part types are gone.
+- `DEFAULT_PRUNING_CONFIG` moved to `packages/runtime/src/shared/constants.ts`, because `release-v2.ts` uses it.
+- `NON_INTERACTIVE_OPENCODE_CLIENT` and the readiness and quiescence constants went with `server.ts`; `formatSdkError` had no caller left and went too.
+- `packages/harness/src/opencode-sdk-smoke.test.ts` is deleted, because it imported the SDK. The rest of the harness package is Unit 7.
+- `ARCHITECTURE.md` and the wiki drop the file-watcher section, and the question-tool section now describes the V2 permission rule.
+
 
 **Requirements:** R3, R7
 

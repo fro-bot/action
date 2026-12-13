@@ -13,9 +13,8 @@ import {toErrorMessage} from '../../shared/errors.js'
 /**
  * The session reads of a V2 run: prior-work context and logical-key continuity, over the server's own HTTP routes.
  *
- * V1 read sessions through the SDK client (`listSessions`, `searchSessions`, `resolveSessionForLogicalKey`). V2 has
- * runtime siblings for the first two (`listSessionsV2`, `searchSessionsV2`, over a `SessionClientV2`) and none for
- * continuity, which is added here. The `fro-bot` plugin's session tools adapt the same `SessionClientV2` over the
+ * Prior-work reads go through the runtime's `listSessionsV2` and `searchSessionsV2` over a `SessionClientV2`; continuity
+ * is resolved here. The `fro-bot` plugin's session tools adapt the same `SessionClientV2` over the
  * plugin context; this adapts it over `handle.fetch`, so both read V2 sessions through the same mappers and see the same
  * ids and titles.
  *
@@ -101,7 +100,7 @@ export async function resolveSessionForLogicalKeyV2(
 const RECENT_SESSION_LIMIT = 10
 const PRIOR_WORK_LIMIT = 5
 
-/** Recent sessions and prior-work matches for the prompt. Each part fails soft to empty, as V1's eager strategy does. */
+/** Recent sessions and prior-work matches for the prompt. Each part fails soft to empty. */
 export async function prepareSessionContextV2(options: {
   readonly reader: SessionClientV2
   readonly workspacePath: string

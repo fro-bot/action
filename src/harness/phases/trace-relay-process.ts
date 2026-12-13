@@ -7,7 +7,7 @@ import {spawn} from 'node:child_process'
 import process from 'node:process'
 import {fileURLToPath} from 'node:url'
 import {err, ok} from '@bfra.me/es/result'
-import {encodeTraceRelayConfig, parseTraceRelayChildLine, parseTraceRelayConfig} from '@fro-bot/runtime'
+import {encodeTraceRelayConfig, parseTraceRelayChildLine, parseTraceRelayConfig, pickProxyEnv} from '@fro-bot/runtime'
 
 /**
  * Runs the trace relay as a child process and supervises it, fail-soft.
@@ -22,8 +22,11 @@ import {encodeTraceRelayConfig, parseTraceRelayChildLine, parseTraceRelayConfig}
  * relay's death to the server's lifetime or to the run's persistence decision.
  *
  * SECURITY INVARIANTS:
- * 1. The child gets an empty environment, no arguments but its script, and no credential anywhere but its stdin. The
- *    credential and the URL are never kept in the returned handle, and never logged.
+ * 1. The child's environment is empty except for proxy settings and NODE_EXTRA_CA_CERTS: those of HTTP_PROXY, HTTPS_PROXY,
+ *    NO_PROXY, their lowercase forms and NODE_EXTRA_CA_CERTS (a CA bundle path, not a secret) that are set in the Action's
+ *    environment, and nothing else (`pickProxyEnv`). It gets no arguments but its script, and no credential anywhere but its
+ *    stdin. The credential and the URL are never kept in the returned
+ *    handle, and never logged.
  * 2. The exit watcher is registered at spawn. An exit this module did not ask for, after the start succeeded, is latched as
  *    a crash and logged once, however late it comes.
  * 3. `stop` marks the stop as intentional before it closes stdin, closes stdin, allows a short grace, then kills the
@@ -93,6 +96,8 @@ export interface StartTraceRelayProcessOptions {
    * `cancelled` error. Used by the signal teardown through {@link createTraceRelayLaunch}.
    */
   readonly signal?: AbortSignal
+  /** Where the proxy settings are read from. Default `process.env`. */
+  readonly env?: NodeJS.ProcessEnv
   readonly deps?: {readonly killGroup?: (pid: number, signal: NodeJS.Signals) => void}
 }
 
@@ -265,7 +270,7 @@ async function startTraceRelayProcessUnwatched(
   let child: ChildProcess
   try {
     child = spawn(launcher.command, [...launcher.args], {
-      env: {},
+      env: pickProxyEnv(options.env ?? process.env),
       cwd: '/',
       stdio: ['pipe', 'pipe', 'ignore'],
       detached: process.platform !== 'win32',

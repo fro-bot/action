@@ -1,4 +1,4 @@
-/** V2 sibling of `storage-mappers.ts`: parse raw V2 session payloads; every mapper takes `unknown` and never throws. */
+/** Parse raw V2 session payloads; every mapper takes `unknown` and never throws. */
 
 import type {SessionInfoV2} from './types-v2.js'
 

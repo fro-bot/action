@@ -123,12 +123,10 @@
  */
 
 import type {Result} from '@bfra.me/es/result'
-import type {SessionClient} from '../session/backend.js'
 import type {Logger} from '../shared/logger.js'
 import type {OwnershipLedger} from './ownership-ledger.js'
 
 import {err, ok} from '@bfra.me/es/result'
-import {toError} from '../shared/errors.js'
 import {isShellLedgerKey} from './ownership-ledger.js'
 
 /** Bounded interval between reconciliation passes run only because the interval elapsed. */
@@ -339,63 +337,6 @@ export function createLedgerReconciler(options: CreateLedgerReconcilerOptions): 
       if (disposed) return
       disposed = true
       clearInterval(handle)
-    },
-  }
-}
-
-/**
- * Default adapter backed by a real `SessionClient` (the SDK client both the
- * Action and the gateway ultimately hold). The gateway wraps this behind
- * `packages/gateway/src/runtime-effect.ts`, following the pattern that file
- * already uses for every other runtime primitive: `Effect.tryPromise` around
- * this adapter's Promise-returning, `Result`-yielding methods, flat-mapped
- * into `Effect.succeed`/`Effect.fail` on the `success` discriminant. Because
- * this shape returns `Result` instead of throwing, that wrap needs no special
- * casing beyond what every other `*Effect` wrapper already does. The Action
- * consumes it directly, since it has no equivalent Effect boundary.
- *
- * `directory` is required: `session.status` is scoped to one directory instance and
- * returns `{}` for a directory with no sessions, so it must be the directory the
- * reconciled sessions run in. It is sent on `children` too, for the same scoping.
- */
-export function createSdkLedgerReconcileAdapter(client: SessionClient, directory: string): LedgerReconcileAdapter {
-  return {
-    children: async (
-      parentSessionId: string,
-      signal?: AbortSignal,
-    ): Promise<Result<readonly LedgerReconcileChild[], Error>> => {
-      try {
-        // Per-request `signal` rides in the same options object as `path`/`query`: the SDK's generated `Config`
-        // extends `RequestInit` (`@opencode-ai/sdk` dist/gen/client/types.gen.d.ts) and `request()` spreads the
-        // options into `new Request(url, requestInit)` (dist/gen/client/client.gen.js). Only added when given, so
-        // a caller with no signal sends exactly the options it always did.
-        const response = await client.session.children({
-          path: {id: parentSessionId},
-          query: {directory},
-          ...(signal === undefined ? {} : {signal}),
-        })
-        if (response.error != null || response.data == null) {
-          return err(toError(response.error ?? 'session.children returned no data'))
-        }
-        if (!Array.isArray(response.data)) {
-          return err(new Error('session.children returned a non-array payload'))
-        }
-        return ok(response.data.map(session => ({id: session.id})))
-      } catch (error) {
-        return err(toError(error))
-      }
-    },
-
-    liveSessionIds: async (signal?: AbortSignal): Promise<Result<ReadonlySet<string>, Error>> => {
-      try {
-        const response = await client.session.status({query: {directory}, ...(signal === undefined ? {} : {signal})})
-        if (response.error != null || response.data == null) {
-          return err(toError(response.error ?? 'session.status returned no data'))
-        }
-        return ok(new Set(Object.keys(response.data)))
-      } catch (error) {
-        return err(toError(error))
-      }
     },
   }
 }

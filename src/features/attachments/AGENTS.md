@@ -1,11 +1,10 @@
 # ATTACHMENTS MODULE
 
-**RFC:** RFC-014 File Attachment Processing
-**Status:** Completed
+**RFC:** RFC-014 File Attachment Processing **Status:** Completed
 
 ## OVERVIEW
 
-Processes file attachments (images, PDFs, text, etc.) extracted from GitHub issue/PR comments for multi-modal agent interactions via the OpenCode SDK.
+Processes file attachments (images, PDFs, text, etc.) extracted from GitHub issue/PR comments for multi-modal agent interactions.
 
 ## ARCHITECTURE
 
@@ -19,13 +18,13 @@ Comment body → parseAttachmentUrls() → downloadAttachments() → validateAtt
 
 ## WHERE TO LOOK
 
-| Component      | File            | Responsibility                                      |
-| -------------- | --------------- | --------------------------------------------------- |
-| **Downloader** | `downloader.ts` | Secure download with redirect validation (185 L)    |
-| **Parser**     | `parser.ts`     | Extract attachment URLs from markdown/HTML (112 L)  |
-| **Validator**  | `validator.ts`  | MIME type and size limit enforcement (114 L)        |
-| **Injector**   | `injector.ts`   | Build SDK `FilePartInput[]` from attachments (81 L) |
-| **Types**      | `types.ts`      | Type definitions, limits (92 L)                     |
+| Component      | File            | Responsibility                                                             |
+| -------------- | --------------- | -------------------------------------------------------------------------- |
+| **Downloader** | `downloader.ts` | Secure download with redirect validation (185 L)                           |
+| **Parser**     | `parser.ts`     | Extract attachment URLs from markdown/HTML (112 L)                         |
+| **Validator**  | `validator.ts`  | MIME type and size limit enforcement (114 L)                               |
+| **Injector**   | `injector.ts`   | Rewrite the body and build `FilePartInput[]` for `AttachmentResult` (81 L) |
+| **Types**      | `types.ts`      | Type definitions, limits (92 L)                                            |
 
 ## KEY EXPORTS
 
@@ -33,7 +32,7 @@ Comment body → parseAttachmentUrls() → downloadAttachments() → validateAtt
 parseAttachmentUrls(body) // Extract URLs from GitHub comment
 downloadAttachments(urls, token, limits, logger) // Secure download with token
 validateAttachments(attachments, limits, logger) // MIME/size validation
-buildAttachmentResult(body, urls, validated, skipped) // Build SDK payload
+buildAttachmentResult(body, urls, validated, skipped) // Build the attachment result
 cleanupTempFiles(tempFiles, logger) // ALWAYS call in finally block
 ```
 

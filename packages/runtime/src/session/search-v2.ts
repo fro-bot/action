@@ -1,4 +1,4 @@
-/** V2 sibling of `search.ts`: listing, content search (reads at most `SEARCH_MAX_SESSIONS` sessions) and summaries. */
+/** Session listing, content search (reads at most `SEARCH_MAX_SESSIONS` sessions) and summaries. */
 
 import type {Result} from '@bfra.me/es/result'
 import type {Logger} from '../shared/logger.js'
