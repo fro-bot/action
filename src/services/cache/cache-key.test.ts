@@ -305,69 +305,47 @@ describe('V2 cache keys', () => {
   }
 
   it('builds the primary key under the opencode-v2-storage prefix', () => {
-    // #given standard components #when building the V2 primary key
-    const key = buildPrimaryCacheKey(components, 'v2')
+    // #given standard components #when building the primary key
+    const key = buildPrimaryCacheKey(components)
 
     // #then it uses the V2 prefix
     expect(key).toBe('opencode-v2-storage-github-owner-repo-main-Linux')
   })
 
-  it('builds branch-scoped then repo-scoped V2 restore keys', () => {
-    // #given standard components #when building the V2 restore keys
-    const keys = buildRestoreKeys(components, 'v2')
+  it('builds branch-scoped then repo-scoped restore keys', () => {
+    // #given standard components #when building the restore keys
+    const keys = buildRestoreKeys(components)
 
-    // #then the order is the same as V1's, under the V2 prefix
+    // #then the narrower branch prefix comes first
     expect(keys).toEqual(['opencode-v2-storage-github-owner-repo-main-', 'opencode-v2-storage-github-owner-repo-'])
   })
 
   it('builds the save key with run, attempt and identity suffixes', () => {
-    // #given a run, an attempt and a job identity #when building the V2 save key
-    const key = buildSaveCacheKey(components, 42, 2, 'fro-bot-observe', 'v2')
+    // #given a run, an attempt and a job identity #when building the save key
+    const key = buildSaveCacheKey(components, 42, 2, 'fro-bot-observe')
 
-    // #then it is the V2 primary key plus the same suffixes V1 uses
+    // #then it is the primary key plus the run, attempt and identity suffixes
     expect(key).toBe('opencode-v2-storage-github-owner-repo-main-Linux-42-2-fro-bot-observe')
-  })
-
-  it('defaults to V2 keys, and builds V1 keys only when asked', () => {
-    // #given no generation #when building each key
-    // #then the V2 prefix is used, so a save that names no generation can never write a V1 entry
-    expect(buildPrimaryCacheKey(components)).toBe('opencode-v2-storage-github-owner-repo-main-Linux')
-    expect(buildPrimaryCacheKey(components)).toBe(buildPrimaryCacheKey(components, 'v2'))
-    expect(buildRestoreKeys(components)).toEqual(buildRestoreKeys(components, 'v2'))
     expect(buildSaveCacheKey(components, 42, 2, null)).toBe('opencode-v2-storage-github-owner-repo-main-Linux-42-2')
-    expect(buildSaveCacheKey(components, 42, 2, null)).toBe(buildSaveCacheKey(components, 42, 2, null, 'v2'))
-
-    // #and the V1 keys (the restore fallback) still need the explicit generation
-    expect(buildPrimaryCacheKey(components, 'v1')).toBe('opencode-storage-github-owner-repo-main-Linux')
-    expect(buildSaveCacheKey(components, 42, 2, null, 'v1')).toBe('opencode-storage-github-owner-repo-main-Linux-42-2')
   })
 
-  it('never matches a V2 key with a V1 restore-key prefix, nor a V1 key with a V2 prefix', () => {
-    // #given a V1 and a V2 save key for the same run, and both generations' restore keys
-    const v1Save = buildSaveCacheKey(components, 42, 1, null, 'v1')
-    const v2Save = buildSaveCacheKey(components, 42, 1, null, 'v2')
-    const v1Restore = buildRestoreKeys(components, 'v1')
-    const v2Restore = buildRestoreKeys(components, 'v2')
+  it('builds no key or restore prefix that matches a V1 entry', () => {
+    // #given a V1 cache entry saved by an older run
+    const v1Entry = 'opencode-storage-github-owner-repo-main-Linux-42-1'
 
-    // #then neither generation's prefixes match the other's keys
-    for (const prefix of v1Restore) {
-      expect(v2Save.startsWith(prefix)).toBe(false)
-      expect(v1Save.startsWith(prefix)).toBe(true)
+    // #when building every key and prefix a V2 run uses
+    const keys = [
+      buildPrimaryCacheKey(components),
+      buildSaveCacheKey(components, 42, 1, null),
+      ...buildRestoreKeys(components),
+      ...buildRestoreTiers(components).map(tier => tier.key),
+    ]
+
+    // #then none of them is a prefix of the V1 entry, and none starts with the V1 prefix
+    for (const key of keys) {
+      expect(v1Entry.startsWith(key)).toBe(false)
+      expect(key.startsWith('opencode-storage-')).toBe(false)
     }
-    for (const prefix of v2Restore) {
-      expect(v1Save.startsWith(prefix)).toBe(false)
-      expect(v2Save.startsWith(prefix)).toBe(true)
-    }
-  })
-
-  it("does not start the V2 prefix with V1's prefix", () => {
-    // #given the two generations' repo-scoped prefixes
-    const [, v1Repo] = buildRestoreKeys(components, 'v1')
-    const [, v2Repo] = buildRestoreKeys(components, 'v2')
-
-    // #then neither is a prefix of the other
-    expect(v2Repo?.startsWith(v1Repo as string)).toBe(false)
-    expect(v1Repo?.startsWith(v2Repo as string)).toBe(false)
   })
 })
 
@@ -379,16 +357,14 @@ describe('buildRestoreTiers', () => {
     os: 'Linux',
   }
 
-  it('orders the tiers as V2 branch, V1 branch, V2 repo, V1 repo', () => {
+  it('orders the tiers as V2 branch, then V2 repo, with no V1 tier', () => {
     // #given a run #when building the tiers
     const tiers = buildRestoreTiers(components)
 
-    // #then V2 is tried before V1 at each scope, and branch before repo
+    // #then branch comes before repo and only the V2 prefix is asked for
     expect(tiers).toEqual([
-      {generation: 'v2', scope: 'branch', key: 'opencode-v2-storage-github-owner-repo-main-'},
-      {generation: 'v1', scope: 'branch', key: 'opencode-storage-github-owner-repo-main-'},
-      {generation: 'v2', scope: 'repo', key: 'opencode-v2-storage-github-owner-repo-'},
-      {generation: 'v1', scope: 'repo', key: 'opencode-storage-github-owner-repo-'},
+      {scope: 'branch', key: 'opencode-v2-storage-github-owner-repo-main-'},
+      {scope: 'repo', key: 'opencode-v2-storage-github-owner-repo-'},
     ])
   })
 })
@@ -401,36 +377,27 @@ describe('classifyRestoreHit', () => {
     os: 'Linux',
   }
 
-  it('maps an object-store hit to its generation at repo scope', () => {
-    // #given an object-store hit for each generation #when classifying
-    // #then store and generation are carried through
-    expect(classifyRestoreHit(components, {store: 'object-store', generation: 'v2'})).toEqual({
-      store: 'object-store',
-      generation: 'v2',
-      scope: 'repo',
-    })
-    expect(classifyRestoreHit(components, {store: 'object-store', generation: 'v1'})).toEqual({
-      store: 'object-store',
-      generation: 'v1',
-      scope: 'repo',
-    })
+  it('maps an object-store hit to repo scope', () => {
+    // #given an object-store hit #when classifying #then the store is carried through at repo scope
+    expect(classifyRestoreHit(components, {store: 'object-store'})).toEqual({store: 'object-store', scope: 'repo'})
   })
 
   it.each([
-    ['opencode-v2-storage-github-owner-repo-main-Linux', 'v2', 'exact'],
-    ['opencode-v2-storage-github-owner-repo-main-Linux-42-1', 'v2', 'branch'],
-    ['opencode-v2-storage-github-owner-repo-develop-Linux-42-1', 'v2', 'repo'],
-    ['opencode-storage-github-owner-repo-main-Linux', 'v1', 'exact'],
-    ['opencode-storage-github-owner-repo-main-Linux-42-1', 'v1', 'branch'],
-    ['opencode-storage-github-owner-repo-develop-Linux-42-1', 'v1', 'repo'],
-  ] as const)('maps the cache key %s to %s at %s scope', (key, generation, scope) => {
+    ['opencode-v2-storage-github-owner-repo-main-Linux', 'exact'],
+    ['opencode-v2-storage-github-owner-repo-main-Linux-42-1', 'branch'],
+    ['opencode-v2-storage-github-owner-repo-develop-Linux-42-1', 'repo'],
+  ] as const)('maps the cache key %s to %s scope', (key, scope) => {
     // #given a restored cache key #when classifying
-    // #then generation and scope follow from the prefix that matched
-    expect(classifyRestoreHit(components, {store: 'cache', key})).toEqual({store: 'cache', generation, scope})
+    // #then the scope follows from the prefix that matched
+    expect(classifyRestoreHit(components, {store: 'cache', key})).toEqual({store: 'cache', scope})
   })
 
-  it('returns null for a cache key that matches no restore prefix', () => {
-    // #given a key outside both generations #when classifying #then it is unrecognised
-    expect(classifyRestoreHit(components, {store: 'cache', key: 'something-else-entirely'})).toBeNull()
+  it.each([
+    'something-else-entirely',
+    'opencode-storage-github-owner-repo-main-Linux',
+    'opencode-storage-github-owner-repo-main-Linux-42-1',
+  ])('returns null for the cache key %s, which matches no restore prefix', key => {
+    // #given a key outside the V2 prefix, including a V1 entry #when classifying #then it is unrecognised
+    expect(classifyRestoreHit(components, {store: 'cache', key})).toBeNull()
   })
 })

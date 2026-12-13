@@ -69,10 +69,11 @@ import {
   buildSandboxLaunch,
   buildTracingLauncherValue,
   createSandboxAccount,
+  DB_V2_MAIN_BASENAME,
+  DB_V2_WAL_BASENAME,
   FRO_BOT_PLUGIN_ID,
   FRO_BOT_PLUGIN_PACKAGE,
   FRO_BOT_PLUGIN_VERSION,
-  getSessionDbBasenames,
   startOpenCodeV2Server,
 } from '@fro-bot/runtime'
 import {afterAll, beforeAll, describe, expect, it} from 'vitest'
@@ -1124,9 +1125,9 @@ describe.skipIf(!gated)('isolate-agent session persistence round trip', () => {
   const storagePath = path.join(dataDir, 'storage')
   const authPath = path.join(dataDir, 'auth.json')
   const projectIdPath = path.join(workspace, '.git', 'opencode')
-  const dbName = getSessionDbBasenames('v2').main
+  const dbName = DB_V2_MAIN_BASENAME
   const dbPath = path.join(dataDir, dbName)
-  const walPath = path.join(dataDir, getSessionDbBasenames('v2').wal)
+  const walPath = path.join(dataDir, DB_V2_WAL_BASENAME)
   const components: CacheKeyComponents = {...buildCacheKeyComponents(), repo: 'sandbox-it/persist', ref: 'main'}
   const runId = 4242
   let lifecycle: SandboxLifecycle | undefined
@@ -2334,7 +2335,7 @@ function stateHomeSuite(layout: 'connect' | 'link'): void {
       const note = connect
         ? path.join(stateHome, 'opencode', 'agent-note')
         : path.join(xdgRoot, 'state', 'opencode', 'agent-note')
-      const dbPath = path.join(xdgRoot, 'data', 'opencode', getSessionDbBasenames('v2').main)
+      const dbPath = path.join(xdgRoot, 'data', 'opencode', DB_V2_MAIN_BASENAME)
       const uid = process.getuid?.()
 
       let result: IsolatedRunResult | undefined

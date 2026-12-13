@@ -1,15 +1,13 @@
-import type {SessionGeneration} from '@fro-bot/runtime'
 import type {CacheResult} from '../../shared/types.js'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import process from 'node:process'
-import {createS3Adapter, getSessionDbBasenames, syncSessionsFromStore} from '@fro-bot/runtime'
+import {createS3Adapter, DB_V2_SHM_BASENAME, syncSessionsFromStore} from '@fro-bot/runtime'
 import {STORAGE_VERSION} from '../../shared/constants.js'
 import {toErrorMessage} from '../../shared/errors.js'
 import {NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
 import {buildPrimaryCacheKey, buildRestoreTiers, classifyRestoreHit, type RestoreTier} from './cache-key.js'
 import {
-  buildCachePathsV1Sqlite,
   buildCachePathsV2,
   buildDbFamilyPaths,
   buildDbShmPath,
@@ -82,13 +80,9 @@ export async function cleanStorage(storagePath: string): Promise<void> {
 // from another runner is stale by construction and safe to delete locally — SQLite
 // rebuilds it on demand. Deleting it (rather than waiting for old cache entries to age
 // out) removes the hazard immediately after every restore, cache or object-store.
-async function deleteRestoredShm(
-  storagePath: string,
-  logger: RestoreCacheOptions['logger'],
-  generation: SessionGeneration,
-): Promise<void> {
-  const shmPath = buildDbShmPath(storagePath, generation)
-  const shmName = getSessionDbBasenames(generation).shm
+async function deleteRestoredShm(storagePath: string, logger: RestoreCacheOptions['logger']): Promise<void> {
+  const shmPath = buildDbShmPath(storagePath)
+  const shmName = DB_V2_SHM_BASENAME
   try {
     await fs.unlink(shmPath)
     logger.debug(`Deleted restored ${shmName} (machine-local, stale by construction)`)
@@ -102,7 +96,7 @@ async function deleteRestoredShm(
 }
 
 // The object store carries no generation marker across its two independently-overwritten
-// keys (see DB_TRANSPORTABLE_BASENAMES in packages/runtime/src/session/version.ts), so a
+// keys (see DB_V2_TRANSPORTABLE_BASENAMES in packages/runtime/src/session/version.ts), so a
 // downloaded write-ahead log cannot be trusted to belong to the opencode.db object it
 // arrived beside — unlike an Actions-cache entry, where one archive is one atomic save and
 // a legacy db+wal pair is genuinely consistent by construction. Healthy saves no longer
@@ -138,9 +132,8 @@ async function deleteRestoredShm(
 async function deleteDownloadedObjectStoreWal(
   storagePath: string,
   logger: RestoreCacheOptions['logger'],
-  generation: SessionGeneration,
 ): Promise<void> {
-  const walPath = buildDbWalPath(storagePath, generation)
+  const walPath = buildDbWalPath(storagePath)
   try {
     await fs.unlink(walPath)
     logger.debug('Deleted write-ahead log downloaded from object store (untrusted pairing, see restore.ts)')
@@ -161,10 +154,7 @@ const TIER_ATTRIBUTE = 'fro_bot.cache.tier'
 const tierReason = (result: CacheResult): 'corrupted' | 'hit' | 'miss' =>
   result.corrupted ? 'corrupted' : result.hit ? 'hit' : 'miss'
 
-async function restoreFromObjectStore(
-  options: RestoreCacheOptions,
-  generation: SessionGeneration,
-): Promise<CacheResult> {
+async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<CacheResult> {
   const {storeConfig, storeAdapter, logger, storagePath, components} = options
 
   if (storeConfig?.enabled !== true) {
@@ -186,13 +176,12 @@ async function restoreFromObjectStore(
       components.repo,
       storagePath,
       logger,
-      generation,
     )
 
     if (syncResult.mainDbRestored === true) {
       // The object store sync writes opencode.db beside storagePath; ensure this cache directory exists before returning.
       await fs.mkdir(storagePath, {recursive: true})
-      await deleteRestoredShm(storagePath, logger, generation)
+      await deleteRestoredShm(storagePath, logger)
 
       // A successful object-store restore used to return here, before either integrity
       // check ever ran — the path that wins on restore had no checks. A corrupt or
@@ -243,7 +232,7 @@ async function restoreFromObjectStore(
       error: toErrorMessage(error),
     })
   } finally {
-    await deleteDownloadedObjectStoreWal(storagePath, logger, generation)
+    await deleteDownloadedObjectStoreWal(storagePath, logger)
   }
 
   return {
@@ -265,91 +254,57 @@ function restoreAfterCorruption(restoredKey: string): CacheResult {
   }
 }
 
-/**
- * Object-store restore order: V2 first, then the V1 fallback. The first hit wins. A miss that left corrupted storage
- * behind is reported as corrupted even when a later attempt also misses.
- */
-async function restoreFromObjectStoreTiers(options: RestoreCacheOptions): Promise<CacheResult> {
-  const attempts: readonly SessionGeneration[] = ['v2', 'v1']
-  let corrupted = false
-
-  for (const attempt of attempts) {
-    // A disabled object store has no tier to report: no span, so a run without S3 shows no S3 spans.
-    const tierSpan =
-      options.storeConfig?.enabled === true ? (options.traceSpan ?? NOOP_SPAN).startChild(TIER_SPAN) : NOOP_SPAN
-    tierSpan.setAttribute(TIER_ATTRIBUTE, `s3-${attempt}`)
-    const result = await withSpan(
-      tierSpan,
-      async () => restoreFromObjectStore(options, attempt),
-      restored => ({outcome: 'succeeded', reason: tierReason(restored)}),
-    )
-    if (result.hit === true) {
-      return result
-    }
-    corrupted = corrupted || result.corrupted
-  }
-
-  return {
-    hit: false,
-    key: null,
-    restoredPath: null,
-    corrupted,
-    source: null,
-  }
-}
-
-interface CacheTierHit {
-  readonly key: string
-  readonly generation: SessionGeneration
+/** The object-store restore, as one traced tier. A disabled object store has no tier to report: no span, so a run without S3 shows no S3 spans. */
+async function restoreFromObjectStoreTier(options: RestoreCacheOptions): Promise<CacheResult> {
+  const tierSpan =
+    options.storeConfig?.enabled === true ? (options.traceSpan ?? NOOP_SPAN).startChild(TIER_SPAN) : NOOP_SPAN
+  tierSpan.setAttribute(TIER_ATTRIBUTE, 's3-v2')
+  return withSpan(
+    tierSpan,
+    async () => restoreFromObjectStore(options),
+    restored => ({outcome: 'succeeded', reason: tierReason(restored)}),
+  )
 }
 
 interface CacheRestorePlan {
   readonly tiers: readonly RestoreTier[]
-  readonly pathsFor: (generation: SessionGeneration) => string[]
+  readonly paths: string[]
 }
 
 /**
- * Builds every key and path list a restore needs before anything touches disk, so the object-store attempts that
- * run first cannot change what the cache is asked for.
+ * Builds every key and path list a restore needs before anything touches disk, so the object-store attempt that
+ * runs first cannot change what the cache is asked for.
  */
 function planCacheRestore(options: RestoreCacheOptions): CacheRestorePlan {
   const {components, logger, storagePath, projectIdPath} = options
-  // The V1 fallback tiers look up entries a V1 SQLite run saved, so their path list is the V1 SQLite list outright.
-  const v1Paths = buildCachePathsV1Sqlite(storagePath, projectIdPath)
-  const v2Paths = buildCachePathsV2(storagePath, projectIdPath)
-  const tiers = buildRestoreTiers(components)
   const plan: CacheRestorePlan = {
-    tiers,
-    pathsFor: tierGeneration => (tierGeneration === 'v2' ? v2Paths : v1Paths),
+    tiers: buildRestoreTiers(components),
+    paths: buildCachePathsV2(storagePath, projectIdPath),
   }
 
   logger.info('Restoring cache', {
     primaryKey: buildPrimaryCacheKey(components),
-    restoreKeys: tiers.map(tier => tier.key),
-    paths: plan.pathsFor('v2'),
+    restoreKeys: plan.tiers.map(tier => tier.key),
+    paths: plan.paths,
   })
 
   return plan
 }
 
 /**
- * Actions-cache restore. Walks the tiers in order, V2 branch, V1 branch, V2 repo, V1 repo, one call each with that
- * generation's own primary key and path list, and stops at the first hit.
+ * Actions-cache restore. Walks the V2 tiers in order, branch then repo, one call each with the V2 primary key and
+ * path list, and stops at the first hit. Returns the restored key.
  */
 async function restoreFromCacheTiers(
   options: RestoreCacheOptions,
   plan: CacheRestorePlan,
-): Promise<CacheTierHit | undefined> {
+): Promise<string | undefined> {
   const {components, cacheAdapter = defaultCacheAdapter} = options
 
   for (const tier of plan.tiers) {
-    const restoredKey = await cacheAdapter.restoreCache(
-      plan.pathsFor(tier.generation),
-      buildPrimaryCacheKey(components, tier.generation),
-      [tier.key],
-    )
+    const restoredKey = await cacheAdapter.restoreCache(plan.paths, buildPrimaryCacheKey(components), [tier.key])
     if (restoredKey != null) {
-      return {key: restoredKey, generation: tier.generation}
+      return restoredKey
     }
   }
 
@@ -374,7 +329,7 @@ export async function restoreCache(options: RestoreCacheOptions): Promise<CacheR
 
   const plan = planCacheRestore(options)
 
-  const objectStoreResult = await restoreFromObjectStoreTiers(options)
+  const objectStoreResult = await restoreFromObjectStoreTier(options)
   if (objectStoreResult.hit === true) {
     return objectStoreResult
   }
@@ -396,20 +351,19 @@ async function restoreFromActionsCache(
 ): Promise<CacheResult> {
   const {components, logger, storagePath, authPath} = options
   try {
-    const tierHit = await restoreFromCacheTiers(options, plan)
+    const restoredKey = await restoreFromCacheTiers(options, plan)
 
-    if (tierHit == null) {
+    if (restoredKey == null) {
       logger.info('Cache miss - starting with fresh state')
       await fs.mkdir(storagePath, {recursive: true})
       return objectStoreResult
     }
 
-    const restoredKey = tierHit.key
     logger.info('Cache restored', {
       restoredKey,
       source: classifyRestoreHit(components, {store: 'cache', key: restoredKey}),
     })
-    await deleteRestoredShm(storagePath, logger, tierHit.generation)
+    await deleteRestoredShm(storagePath, logger)
 
     const isCorrupted = await checkStorageCorruption(storagePath, logger)
     if (isCorrupted === true) {

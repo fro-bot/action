@@ -1,10 +1,9 @@
-import type {SessionGeneration} from '../session/version.js'
 import type {Logger} from '../shared/logger.js'
 import type {ContentType, ObjectStoreAdapter, ObjectStoreConfig} from './types.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import {getSessionDbBasenames} from '../session/version.js'
+import {DB_V2_MAIN_BASENAME, DB_V2_TRANSPORTABLE_BASENAMES} from '../session/version.js'
 import {toErrorMessage} from '../shared/errors.js'
 import {buildObjectStoreKey} from './key-builder.js'
 import {validateDownloadPath} from './validation.js'
@@ -14,19 +13,16 @@ import {validateDownloadPath} from './validation.js'
 // interfere with recovery on another runner. It also excludes opencode.db-wal: uploads
 // here happen per-key and never delete, so a healthy save (which now checkpoints before
 // transport) could overwrite a fresh opencode.db while an older opencode.db-wal object
-// from a prior generation sat untouched at the same key -- see DB_TRANSPORTABLE_BASENAMES
+// from a prior generation sat untouched at the same key -- see DB_V2_TRANSPORTABLE_BASENAMES
 // in ../session/version.js for the full reasoning and the failure modes that motivated it.
 // Download stays tolerant of both sidecars (syncSessionsFromStore below downloads whatever
 // the store lists, unfiltered) so objects uploaded before this change still restore; the
 // restore path (src/services/cache/restore.ts) is what deletes a downloaded write-ahead
 // log locally before anything opens the database.
 //
-// V2 sessions live under a sibling content type, `sessions-v2/`. The V1 listing prefix ends in `sessions/`, so
-// it never matches a `sessions-v2/` key, and the V2 listing never matches V1 keys.
-const SESSIONS_CONTENT_TYPE: Readonly<Record<SessionGeneration, ContentType>> = {
-  v1: 'sessions',
-  v2: 'sessions-v2',
-}
+// Sessions live under the `sessions-v2/` content type. Objects an older (V1) run left under `sessions/` are neither
+// listed nor downloaded, and are not deleted.
+const SESSIONS_CONTENT_TYPE: ContentType = 'sessions-v2'
 
 function getSessionDbDirectory(sessionStoragePath: string): string {
   return path.dirname(sessionStoragePath)
@@ -36,13 +32,8 @@ function getSessionDbPath(sessionStoragePath: string, fileName: string): string 
   return path.join(getSessionDbDirectory(sessionStoragePath), fileName)
 }
 
-function buildSessionsPrefix(
-  config: ObjectStoreConfig,
-  identity: string,
-  repo: string,
-  generation: SessionGeneration,
-): string | null {
-  const result = buildObjectStoreKey(config, identity, repo, SESSIONS_CONTENT_TYPE[generation])
+function buildSessionsPrefix(config: ObjectStoreConfig, identity: string, repo: string): string | null {
+  const result = buildObjectStoreKey(config, identity, repo, SESSIONS_CONTENT_TYPE)
   return result.success ? result.data : null
 }
 
@@ -76,9 +67,8 @@ export async function syncSessionsToStore(
   repo: string,
   sessionStoragePath: string,
   logger: Logger,
-  generation: SessionGeneration = 'v2',
 ): Promise<{uploaded: number; failed: number}> {
-  const prefix = buildSessionsPrefix(config, identity, repo, generation)
+  const prefix = buildSessionsPrefix(config, identity, repo)
   if (prefix == null) {
     logger.warning('Failed to build object store sessions prefix for upload', {identity, repo})
     return {uploaded: 0, failed: 0}
@@ -87,7 +77,7 @@ export async function syncSessionsToStore(
   let uploaded = 0
   let failed = 0
 
-  for (const fileName of getSessionDbBasenames(generation).transportable) {
+  for (const fileName of DB_V2_TRANSPORTABLE_BASENAMES) {
     const localPath = getSessionDbPath(sessionStoragePath, fileName)
     try {
       await fs.access(localPath)
@@ -119,9 +109,8 @@ export async function syncSessionsFromStore(
   repo: string,
   sessionStoragePath: string,
   logger: Logger,
-  generation: SessionGeneration = 'v2',
 ): Promise<{downloaded: number; failed: number; mainDbRestored: boolean}> {
-  const prefix = buildSessionsPrefix(config, identity, repo, generation)
+  const prefix = buildSessionsPrefix(config, identity, repo)
   if (prefix == null) {
     logger.warning('Failed to build object store sessions prefix for download', {identity, repo})
     return {downloaded: 0, failed: 0, mainDbRestored: false}
@@ -144,7 +133,7 @@ export async function syncSessionsFromStore(
   let downloaded = 0
   let failed = 0
   let mainDbRestored = false
-  const mainDbFilename = getSessionDbBasenames(generation).main
+  const mainDbFilename = DB_V2_MAIN_BASENAME
 
   for (const key of listedKeys.data) {
     const relativePath = key.startsWith(prefix) ? key.slice(prefix.length) : key

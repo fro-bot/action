@@ -236,7 +236,7 @@ Session persistence spans two layers that are easy to conflate. The **agent-side
 
 `checkpointDatabase` (`src/services/cache/checkpoint.ts`) merges the session database's write-ahead log into `opencode.db` in `saveCache` (`src/services/cache/save.ts`) and again in `runCacheRestore` (`src/harness/phases/cache-restore.ts`), so a poisoned newest cache entry heals in place.
 
-- Success is judged by the WAL's on-disk size, never the pragma's `checkpointed` count. Only `opencode.db` crosses either transport (`DB_TRANSPORTABLE_BASENAMES`, `buildCachePaths`).
+- Success is judged by the WAL's on-disk size, never the pragma's `checkpointed` count. Only `opencode.db` crosses either transport (`DB_V2_TRANSPORTABLE_BASENAMES`, `buildCachePaths`).
 - The server must be quiescent first: `OpenCodeV2ServerHandle.shutdown()` (`packages/runtime/src/agent/server-v2.ts`) waits for the child to exit, and `cleanup.ts` awaits it before saving.
 - `src/services/cache/integrity.ts` and `sqlite-errors.ts` wipe session history only on a positively classified corruption.
 

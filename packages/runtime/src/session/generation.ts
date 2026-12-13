@@ -1,7 +1,9 @@
 import type {Result} from '@bfra.me/es/result'
-import type {SessionGeneration} from './version.js'
 
 import {err, ok} from '@bfra.me/es/result'
+
+/** The OpenCode major a server reports: `v1` is anything older than 2. A server generation, not a session store. */
+export type OpenCodeGeneration = 'v1' | 'v2'
 
 export interface UnparseableVersion {
   readonly kind: 'unparseable-version'
@@ -18,7 +20,7 @@ const VERSION_PATTERN = /^v?(\d+)\.\d+\.\d+/
  * nothing: guessing could point the V1 loop at a V2 server, or the other way round. A caller that must always pick a
  * side (the Action's cache keys) decides what unreadable means for it; this function does not.
  */
-export function selectOpenCodeGeneration(version: string | undefined): Result<SessionGeneration, UnparseableVersion> {
+export function selectOpenCodeGeneration(version: string | undefined): Result<OpenCodeGeneration, UnparseableVersion> {
   if (version === undefined) return ok('v1')
   const match = VERSION_PATTERN.exec(version)
   const major = match?.[1]

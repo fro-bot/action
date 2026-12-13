@@ -788,7 +788,7 @@ describe('runCacheRestore usability probe via the object-store restore source (e
     // syncSessionsFromStore expects, and nothing else (no write-ahead log, matching the
     // near-tautology this concern is about: checkStorageCorruption only checks the storage
     // directory itself, never the database content)
-    const objectKey = 'fro-bot-state/github/owner/repo/sessions/opencode.db'
+    const objectKey = 'fro-bot-state/github/owner/repo/sessions-v2/opencode.db'
     const corruptDbBytes = Buffer.from('not a real sqlite database file, just garbage bytes'.repeat(50))
     mocks.createS3Adapter.mockReturnValue(createInMemoryStoreAdapter(new Map([[objectKey, corruptDbBytes]])))
 
@@ -820,7 +820,7 @@ describe('runCacheRestore usability probe via the object-store restore source (e
   it('removes a stale write-ahead log downloaded from the object store before the restored database is ever opened (fresh db + stale wal never reaches SQLite)', async () => {
     // #given a healthy, cleanly-checkpointed database in the object store alongside a
     // stale write-ahead log object left behind by a prior, non-atomic upload/overwrite
-    // cycle (see DB_TRANSPORTABLE_BASENAMES in packages/runtime/src/session/version.ts).
+    // cycle (see DB_V2_TRANSPORTABLE_BASENAMES in packages/runtime/src/session/version.ts).
     // SQLite cannot reliably tell this pairing is stale: it can throw "database disk
     // image is malformed" or, worse, silently replay a subset of rows. Either way it must
     // never be attempted — the downloaded wal has to be deleted before anything opens the
@@ -832,8 +832,8 @@ describe('runCacheRestore usability probe via the object-store restore source (e
     seedDb.close()
     const healthyDbBytes = await fs.readFile(seedDbPath)
 
-    const dbObjectKey = 'fro-bot-state/github/owner/repo/sessions/opencode.db'
-    const walObjectKey = 'fro-bot-state/github/owner/repo/sessions/opencode.db-wal'
+    const dbObjectKey = 'fro-bot-state/github/owner/repo/sessions-v2/opencode.db'
+    const walObjectKey = 'fro-bot-state/github/owner/repo/sessions-v2/opencode.db-wal'
     const staleWalBytes = Buffer.from('stale write-ahead log from an unrelated generation'.repeat(20))
     mocks.createS3Adapter.mockReturnValue(
       createInMemoryStoreAdapter(
