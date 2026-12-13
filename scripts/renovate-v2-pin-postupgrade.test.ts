@@ -16,7 +16,7 @@ const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.me
   readonly scripts: Readonly<Record<string, string>>
 }
 
-// `.github/renovate.json5` is JSON5 and the repo has no JSON5 parser (see packages/harness/src/pin-invariants.test.ts), so
+// `.github/renovate.json5` is JSON5 and the repo has no JSON5 parser, so
 // the rule is cut out as text: from its `matchFileNames` line to the rule's closing brace at packageRules indent.
 const ruleMatch = /matchFileNames: \['packages\/runtime\/src\/shared\/opencode-v2-pin\.json'\][\s\S]*?\n {4}\},/.exec(
   renovateText,

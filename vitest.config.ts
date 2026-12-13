@@ -4,7 +4,7 @@ import {defineConfig} from 'vitest/config'
 
 import {incompleteRunReporterPlugin} from './scripts/vitest-incomplete-run-reporter.ts'
 
-// Vitest 5 no longer walks up to find a config, so every package suite (runtime, gateway, harness, workspace-agent)
+// Vitest 5 no longer walks up to find a config, so every package suite (runtime, gateway, workspace-agent)
 // runs `vitest` from its own directory with `--config ../../vitest.config.ts` to share this file; the Action suite sets
 // `--root` to the repo root. The workspace-test Docker stage copies this file and its imports for the same reason. The
 // plugin below fails the run when a worker crash left tests with no result (see

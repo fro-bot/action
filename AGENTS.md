@@ -2,12 +2,12 @@
 
 Agent-operational knowledge base for fro-bot/agent. For human-facing system design and layout, see the living docs:
 
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — system design, invariants, the three data flows, cross-cutting concerns, full code map.
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** — system design, invariants, the two data flows, cross-cutting concerns, full code map.
 - **[STRUCTURE.md](STRUCTURE.md)** — directory layout, directory purposes, key file locations, where to add new code.
 
 ## OVERVIEW
 
-GitHub Action harness for [OpenCode](https://opencode.ai/) agents with **persistent session state** across CI runs (cache-writable triggers, or any trigger with `s3-backup`; see NOTES). Includes bundled `@fro.bot/systematic` plugin injection during setup. A Bun monorepo (TypeScript, ESM-only, Node 24): the Action lives in the layered root `src/`, with `@fro-bot/gateway` (Discord daemon + operator surface), `@fro.bot/harness` (patched-OpenCode build/publish), and `@fro-bot/runtime` (shared primitives) alongside.
+GitHub Action harness for [OpenCode](https://opencode.ai/) agents with **persistent session state** across CI runs (cache-writable triggers, or any trigger with `s3-backup`; see NOTES). Includes bundled `@fro.bot/systematic` plugin injection during setup. A Bun monorepo (TypeScript, ESM-only, Node 24): the Action lives in the layered root `src/`, with `@fro-bot/gateway` (Discord daemon + operator surface), `@fro.bot/opencode-plugin` (OpenCode V2 plugin), and `@fro-bot/runtime` (shared primitives) alongside.
 
 ## WHERE TO LOOK
 
@@ -102,8 +102,8 @@ For architecture (the four-layer rule, committed `dist/`, NormalizedEvent, dual 
 
 Read-only dependency source repositories are available under `.slim/clonedeps/repos/` for inspection. Do not edit these clones.
 
-The clone is pinned to the OpenCode V2 version in `packages/runtime/src/shared/opencode-v2-pin.json`, so what you read is what the Action runs. Re-pin it when that pin moves (`git fetch --depth 1 origin tag v<version> && git checkout v<version>` in the clone, then update `.slim/clonedeps.json`) — a source check against a stale clone can be confidently wrong. V2 has a different layout from V1: there is no `packages/opencode/`. The V1 source behind `packages/harness/harness.config.json`'s `base_version` is the same repository at its `v1.x` tag.
+The clone is pinned to the OpenCode V2 version in `packages/runtime/src/shared/opencode-v2-pin.json`, so what you read is what the Action runs. Re-pin it when that pin moves (`git fetch --depth 1 origin tag v<version> && git checkout v<version>` in the clone, then update `.slim/clonedeps.json`) — a source check against a stale clone can be confidently wrong. V2 has no `packages/opencode/`.
 
-- `.slim/clonedeps/repos/anomalyco__opencode/packages/core/` — `anomalyco/opencode` at `v2.3.2`; the session engine. Read `src/session/{prompt,execution,inbox,run-coordinator,subagent-job}.ts` and `src/session/runner/` for how a turn runs and which `session.*` events it publishes, `src/plugin/` for how plugins load and which hooks they get, and `src/{model,model-resolver,provider}.ts` and `src/config/` for model and provider resolution.
+- `.slim/clonedeps/repos/anomalyco__opencode/packages/core/` — `anomalyco/opencode` at `v2.5.1`; the session engine. Read `src/session/{prompt,execution,inbox,run-coordinator,subagent-job}.ts` and `src/session/runner/` for how a turn runs and which `session.*` events it publishes, `src/plugin/` for how plugins load and which hooks they get, and `src/{model,model-resolver,provider}.ts` and `src/config/` for model and provider resolution.
 - `.slim/clonedeps/repos/anomalyco__opencode/packages/server/` — the HTTP server: `src/routes.ts`, `src/handlers/` and `src/event-feed.ts` for the routes and the event stream the Action consumes.
 - `.slim/clonedeps/repos/anomalyco__opencode/packages/plugin/` and `packages/sdk/` — the plugin API (`@opencode/plugin`) and the SDK.

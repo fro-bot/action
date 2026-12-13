@@ -75,14 +75,6 @@
         "@types/web-push": "3.6.4",
       },
     },
-    "packages/harness": {
-      "name": "@fro.bot/harness",
-      "version": "0.0.0-development",
-      "bin": {
-        "harness": "./dist/cli.mjs",
-        "opencode": "./dist/opencode.mjs",
-      },
-    },
     "packages/opencode-plugin": {
       "name": "@fro.bot/opencode-plugin",
       "version": "0.0.0-development",
@@ -314,8 +306,6 @@
     "@fro-bot/runtime": ["@fro-bot/runtime@workspace:packages/runtime"],
 
     "@fro-bot/workspace-agent": ["@fro-bot/workspace-agent@workspace:apps/workspace-agent"],
-
-    "@fro.bot/harness": ["@fro.bot/harness@workspace:packages/harness"],
 
     "@fro.bot/opencode-plugin": ["@fro.bot/opencode-plugin@workspace:packages/opencode-plugin"],
 

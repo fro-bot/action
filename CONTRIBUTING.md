@@ -2,7 +2,7 @@
 
 Thanks for contributing to `fro-bot/agent`. This document covers the contributor workflow — setup, the command surface, testing, and commit conventions. For how the system is built and where code lives, read these first:
 
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — system design, invariants, the three data flows, cross-cutting concerns.
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** — system design, invariants, the two data flows, cross-cutting concerns.
 - **[STRUCTURE.md](STRUCTURE.md)** — directory layout, key file locations, where to add new code.
 - **[AGENTS.md](AGENTS.md)** — conventions, anti-patterns, and the command reference in one operational page.
 

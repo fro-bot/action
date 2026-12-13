@@ -15,27 +15,6 @@
   ignorePaths: ['dist/**'],
   customManagers: [
     {
-      // Tracks the harness base release pin in packages/harness/harness.config.json.
-      // Retargeted from the deleted base-version.ts sentinel to the canonical config source.
-      customType: 'regex',
-      managerFilePatterns: ['/packages\\/harness\\/harness\\.config\\.json/'],
-      matchStrings: ['"base_version":\\s*"(?<currentValue>\\d+\\.\\d+\\.\\d+)"'],
-      depNameTemplate: 'anomalyco/opencode',
-      datasourceTemplate: 'github-releases',
-      extractVersionTemplate: '^v?(?<version>.*)$',
-    },
-    {
-      // Tracks the harness native-build Bun pin in packages/harness/src/bun-version.ts.
-      // Must match anomalyco/opencode's packageManager field at the harness base version.
-      // CI's Bun comes from the packageManager field below through .github/actions/setup.
-      customType: 'regex',
-      managerFilePatterns: ['/packages\\/harness\\/src\\/bun-version\\.ts/'],
-      matchStrings: ["HARNESS_BUN_VERSION = '(?<currentValue>\\d+\\.\\d+\\.\\d+)'"],
-      depNameTemplate: 'oven-sh/bun',
-      datasourceTemplate: 'github-releases',
-      extractVersionTemplate: '^bun-v(?<version>.*)$',
-    },
-    {
       customType: 'regex',
       managerFilePatterns: ['/src\\/shared\\/constants\\.ts/'],
       matchStrings: ["DEFAULT_SYSTEMATIC_VERSION = '(?<currentValue>\\d+\\.\\d+\\.\\d+)'"],
@@ -53,7 +32,6 @@
     },
     {
       // Tracks the Bun version ARG in deploy/gateway.Dockerfile.
-      // Keep in lockstep with the oven-sh/bun allowedVersions cap.
       customType: 'regex',
       managerFilePatterns: ['/deploy\\/gateway\\.Dockerfile/'],
       matchStrings: ['ARG BUN_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)'],
@@ -63,7 +41,6 @@
     },
     {
       // Tracks the Bun version ARG in deploy/workspace.Dockerfile.
-      // Keep in lockstep with the oven-sh/bun allowedVersions cap.
       customType: 'regex',
       managerFilePatterns: ['/deploy\\/workspace\\.Dockerfile/'],
       matchStrings: ['ARG BUN_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)'],
@@ -93,8 +70,7 @@
     },
     {
       // Tracks the packageManager field in package.json (bun@X.Y.Z).
-      // CI installs this version through .github/actions/setup; keep it in lockstep with
-      // HARNESS_BUN_VERSION and the oven-sh/bun cap.
+      // CI installs this version through .github/actions/setup.
       customType: 'regex',
       managerFilePatterns: ['/package\\.json/'],
       matchStrings: ['"packageManager": "bun@(?<currentValue>\\d+\\.\\d+\\.\\d+)"'],
@@ -150,17 +126,7 @@
       semanticCommitType: 'build',
     },
     {
-      // Cap the V1 line at the validated release: the harness base_version
-      // (packages/harness/harness.config.json). OpenCode ships breaking
-      // changes in patch releases, so moves past the validated release must be deliberate
-      // and reviewed. Raise after validating a newer release. The Action default derives
-      // from the V2 pin file below, so this cap no longer touches it.
-      matchPackageNames: ['anomalyco/opencode'],
-      allowedVersions: '<=1.19.5',
-    },
-    {
-      // V2 pin: keep AFTER the V1 cap (later rule wins; pin-invariants.test.ts reads the first cap).
-      // `postupgrade` resyncs the per-asset digests; rule-level tasks replace the top-level list, so repeat it.
+      // V2 pin. `postupgrade` resyncs the per-asset digests; rule-level tasks replace the top-level list, so repeat it.
       matchFileNames: ['packages/runtime/src/shared/opencode-v2-pin.json'],
       matchPackageNames: ['anomalyco/opencode'],
       allowedVersions: '/^2\\./',
@@ -203,14 +169,6 @@
       matchFileNames: ['packages/opencode-plugin/package.json'],
       matchPackageNames: ['effect'],
       enabled: false,
-    },
-    {
-      // Cap Bun at 1.4.4. The build gate requires an exact match with upstream
-      // anomalyco/opencode's packageManager field at the harness base version.
-      // Bun must not outrun the validated release; raise after verifying a newer
-      // upstream packageManager declaration and updating HARNESS_BUN_VERSION.
-      matchPackageNames: ['oven-sh/bun'],
-      allowedVersions: '<=1.4.4',
     },
     {
       // Keep @types/node on the major the code actually runs on. Every runtime

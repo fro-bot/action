@@ -7,7 +7,7 @@ Please report security vulnerabilities privately — do not open a public issue 
 - Use [GitHub's private vulnerability reporting](https://github.com/fro-bot/agent/security/advisories/new) to open a confidential advisory, **or**
 - Email **contact@marcusrbrown.com** with the details.
 
-Include a description of the issue, the affected component (the Action, `@fro-bot/gateway`, `@fro.bot/harness`, or a workspace container), and reproduction steps or a proof of concept where possible. You will receive an acknowledgement, and fixes for confirmed issues are coordinated privately before disclosure.
+Include a description of the issue, the affected component (the Action, `@fro-bot/gateway`, or a workspace container), and reproduction steps or a proof of concept where possible. You will receive an acknowledgement, and fixes for confirmed issues are coordinated privately before disclosure.
 
 ## Supported Versions
 

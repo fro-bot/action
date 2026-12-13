@@ -83,7 +83,6 @@ export default defineConfig(
             join(import.meta.dirname, 'apps/workspace-agent'),
             join(import.meta.dirname, 'packages/runtime'),
             join(import.meta.dirname, 'packages/gateway'),
-            join(import.meta.dirname, 'packages/harness'),
             join(import.meta.dirname, 'packages/opencode-plugin'),
           ],
           // devDependencies are legitimate in tests, test support, config, and
@@ -100,7 +99,6 @@ export default defineConfig(
             '**/*.config.ts',
             'eslint.config.ts',
             'scripts/**',
-            'packages/harness/scripts/**',
             // The plugin inlines its OpenTelemetry SDK devDependencies into the lazily loaded tracing chunk at build time.
             'packages/opencode-plugin/src/tracing/**',
           ].map(glob => join(import.meta.dirname, glob)),
