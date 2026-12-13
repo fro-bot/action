@@ -11,8 +11,8 @@ import {
   ownValue,
 } from './payload-accessors.js'
 import {classifyShellNotice, classifyShellNoticeItem, isShellStatus} from './shell-notice.js'
-import {observeSubagentNotice, observeSubagentNoticeItem} from './subagent-notice-observation.js'
-import {classifySubagentNotice, classifySubagentNoticeItem} from './subagent-notice.js'
+import {observeSubagentNoticeItem} from './subagent-notice-observation.js'
+import {classifySubagentNoticeItem} from './subagent-notice.js'
 
 /**
  * OpenCode V2 event mapper: turns parsed V2 event frames into one small, surface-neutral domain union that the Action
@@ -703,12 +703,10 @@ export function mapV2Event(frame: unknown): V2DomainEvent | null {
       return sessionId === null || inboxId === null ? null : {kind: 'inbox_delivered', sessionId, inboxId}
     }
 
-    case 'session.synthetic': {
-      const subagent = classifySubagentNotice(data)
-      return subagent.kind === 'none'
-        ? mapShellNotice(type, data, classifyShellNotice(data), null)
-        : mapNotice(type, data, subagent, observeSubagentNotice(data), null)
-    }
+    // A subagent notice never arrives as `session.synthetic`: on 2.5.1 its only publishers carry no subagent
+    // metadata (restart, instructions, the runner), and the notice rides `session.inbox.enqueued` above.
+    case 'session.synthetic':
+      return mapShellNotice(type, data, classifyShellNotice(data), null)
 
     default:
       return null
