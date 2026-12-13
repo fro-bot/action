@@ -10,20 +10,50 @@ import {getBotLogin as getAuthenticatedUser} from '../github/client.js'
 import {GH_CONFIG_DIR_PREFIX, ghConfigBaseDir, removeGhConfigDir} from './gh-config-dir.js'
 
 const GH_LOGIN_TIMEOUT_MS = 30_000
+const GH_LOGIN_REASON_MAX_CHARS = 300
+// Bounds what is held while gh runs; the reason keeps only the tail of this.
+const GH_LOGIN_STDERR_BUFFER_CHARS = 4096
+
+interface GhLoginOutcome {
+  readonly exitCode: number | 'timed-out'
+  readonly stderr: string
+}
 
 /**
  * `@actions/exec` writes stdin with no `'error'` listener, so a `gh` that exits before reading the token raises an
  * unhandled EPIPE that kills the Action. `execWithTimeout` handles stdin errors and reports a non-zero exit instead.
+ * It returns only an exit code, so gh's stderr is collected through the `stderr` listener it forwards output to.
  */
 async function runGhLogin(
   execAdapter: ExecAdapter,
   options: NonNullable<Parameters<ExecAdapter['exec']>[2]>,
-): Promise<number | 'timed-out'> {
+): Promise<GhLoginOutcome> {
   const args = ['auth', 'login', '--with-token']
   if (execAdapter.execWithTimeout != null) {
-    return execAdapter.execWithTimeout('gh', args, GH_LOGIN_TIMEOUT_MS, options)
+    let stderr = ''
+    const exitCode = await execAdapter.execWithTimeout('gh', args, GH_LOGIN_TIMEOUT_MS, {
+      ...options,
+      listeners: {
+        stderr: data => {
+          stderr = (stderr + data.toString('utf8')).slice(-GH_LOGIN_STDERR_BUFFER_CHARS)
+        },
+      },
+    })
+    return {exitCode, stderr}
   }
-  return (await execAdapter.getExecOutput('gh', args, options)).exitCode
+  const result = await execAdapter.getExecOutput('gh', args, options)
+  return {exitCode: result.exitCode, stderr: result.stderr}
+}
+
+/**
+ * Reduces gh's stderr to one trimmed line (last {@link GH_LOGIN_REASON_MAX_CHARS} chars) for the failure warning. The
+ * logger redacts by field name only, so the token is scrubbed from the text here; gh does not echo it, but it must never
+ * reach a log. Returns `null` when gh said nothing.
+ */
+function summarizeGhLoginReason(stderr: string, token: string): string | null {
+  const scrubbed = token.length > 0 ? stderr.split(token).join('[REDACTED]') : stderr
+  const reason = scrubbed.replaceAll(/\s+/g, ' ').trim().slice(-GH_LOGIN_REASON_MAX_CHARS).trim()
+  return reason.length > 0 ? reason : null
 }
 
 /**
@@ -113,7 +143,7 @@ export async function configureGhAuth(
       const loginEnv: Record<string, string> = {...process.env, GH_CONFIG_DIR: ghConfigDir}
       delete loginEnv.GH_TOKEN
       delete loginEnv.GITHUB_TOKEN
-      const loginExit = await runGhLogin(execAdapter, {
+      const {exitCode: loginExit, stderr: loginStderr} = await runGhLogin(execAdapter, {
         env: loginEnv,
         input: Buffer.from(token, 'utf8'),
         silent: true,
@@ -135,8 +165,10 @@ export async function configureGhAuth(
         // Non-fatal: the harness process still has GH_TOKEN for its own needs. A failed
         // `gh auth login` only degrades the model's own `gh` usage in the child, it does not
         // break setup.
+        const reason = summarizeGhLoginReason(loginStderr, token)
         logger.warning('gh auth login failed; the supplied GitHub token could not be provisioned for the agent', {
           exitCode: loginExit,
+          ...(reason === null ? {} : {reason}),
         })
         // Still not fatal here: whether a run can do without it is the caller's call (see `onGhChildAuthUnavailable`).
         childAuthUnavailable = true
