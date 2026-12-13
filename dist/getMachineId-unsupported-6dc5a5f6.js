@@ -1,1 +1,0 @@
-import{a as e,t}from"./rolldown-runtime-0adef0f9.js";import{n,t as r}from"./esm-0b849649.js";var i=/* @__PURE__ */ t((t=>{Object.defineProperty(t,"__esModule",{value:!0}),t.getMachineId=void 0;let i=(n(),e(r));t.getMachineId=async function(){i.diag.debug(`could not read machine-id: unsupported platform`)}}));export default i();export{};

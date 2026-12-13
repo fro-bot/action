@@ -12,7 +12,16 @@ import {
   SDK_SPAN_LIMITS,
   TRACE_COUNTS_HEADER,
 } from './exporter.js'
-import {opensslAvailable, startOtlpSink, startTlsSink, type OtlpSink, type SinkRequest} from './otlp-sink.testing.js'
+import {
+  opensslAvailable,
+  resolveHostToLoopback,
+  startFakeProxy,
+  startOtlpSink,
+  startTlsSink,
+  trustCertificate,
+  type OtlpSink,
+  type SinkRequest,
+} from './otlp-sink.testing.js'
 import {scrubbedBrand} from './scrub.js'
 
 const FAST = {batchIntervalMs: 15, requestTimeoutMs: 2_500, maxConsecutiveFailures: 3}
@@ -575,6 +584,203 @@ describe('redirects', () => {
       expect(target.requests[0]?.status).toBe(status)
       expect(counts).toEqual({exported: 0, dropped: 2})
     },
+  )
+})
+
+/** The proxy variables at `proxyUrl`, with NO_PROXY unset in both spellings. */
+function proxyEnvironment(proxyUrl: string): void {
+  for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']) vi.stubEnv(name, proxyUrl)
+  for (const name of ['NO_PROXY', 'no_proxy']) vi.stubEnv(name, undefined)
+}
+
+describe('the proxy environment', () => {
+  it.each(['127.0.0.1', 'localhost'])(
+    'sends a loopback export (%s) straight to the sink with HTTP_PROXY set and no NO_PROXY, and the proxy hears nothing',
+    async host => {
+      // #given a proxy in the environment and a loopback collector
+      const proxy = await startFakeProxy()
+      proxyEnvironment(proxy.url)
+      try {
+        const target = await sink()
+        const exporter = exporterFor({url: target.url.replace('127.0.0.1', host)})
+
+        // #when a batch is exported
+        exporter.export(span())
+        const counts = await exporter.close(3_000)
+
+        // #then the sink got it and the proxy never saw a request
+        expect(counts).toEqual({exported: 1, dropped: 0})
+        expect(target.requests).toHaveLength(1)
+        expect(proxy.seen).toEqual([])
+      } finally {
+        await proxy.stop()
+      }
+    },
+  )
+
+  it('sends an export to any other endpoint through HTTP_PROXY, as the SDK does by default', async () => {
+    // #given a proxy in the environment, and a collector name that only the proxy can reach (it does not resolve anywhere)
+    const proxy = await startFakeProxy()
+    proxyEnvironment(proxy.url)
+    try {
+      const exporter = exporterFor({url: 'http://collector.example.test:4318/v1/traces'})
+
+      // #when a batch is exported
+      exporter.export(span())
+      const counts = await exporter.close(3_000)
+
+      // #then the proxy received it, addressed to the collector, and it was accepted
+      expect(counts).toEqual({exported: 1, dropped: 0})
+      expect(proxy.seen).toEqual(['POST http://collector.example.test:4318/v1/traces'])
+    } finally {
+      await proxy.stop()
+    }
+  })
+
+  it.each(['NO_PROXY', 'no_proxy'])(
+    'sends an export to a collector %s names straight to it, though the name does not look like loopback',
+    async spelling => {
+      // #given a proxy in the environment, and a collector the exemption list names; the name resolves to the local sink
+      const proxy = await startFakeProxy()
+      proxyEnvironment(proxy.url)
+      vi.stubEnv(spelling, 'collector.example.test')
+      const restore = resolveHostToLoopback('collector.example.test')
+      try {
+        const target = await sink()
+        const {port} = new URL(target.url)
+        const exporter = exporterFor({url: `http://collector.example.test:${port}/v1/traces`})
+
+        // #when a batch is exported
+        exporter.export(span())
+        const counts = await exporter.close(3_000)
+
+        // #then the sink got it and the proxy never saw a request
+        expect(counts).toEqual({exported: 1, dropped: 0})
+        expect(target.requests).toHaveLength(1)
+        expect(proxy.seen).toEqual([])
+      } finally {
+        restore()
+        await proxy.stop()
+      }
+    },
+  )
+
+  // Skipped, by name, only when `openssl` is not installed.
+  it.skipIf(!opensslAvailable())(
+    'delivers a batch over an https tunnel through the proxy: the collector gets it with its credential, and the export succeeds',
+    async () => {
+      // #given a TLS collector whose certificate names a host only the proxy can reach, which really tunnels to it
+      const collector = await startTlsSink({dnsNames: ['collector.example.test']})
+      const {port} = new URL(collector.url)
+      const proxy = await startFakeProxy({tunnelTo: Number(port)})
+      proxyEnvironment(proxy.url)
+      const untrust = trustCertificate(collector.certFile)
+      try {
+        const exporter = exporterFor({
+          url: `https://collector.example.test:${port}/v1/traces`,
+          headers: {authorization: 'Basic tunnel-credential'},
+        })
+
+        // #when a batch is exported
+        exporter.export(span())
+        const counts = await exporter.close(5_000)
+
+        // #then the proxy was asked to tunnel to the collector, which received the batch and the credential
+        expect(counts).toEqual({exported: 1, dropped: 0})
+        expect(proxy.seen).toEqual([`CONNECT collector.example.test:${port}`])
+        expect(collector.requests).toHaveLength(1)
+        expect(collector.requests[0]?.headers.authorization).toBe('Basic tunnel-credential')
+        expect(
+          spansOf({...(collector.requests[0] as SinkRequest), body: JSON.parse(collector.requests[0]?.text ?? '')}),
+        ).toHaveLength(1)
+      } finally {
+        untrust()
+        await proxy.stop()
+        await collector.stop()
+      }
+    },
+    20_000,
+  )
+
+  it.each([
+    ['the exporter is closed', true],
+    ['the watchdog gives up on the batch', false],
+  ])(
+    'closes the pending tunnel on its side when %s, not only the exporter’s own count',
+    async (_when, close) => {
+      // #given a proxy that accepts the CONNECT and never answers it, and an exporter with a short request timeout
+      const proxy = await startFakeProxy({stall: true})
+      proxyEnvironment(proxy.url)
+      try {
+        const exporter = exporterFor({
+          url: 'https://collector.example.test:4318/v1/traces',
+          limits: {batchIntervalMs: 10, requestTimeoutMs: 300},
+        })
+        exporter.export(span())
+        await vi.waitFor(() => expect(proxy.openTunnels()).toBe(1), {timeout: 3_000, interval: 20})
+
+        // #when the exporter is closed, or the batch is left to the watchdog (the request timeout plus two seconds)
+        const closeIt = async (): Promise<unknown> => exporter.close(100)
+        const awaitWatchdog = async (): Promise<unknown> =>
+          vi.waitFor(
+            () => {
+              expect(exporter.counts().dropped).toBe(1)
+            },
+            {timeout: 6_000, interval: 50},
+          )
+        await (close ? closeIt : awaitWatchdog)()
+
+        // #then the batch is counted dropped, and the pending tunnel is closed on the proxy's side
+        expect(exporter.counts()).toEqual({exported: 0, dropped: 1})
+        await vi.waitFor(() => expect(proxy.openTunnels()).toBe(0), {timeout: 2_000, interval: 20})
+      } finally {
+        await proxy.stop()
+      }
+    },
+    15_000,
+  )
+
+  // Skipped, by name, only when `openssl` is not installed.
+  it.skipIf(!opensslAvailable())(
+    'delivers a later batch once the proxy recovers from one stalled CONNECT, without a new exporter and with the circuit closed',
+    async () => {
+      // #given a TLS collector behind a proxy that never answers its first CONNECT and tunnels every later one
+      const collector = await startTlsSink({dnsNames: ['collector.example.test']})
+      const {port} = new URL(collector.url)
+      const proxy = await startFakeProxy({stall: 1, tunnelTo: Number(port)})
+      proxyEnvironment(proxy.url)
+      const untrust = trustCertificate(collector.certFile)
+      const onStopped = vi.fn()
+      try {
+        const exporter = exporterFor({
+          url: `https://collector.example.test:${port}/v1/traces`,
+          limits: {batchIntervalMs: 10, requestTimeoutMs: 300},
+          onStopped,
+        })
+
+        // #when the first batch stalls until the watchdog cancels it, and a second batch follows
+        exporter.export(span())
+        await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 0, dropped: 1}), {
+          timeout: 6_000,
+          interval: 50,
+        })
+        exporter.export(span())
+        await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 1, dropped: 1}), {
+          timeout: 6_000,
+          interval: 50,
+        })
+
+        // #then the second batch reached the collector over a fresh tunnel and the circuit never opened
+        expect(collector.requests).toHaveLength(1)
+        expect(proxy.seen).toEqual([`CONNECT collector.example.test:${port}`, `CONNECT collector.example.test:${port}`])
+        expect(onStopped).not.toHaveBeenCalled()
+      } finally {
+        untrust()
+        await proxy.stop()
+        await collector.stop()
+      }
+    },
+    30_000,
   )
 })
 

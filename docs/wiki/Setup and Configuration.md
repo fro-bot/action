@@ -412,6 +412,7 @@ The Action can send an OpenTelemetry trace of each run to a collector you operat
 - `trace-endpoint` is the full URL of the collector's OTLP/HTTP traces route. It must be `https`. Plain `http` is accepted only for a loopback IP address such as `127.0.0.1`, for a collector running in the same job.
 - `trace-headers` holds the collector credential, one `Name: value` header per line, for example `Authorization: Bearer <token>`. Keep it in a secret. It is refused with an `http` endpoint, because a loopback collector cannot prove who it is. For the same reason, do not put a token in the path or query of an `http` endpoint. An `Authorization` header that is only a scheme word (`Bearer`, `Basic` or `Token`), as happens when the secret it reads is unset, turns tracing off for the run with a warning, so nothing is sent. An empty `trace-headers` is not that case: tracing stays on with a notice, and spans go out with no credential.
 - A value that is not accepted turns tracing off with one warning. It never fails the run.
+- Collector exports honour `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, whether the run's own trace, the plugin's spans in a local session or the relay's forward of the plugin's spans. Loopback endpoints never use a proxy. The relay child gets only these proxy settings and `NODE_EXTRA_CA_CERTS` from the Action's environment.
 
 ### What a trace contains
 

@@ -188,12 +188,13 @@
       },
     },
     {
-      // The plugin inlines the OpenTelemetry SDK into its lazily loaded tracing chunk, so these packages move together:
-      // the SDK packages pin each other's versions and `deps.onlyBundle` in the plugin's tsdown config names them all.
-      // A release that adds a transitive package fails the plugin build until that list is updated, which is the point.
-      matchFileNames: ['packages/opencode-plugin/package.json'],
+      // `@fro-bot/runtime` pins the OpenTelemetry SDK (its exporter imports it), and the plugin and the Action inline it, so
+      // these packages move together: the SDK packages pin each other's versions and `deps.onlyBundle` in the plugin's tsdown
+      // config names them all. A release that adds a transitive package fails the plugin build until that list is updated,
+      // which is the point.
+      matchFileNames: ['packages/runtime/package.json'],
       matchPackageNames: ['@opentelemetry/**'],
-      groupName: 'OpenTelemetry SDK (opencode-plugin)',
+      groupName: 'OpenTelemetry SDK',
       semanticCommitType: 'build',
     },
     {

@@ -1,12 +1,15 @@
-import type {ServerResponse} from 'node:http'
+import type {ClientRequest, ServerResponse} from 'node:http'
 import type {TraceRelayLimits} from './trace-relay-wire.js'
 import type {TraceRelayServer} from './trace-relay.js'
 import {Buffer} from 'node:buffer'
+import {readFileSync} from 'node:fs'
+import https from 'node:https'
 import net from 'node:net'
 import os from 'node:os'
 import {gzipSync} from 'node:zlib'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
+import {opensslAvailable, resolveHostToLoopback, startFakeProxy, startTlsSink} from '../tracing/otlp-sink.testing.js'
 import {startTlsUpstream} from './key-proxy-test-kit.js'
 import {postBatch, rawExchange, startHttpUpstream} from './trace-relay-test-kit.js'
 import {TRACE_RELAY_COUNTS_HEADER} from './trace-relay-wire.js'
@@ -19,6 +22,7 @@ const cleanups: (() => Promise<void>)[] = []
 
 afterEach(async () => {
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
@@ -62,6 +66,172 @@ async function upstreamAnswering(status: number, body = '') {
   cleanups.push(upstream.close)
   return upstream
 }
+
+/** A fake forward proxy, stopped with the test. See `startFakeProxy`. */
+async function fakeProxy(options: {tunnelTo?: number; stall?: boolean} = {}) {
+  const proxy = await startFakeProxy(options)
+  cleanups.push(proxy.stop)
+  return proxy
+}
+
+/** The proxy variables at `proxyUrl`, with NO_PROXY unset in both spellings. */
+function proxyEnvironment(proxyUrl: string): void {
+  for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']) vi.stubEnv(name, proxyUrl)
+  for (const name of ['NO_PROXY', 'no_proxy']) vi.stubEnv(name, undefined)
+}
+
+describe('startTraceRelay: the proxy environment', () => {
+  it('reaches a collector that is not loopback through the proxy, which sees the tunnel to its host and port', async () => {
+    // #given a proxy in the environment, and a collector name nothing but the proxy could reach
+    const proxy = await fakeProxy()
+    proxyEnvironment(proxy.url)
+    const relay = await relayFor('https://collector.example.test/v1/traces')
+
+    // #when a batch is posted
+    const answer = await postBatch(relay.port, {body: BATCH})
+
+    // #then the proxy was asked to tunnel to the collector; it refused, so the batch is a retry
+    expect(proxy.seen).toEqual(['CONNECT collector.example.test:443'])
+    expect(answer.status).toBe(503)
+  })
+
+  it('sends a loopback collector no proxy: the batch arrives directly and the proxy hears nothing', async () => {
+    // #given the same proxy, and a loopback collector (http and https)
+    const proxy = await fakeProxy()
+    proxyEnvironment(proxy.url)
+    const plain = await upstreamAnswering(200)
+    const secure = await tlsUpstreamAnswering(200)
+    const viaHttp = await relayFor(`${plain.origin}/v1/traces`)
+    const viaHttps = await relayFor(`${secure.origin}/v1/traces`, {ca: secure.ca})
+
+    // #when a batch goes to each
+    const first = await postBatch(viaHttp.port, {body: BATCH})
+    const second = await postBatch(viaHttps.port, {body: BATCH})
+
+    // #then both were delivered straight to their collector
+    expect([first.status, second.status]).toEqual([200, 200])
+    expect(plain.requests).toHaveLength(1)
+    expect(secure.requests).toHaveLength(1)
+    expect(proxy.seen).toEqual([])
+  })
+
+  it.skipIf(!opensslAvailable())(
+    'forwards to a collector that NO_PROXY names straight to it, though the name does not look like loopback',
+    async () => {
+      // #given a proxy in the environment, a collector the exemption list names (the lowercase spelling), and a name that
+      // resolves to the local TLS sink, whose certificate carries it
+      const proxy = await fakeProxy()
+      proxyEnvironment(proxy.url)
+      vi.stubEnv('no_proxy', 'collector.example.test')
+      const restore = resolveHostToLoopback('collector.example.test')
+      cleanups.push(async () => restore())
+      const collector = await startTlsSink({dnsNames: ['collector.example.test']})
+      cleanups.push(collector.stop)
+      const {port} = new URL(collector.url)
+      const relay = await relayFor(`https://collector.example.test:${port}/v1/traces`, {
+        ca: readFileSync(collector.certFile, 'utf8'),
+      })
+
+      // #when a batch is posted
+      const answer = await postBatch(relay.port, {body: BATCH})
+
+      // #then it was delivered directly and the proxy never saw a request
+      expect(answer.status).toBe(200)
+      expect(collector.requests).toHaveLength(1)
+      expect(proxy.seen).toEqual([])
+    },
+  )
+
+  it.skipIf(!opensslAvailable())(
+    'delivers a batch over an https tunnel through the proxy, with the credential, and answers delivered',
+    async () => {
+      // #given a TLS collector whose certificate names a host only the proxy can reach, and a proxy that really tunnels to it
+      const collector = await startTlsSink({dnsNames: ['collector.example.test']})
+      cleanups.push(collector.stop)
+      const {port} = new URL(collector.url)
+      const proxy = await fakeProxy({tunnelTo: Number(port)})
+      proxyEnvironment(proxy.url)
+      const relay = await relayFor(`https://collector.example.test:${port}/v1/traces`, {
+        ca: readFileSync(collector.certFile, 'utf8'),
+        headers: CREDENTIAL_HEADERS,
+      })
+
+      // #when a batch is posted
+      const answer = await postBatch(relay.port, {body: BATCH})
+
+      // #then the proxy tunnelled to the collector, which got the batch bytes and the credential, and the relay answered delivered
+      expect(answer.status).toBe(200)
+      expect(proxy.seen).toEqual([`CONNECT collector.example.test:${port}`])
+      expect(collector.requests).toHaveLength(1)
+      expect(collector.requests[0]?.headers.authorization).toBe(CREDENTIAL)
+      expect(Buffer.from(collector.requests[0]?.text ?? '', 'utf8').length).toBeGreaterThan(0)
+    },
+  )
+
+  it('closes the pending tunnel on its side when the connect deadline fires, for every batch, not only the relay’s 503', async () => {
+    // #given a proxy that accepts the CONNECT and never answers it, and a relay that allows one forward at a time with a short
+    // connect deadline
+    const proxy = await fakeProxy({stall: true})
+    proxyEnvironment(proxy.url)
+    const relay = await relayFor('https://collector.example.test/v1/traces', {
+      limits: {maxConcurrentForwards: 1, connectTimeoutMs: 300},
+    })
+
+    // #when two batches are posted one after the other
+    const first = await postBatch(relay.port, {body: BATCH})
+    const second = await postBatch(relay.port, {body: BATCH})
+
+    // #then each was answered with the retry status, each reached the proxy, and no tunnel is left open on the proxy's side
+    expect([first.status, second.status]).toEqual([503, 503])
+    expect(proxy.seen).toEqual(['CONNECT collector.example.test:443', 'CONNECT collector.example.test:443'])
+    await vi.waitFor(() => expect(proxy.openTunnels()).toBe(0), {timeout: 2_000, interval: 20})
+  })
+
+  it('lets go of the upstream request when it abandons a forward stuck in the tunnel, so the batch is not kept until shutdown', async () => {
+    // #given a stalled proxy, and a record of every upstream request the relay makes and when each one closes
+    const proxy = await fakeProxy({stall: true})
+    proxyEnvironment(proxy.url)
+    const made: ClientRequest[] = []
+    const closed = new Set<ClientRequest>()
+    const request = https.request.bind(https)
+    vi.spyOn(https, 'request').mockImplementation((...args: Parameters<typeof https.request>) => {
+      const upstream = request(...args)
+      made.push(upstream)
+      upstream.once('close', () => closed.add(upstream))
+      return upstream
+    })
+    const relay = await relayFor('https://collector.example.test/v1/traces', {
+      limits: {maxConcurrentForwards: 1, connectTimeoutMs: 300},
+    })
+
+    // #when two batches are abandoned at the connect deadline
+    await postBatch(relay.port, {body: BATCH})
+    await postBatch(relay.port, {body: BATCH})
+
+    // #then each upstream request completed, with its 'close', and no pending request is left holding a batch
+    expect(made).toHaveLength(2)
+    await vi.waitFor(() => expect(closed.size).toBe(2), {timeout: 2_000, interval: 20})
+  })
+
+  it('closes the pending tunnel on its side when the sender goes away', async () => {
+    // #given a stalled proxy and a batch whose sender disconnects while the tunnel is pending
+    const proxy = await fakeProxy({stall: true})
+    proxyEnvironment(proxy.url)
+    const relay = await relayFor('https://collector.example.test/v1/traces')
+    const sender = net.connect(relay.port, '127.0.0.1')
+    sender.write(
+      `POST /v1/traces HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/x-protobuf\r\ncontent-length: ${BATCH.length}\r\n\r\n`,
+    )
+    sender.write(BATCH)
+    await vi.waitFor(() => expect(proxy.openTunnels()).toBe(1), {timeout: 2_000, interval: 20})
+
+    // #when the sender goes away
+    sender.destroy()
+
+    // #then the pending tunnel is closed, not left open until the connect deadline
+    await vi.waitFor(() => expect(proxy.openTunnels()).toBe(0), {timeout: 1_000, interval: 20})
+  })
+})
 
 describe('startTraceRelay: forwarding', () => {
   it('forwards a batch byte for byte with the configured headers and answers delivered with an empty body', async () => {

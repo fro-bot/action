@@ -1,1 +1,0 @@
-import{t as e}from"./rolldown-runtime-0adef0f9.js";import{createRequire as t}from"node:module";function n(){let e=t(import.meta.url);return n=()=>e,e}var r=/* @__PURE__ */ e((e=>{Object.defineProperty(e,"__esModule",{value:!0}),e.execAsync=void 0;let t=(/* @__PURE__ */ n())(`child_process`);e.execAsync=(/* @__PURE__ */ n())(`util`).promisify(t.exec)}));export{r as t};
