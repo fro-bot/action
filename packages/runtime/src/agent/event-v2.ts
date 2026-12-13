@@ -10,7 +10,7 @@ import {
   getStringProperty,
   ownValue,
 } from './payload-accessors.js'
-import {classifyShellNotice, classifyShellNoticeItem, isShellStatus} from './shell-notice.js'
+import {classifyShellNoticeItem, isShellStatus} from './shell-notice.js'
 import {observeSubagentNoticeItem} from './subagent-notice-observation.js'
 import {classifySubagentNoticeItem} from './subagent-notice.js'
 
@@ -189,8 +189,7 @@ export type V2DomainEvent =
   /**
    * The parent session `sessionId` received a completion notice for a child. Read from event `metadata`, never text.
    * `inboxId` is the inbox item that carries it, when the notice arrived as an enqueued item: the item is queued, not
-   * yet part of a model turn, until a matching `inbox_delivered`. `null` for a `session.synthetic` event, which is the
-   * message already in the transcript.
+   * yet part of a model turn, until a matching `inbox_delivered`. `null` when the frame names no inbox id.
    */
   | {
       readonly kind: 'subagent_notice'
@@ -703,11 +702,8 @@ export function mapV2Event(frame: unknown): V2DomainEvent | null {
       return sessionId === null || inboxId === null ? null : {kind: 'inbox_delivered', sessionId, inboxId}
     }
 
-    // A subagent notice never arrives as `session.synthetic`: on 2.5.1 its only publishers carry no subagent
-    // metadata (restart, instructions, the runner), and the notice rides `session.inbox.enqueued` above.
-    case 'session.synthetic':
-      return mapShellNotice(type, data, classifyShellNotice(data), null)
-
+    // `session.synthetic` is deliberately unmapped: on 2.5.1 its only publishers (the runner, restart, instruction
+    // loading) never carry subagent or shell notice metadata. Notices ride `session.inbox.enqueued` above.
     default:
       return null
   }

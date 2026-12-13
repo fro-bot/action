@@ -609,11 +609,15 @@ describe('mapV2Event: subagent notices', () => {
     expect(event).toBeNull()
   })
 
-  it.each([
-    ['instruction loading', {instruction: {paths: ['/a']}}],
-    ['a restart', {notice: 'restart'}],
-  ])('ignores a synthetic event from %s, the only metadata a 2.5.1 session.synthetic carries', (_label, metadata) => {
-    const event = mapV2Event({type: 'session.synthetic', data: {sessionID: PARENT_SESSION_ID, text: 'x', metadata}})
+  it('does not map session.synthetic: 2.5.1 sends it without notice metadata, and notices ride the inbox', () => {
+    const event = mapV2Event({
+      type: 'session.synthetic',
+      data: {
+        sessionID: PARENT_SESSION_ID,
+        text: 'x',
+        metadata: {source: 'subagent', childID: CHILD_SESSION_ID, agent: 'General', state: 'completed'},
+      },
+    })
     expect(event).toBeNull()
   })
 })

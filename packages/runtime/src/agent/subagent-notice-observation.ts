@@ -41,7 +41,7 @@ function loggableState(value: string | null): string | null {
   return STATE_WORD.test(value) ? value : UNRECOGNIZED_STATE
 }
 
-/** Observe a persisted synthetic message or a `session.synthetic` event's `data`. Total: never throws. */
+/** Observe a persisted synthetic message or an inbox item's `payload`. Total: never throws. */
 export function observeSubagentNotice(value: unknown): SubagentNoticeObservation {
   const text = getStringProperty(value, 'text')
   const tagState = text === null ? null : (OPENING_TAG_STATE.exec(text)?.[1] ?? null)
