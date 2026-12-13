@@ -33,6 +33,16 @@ function createMockExecAdapter(overrides: Partial<ExecAdapter> = {}): ExecAdapte
   }
 }
 
+/** An adapter whose `execWithTimeout` replays the given chunks to the stderr listener, then exits 1. */
+function createListenerExec(chunks: readonly Buffer[]): ExecAdapter {
+  const execWithTimeout = vi.fn().mockImplementation(async (...callArgs: unknown[]) => {
+    const options = callArgs[3] as ExecOptions
+    for (const chunk of chunks) options.listeners?.stderr?.(chunk)
+    return 1
+  })
+  return createMockExecAdapter({execWithTimeout})
+}
+
 function createGitConfigMock(name: string | null, email: string | null) {
   return vi.fn().mockImplementation(async (_cmd: string, args?: string[]) => {
     if (args?.[0] === 'config' && args?.[1] === 'user.name') {
@@ -406,6 +416,63 @@ describe('gh-auth', () => {
           expect.stringContaining('gh auth login failed'),
           expect.objectContaining({reason: 'error validating token [REDACTED]: bad credentials ([REDACTED])'}),
         )
+      })
+
+      describe('through the execWithTimeout stderr listener', () => {
+        it('leaks no token fragment when the echoed token is longer than the old 4096-char buffer', async () => {
+          // #given a token echoed back in full, in chunks, with total stderr well under the byte cap
+          const mockOctokit = createMockOctokit()
+          const token = `ghp_${'AbCdEfGh01'.repeat(500)}`
+          const stderr = Buffer.from(`error validating token ${token}`)
+          const chunks = [stderr.subarray(0, 1000), stderr.subarray(1000, 3000), stderr.subarray(3000)]
+
+          // #when
+          await configureGhAuth(mockOctokit, token, 'default', mockLogger, createListenerExec(chunks))
+
+          // #then
+          const warnings = JSON.stringify(vi.mocked(mockLogger.warning).mock.calls)
+          expect(warnings).not.toContain(token.slice(-40))
+          expect(warnings).not.toContain(token.slice(0, 40))
+          expect(mockLogger.warning).toHaveBeenCalledWith(
+            expect.stringContaining('gh auth login failed'),
+            expect.objectContaining({reason: expect.stringContaining('[REDACTED]') as unknown}),
+          )
+        })
+
+        it('logs no reason when stderr goes past the byte cap', async () => {
+          // #given 20000 bytes of stderr, token included, delivered in 4000-byte chunks
+          const mockOctokit = createMockOctokit()
+          const token = 'ghp_overcaptoken1234567890'
+          const stderr = Buffer.from(`${'a'.repeat(19_000)} ${token}`)
+          const chunks: Buffer[] = []
+          for (let offset = 0; offset < stderr.length; offset += 4000) {
+            chunks.push(stderr.subarray(offset, offset + 4000))
+          }
+
+          // #when
+          await configureGhAuth(mockOctokit, token, 'default', mockLogger, createListenerExec(chunks))
+
+          // #then
+          expect(mockLogger.warning).toHaveBeenCalledWith(expect.stringContaining('gh auth login failed'), {
+            exitCode: 1,
+          })
+        })
+
+        it('keeps a multibyte character split across two listener callbacks', async () => {
+          // #given the three bytes of the euro sign split 2 + 1 across chunks
+          const mockOctokit = createMockOctokit()
+          const euro = Buffer.from('€')
+          const chunks = [Buffer.concat([Buffer.from('price: '), euro.subarray(0, 2)]), euro.subarray(2)]
+
+          // #when
+          await configureGhAuth(mockOctokit, 'app-token', 'default', mockLogger, createListenerExec(chunks))
+
+          // #then
+          expect(mockLogger.warning).toHaveBeenCalledWith(expect.stringContaining('gh auth login failed'), {
+            exitCode: 1,
+            reason: 'price: €',
+          })
+        })
       })
 
       it('keeps only the last 300 characters of a long reason on one line', async () => {

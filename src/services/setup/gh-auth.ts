@@ -11,12 +11,13 @@ import {GH_CONFIG_DIR_PREFIX, ghConfigBaseDir, removeGhConfigDir} from './gh-con
 
 const GH_LOGIN_TIMEOUT_MS = 30_000
 const GH_LOGIN_REASON_MAX_CHARS = 300
-// Bounds what is held while gh runs; the reason keeps only the tail of this.
-const GH_LOGIN_STDERR_BUFFER_CHARS = 4096
+// gh's login stderr is a line or two. Past this many bytes the listener path stops collecting and reports no stderr.
+const GH_LOGIN_STDERR_MAX_BYTES = 16 * 1024
 
 interface GhLoginOutcome {
   readonly exitCode: number | 'timed-out'
-  readonly stderr: string
+  /** gh's whole stderr, or `null` when it was cut off at the byte cap (a cut could split an echoed token). */
+  readonly stderr: string | null
 }
 
 /**
@@ -30,16 +31,25 @@ async function runGhLogin(
 ): Promise<GhLoginOutcome> {
   const args = ['auth', 'login', '--with-token']
   if (execAdapter.execWithTimeout != null) {
-    let stderr = ''
+    // Raw chunks, decoded once at the end: decoding each chunk alone corrupts a multibyte character split across two.
+    const chunks: Buffer[] = []
+    let collectedBytes = 0
+    let truncated = false
     const exitCode = await execAdapter.execWithTimeout('gh', args, GH_LOGIN_TIMEOUT_MS, {
       ...options,
       listeners: {
         stderr: data => {
-          stderr = (stderr + data.toString('utf8')).slice(-GH_LOGIN_STDERR_BUFFER_CHARS)
+          if (truncated) return
+          if (collectedBytes + data.length > GH_LOGIN_STDERR_MAX_BYTES) {
+            truncated = true
+            return
+          }
+          chunks.push(data)
+          collectedBytes += data.length
         },
       },
     })
-    return {exitCode, stderr}
+    return {exitCode, stderr: truncated ? null : Buffer.concat(chunks).toString('utf8')}
   }
   const result = await execAdapter.getExecOutput('gh', args, options)
   return {exitCode: result.exitCode, stderr: result.stderr}
@@ -48,9 +58,11 @@ async function runGhLogin(
 /**
  * Reduces gh's stderr to one trimmed line (last {@link GH_LOGIN_REASON_MAX_CHARS} chars) for the failure warning. The
  * logger redacts by field name only, so the token is scrubbed from the text here; gh does not echo it, but it must never
- * reach a log. Returns `null` when gh said nothing.
+ * reach a log. Returns `null` when gh said nothing, or when its stderr was cut off (`null`): redaction needs the whole
+ * text, because a token cut in half no longer matches.
  */
-function summarizeGhLoginReason(stderr: string, token: string): string | null {
+function summarizeGhLoginReason(stderr: string | null, token: string): string | null {
+  if (stderr === null) return null
   const scrubbed = token.length > 0 ? stderr.split(token).join('[REDACTED]') : stderr
   const reason = scrubbed.replaceAll(/\s+/g, ' ').trim().slice(-GH_LOGIN_REASON_MAX_CHARS).trim()
   return reason.length > 0 ? reason : null
