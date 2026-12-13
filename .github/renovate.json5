@@ -32,7 +32,6 @@
     },
     {
       // Tracks the Bun version ARG in deploy/gateway.Dockerfile.
-      // Keep in lockstep with the oven-sh/bun allowedVersions cap.
       customType: 'regex',
       managerFilePatterns: ['/deploy\\/gateway\\.Dockerfile/'],
       matchStrings: ['ARG BUN_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)'],
@@ -42,7 +41,6 @@
     },
     {
       // Tracks the Bun version ARG in deploy/workspace.Dockerfile.
-      // Keep in lockstep with the oven-sh/bun allowedVersions cap.
       customType: 'regex',
       managerFilePatterns: ['/deploy\\/workspace\\.Dockerfile/'],
       matchStrings: ['ARG BUN_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)'],
@@ -72,8 +70,7 @@
     },
     {
       // Tracks the packageManager field in package.json (bun@X.Y.Z).
-      // CI installs this version through .github/actions/setup; keep it in lockstep with
-      // the Dockerfile Bun ARGs and the oven-sh/bun cap.
+      // CI installs this version through .github/actions/setup.
       customType: 'regex',
       managerFilePatterns: ['/package\\.json/'],
       matchStrings: ['"packageManager": "bun@(?<currentValue>\\d+\\.\\d+\\.\\d+)"'],
@@ -172,13 +169,6 @@
       matchFileNames: ['packages/opencode-plugin/package.json'],
       matchPackageNames: ['effect'],
       enabled: false,
-    },
-    {
-      // Cap Bun at 1.4.4, the version the gateway and workspace images install. Bun must not
-      // outrun the validated release; raise it together with the Dockerfile Bun ARGs and the
-      // packageManager field.
-      matchPackageNames: ['oven-sh/bun'],
-      allowedVersions: '<=1.4.4',
     },
     {
       // Keep @types/node on the major the code actually runs on. Every runtime
