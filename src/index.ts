@@ -5,7 +5,6 @@ export {setActionOutputs} from './harness/config/outputs.js'
 // Public API - lib exports
 export {
   CACHE_EXCLUSIONS,
-  CACHE_PREFIX,
   DEFAULT_MAX_AGE_DAYS,
   DEFAULT_SESSION_RETENTION,
   OPENCODE_AUTH_PATH,

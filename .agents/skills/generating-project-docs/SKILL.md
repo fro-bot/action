@@ -43,13 +43,12 @@ This is **not** a single npm package — modeling the docs on a one-package layo
 
 - **GitHub Action** — the actual logic lives at the repo-root `src/` (4-layer architecture: `shared/` → `services/` → `features/` → `harness/`), entry `src/main.ts` + `src/post.ts`, defined by root `action.yaml`, shipped via committed `dist/`.
 - **`@fro-bot/action`** (`apps/action/`) — a thin workspace wrapper whose `src/main.ts` is `import '../../../src/main.js'`; its build (`scripts/build-action-dist.ts`) produces the committed root `dist/`. The real Action code is in root `src/`, not here.
-- **`@fro.bot/harness`** (`packages/harness/`) — patched-OpenCode build + publish pipeline.
 - **`@fro.bot/gateway`** (`packages/gateway/`) — Discord-first daemon + operator web surface (its `src/` is the largest package: `web/`, `http/`, `execute/`, `operator-contract/`, `approvals/`, `workspace-api/`, `discord/`, redaction).
 - **`@fro.bot/runtime`** (`packages/runtime/`) — shared runtime primitives; **owns the real version-pin constants** at `packages/runtime/src/shared/constants.ts` (`src/shared/constants.ts` only re-exports them).
 - **`@fro.bot/workspace-agent`** (`apps/workspace-agent/`) — Hono HTTP service in the workspace container.
 - **`deploy/`** — Dockerfiles, compose, mitmproxy egress topology; `deploy/scripts/` is the `.mjs` + `node --test` carve-out.
 
-There are **three distinct execution flows**, not one request/response: the Action phase pipeline (`main.ts → harness/run.ts → phases → executeOpenCode`), the gateway mention-loop (`mentions → run-core → streaming → reply`), and the harness release dispatcher (`harness-release.yaml → integrate → build matrix → publish`). `ARCHITECTURE.md` must show all three.
+There are **two distinct execution flows**, not one request/response: the Action phase pipeline (`main.ts → harness/run.ts → phases → executeOpenCode`), and the gateway mention-loop (`mentions → run-core → streaming → reply`). `ARCHITECTURE.md` must show both.
 
 ## Per-Document Structure
 
@@ -59,7 +58,7 @@ Order: centered `<picture>` dark/light header → badges → ` · `-separated na
 
 ### ARCHITECTURE.md
 
-`# Architecture` orientation (1–2 sentences, point at `STRUCTURE.md` and `AGENTS.md`) → `## Bird's-Eye Overview` → `## Codemap` (symbol → file table, sourced from `AGENTS.md`'s CODE MAP + the per-package `AGENTS.md` files) → `## Invariants` (numbered, CI-enforced: 4-layer import rule, committed `dist/`, strict booleans, functions-only, one-comment response protocol) → `## Data Flow` (three trigger-keyed ASCII trees: action, gateway mention-loop, harness release) → `## Cross-Cutting Concerns` (redaction gate, NormalizedEvent, OIDC trusted-publishing, S3 conditional-write lock, egress topology). Cross-link the matching `docs/wiki/` deep-dive page from each major section.
+`# Architecture` orientation (1–2 sentences, point at `STRUCTURE.md` and `AGENTS.md`) → `## Bird's-Eye Overview` → `## Codemap` (symbol → file table, sourced from `AGENTS.md`'s CODE MAP + the per-package `AGENTS.md` files) → `## Invariants` (numbered, CI-enforced: 4-layer import rule, committed `dist/`, strict booleans, functions-only, one-comment response protocol) → `## Data Flow` (two trigger-keyed ASCII trees: action, gateway mention-loop) → `## Cross-Cutting Concerns` (redaction gate, NormalizedEvent, OIDC trusted-publishing, S3 conditional-write lock, egress topology). Cross-link the matching `docs/wiki/` deep-dive page from each major section.
 
 **Size budget: about 40 KB.** The sections before `## Cross-Cutting Concerns` take roughly 20 KB; Cross-Cutting gets the rest. Codemap rows carry one short role phrase; Data Flow trees stay at phase level. Full row text and annotated trees live in the wiki (`Architecture Overview` and `Execution Lifecycle`). If an edit would push the file past the budget, move detail to the wiki instead of growing the doc.
 

@@ -55,7 +55,7 @@ FROM version-gate AS build-deps
 
 WORKDIR /workspace
 
-ARG BUN_VERSION=1.4.4
+ARG BUN_VERSION=1.4.5
 
 # curl + unzip to fetch and extract the verified Bun release archive.
 RUN apk add --no-cache curl unzip
@@ -116,7 +116,6 @@ COPY apps/action/package.json apps/action/package.json
 COPY apps/workspace-agent/package.json apps/workspace-agent/package.json
 COPY packages/runtime/package.json packages/runtime/package.json
 COPY packages/gateway/package.json packages/gateway/package.json
-COPY packages/harness/package.json packages/harness/package.json
 COPY packages/opencode-plugin/package.json packages/opencode-plugin/package.json
 
 # Install the full workspace (including devDependencies). The build typechecks
@@ -238,7 +237,7 @@ FROM version-gate AS runtime
 WORKDIR /app
 
 # Pinned tool versions (track the runtime constants noted in the header).
-ARG SYSTEMATIC_VERSION=3.42.0
+ARG SYSTEMATIC_VERSION=3.43.0
 
 # System packages come from the base image's Alpine 3.24 branch and are not
 # pinned: the branch index drops older versions, so exact pins would break the

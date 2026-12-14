@@ -22,8 +22,7 @@
  *
  * Derived from the v2.2.0 source (no wire capture exists), shaped to the schema and labelled `derived`:
  * `form.created` (`packages/core/src/tool/plugin/question.ts`, `packages/schema/src/form.ts`),
- * `session.inbox.enqueued` carrying a synthetic subagent item (`packages/schema/src/session-inbox.ts`,
- * `packages/core/src/session/subagent-completion.ts`), `session.retry.scheduled`, `session.execution.failed`,
+ * `session.retry.scheduled`, `session.execution.failed`,
  * `session.step.failed` (`packages/schema/src/session-event.ts`, `session-error.ts`), the `session.reasoning.*`
  * family, and a running background `subagent` dispatch (`packages/core/src/tool/plugin/subagent.ts`).
  */
@@ -422,8 +421,9 @@ export const SUBAGENT_NOTICE_MESSAGE = {
 } as const
 
 /**
- * `SUBAGENT_NOTICE_MESSAGE` as a 2.4.1 server writes it: same metadata, the text wrapped by upstream v2.4.1
- * `BackgroundResult.render`. NOT a recording; see `SUBAGENT_FOREGROUND_SUCCESS_FRAME_241`.
+ * `SUBAGENT_NOTICE_MESSAGE` as a 2.4.1+ server writes it: same metadata, the text wrapped by upstream v2.4.1
+ * `BackgroundResult.render` (a live 2.5.1 server sends this wrapper). The values are P2's, not a recording; see
+ * `SUBAGENT_FOREGROUND_SUCCESS_FRAME_241`.
  */
 export const SUBAGENT_NOTICE_MESSAGE_241 = {
   ...SUBAGENT_NOTICE_MESSAGE,
@@ -468,11 +468,13 @@ export const REPO_B_SESSION_INFO = {
   location: {directory: '/tmp/v2-plan/probes/work/p02-repoB-0'},
 } as const
 
-// --- Derived frames (no wire capture) ------------------------------------------------------------------------------
+// --- Live-captured notice frame, then derived frames (no wire capture) ----------------------------------------------
 
 /**
- * Derived: the synthetic inbox item the server enqueues on the parent when a subagent finishes
- * (`subagent-completion.ts`), carrying the P2-captured `metadata`. `delivery` is `steer`, one of the two schema values.
+ * The synthetic inbox item the server enqueues on the parent when a subagent finishes (`subagent-completion.ts`),
+ * carrying the P2-captured `metadata`. Its shape and `payload.text` wrapper (`SUBAGENT_NOTICE_MESSAGE_241`) match a
+ * frame captured from a live OpenCode 2.5.1 server (#2191); the ids and text values are the P2 ones. The wire has no
+ * notice-count field. `delivery` is `steer`, one of the two schema values.
  */
 export const SUBAGENT_NOTICE_ENQUEUED_FRAME = frame('session.inbox.enqueued', {
   inboxID: SUBAGENT_NOTICE_MESSAGE.id,
@@ -480,9 +482,9 @@ export const SUBAGENT_NOTICE_ENQUEUED_FRAME = frame('session.inbox.enqueued', {
   item: {
     type: 'synthetic',
     payload: {
-      text: SUBAGENT_NOTICE_MESSAGE.text,
-      description: SUBAGENT_NOTICE_MESSAGE.description,
-      metadata: SUBAGENT_NOTICE_MESSAGE.metadata,
+      text: SUBAGENT_NOTICE_MESSAGE_241.text,
+      description: SUBAGENT_NOTICE_MESSAGE_241.description,
+      metadata: SUBAGENT_NOTICE_MESSAGE_241.metadata,
     },
     delivery: 'steer',
   },

@@ -51,16 +51,12 @@ sources:
   - src/services/setup/adapters.ts
   - src/services/setup/opencode.ts
   - src/services/setup/types.ts
-  - packages/harness/src/platform.ts
   - src/services/setup/gh-auth.ts
   - src/services/setup/git-credential-check.ts
   - src/services/setup/auth-json.ts
   - src/services/setup/tools-cache.ts
   - packages/runtime/src/agent/filter-env.ts
   - packages/runtime/src/agent/response-delivery.ts
-  - packages/harness/harness.config.json
-  - packages/harness/src/version.ts
-  - scripts/harness/duplicate-harness-release-tags.ts
   - packages/runtime/src/shared/constants.ts
   - packages/runtime/src/object-store/settings.ts
   - packages/runtime/src/object-store/encryption.ts
@@ -101,7 +97,7 @@ The `runSetup()` orchestrator installs OpenCode and the Systematic plugin, assem
 
 3. **Restore tools cache** — Checks for a cached bundle of previously installed tools, keyed by OS and the OpenCode and Systematic versions. A cache hit skips download steps entirely. The cache holds only the OpenCode tool-cache and cache directories, never `~/.config/opencode`, so a stale config is never restored.
 
-4. **Install OpenCode CLI** — Downloads the platform-appropriate stock V2 release binary, extracts it, verifies its digest and version, and registers it in the GitHub Actions tool cache. The supported matrix is Linux and macOS on x64 or arm64; anything else is rejected by name before a URL is built (see [Platform Support](#platform-support)). Historical [harness builds](#harness-builds) are not install candidates.
+4. **Install OpenCode CLI** — Downloads the platform-appropriate stock V2 release binary, extracts it, verifies its digest and version, and registers it in the GitHub Actions tool cache. The supported matrix is Linux and macOS on x64 or arm64; anything else is rejected by name before a URL is built (see [Platform Support](#platform-support)).
 
 5. **Build CI config** — Builds the V2 config when the server spawns (`buildCIConfigV2`) and exports no `OPENCODE_CONFIG_CONTENT`; it strips `permission`, `tools`, `autoupdate` and `subagent_depth` from `opencode-config`.
 
@@ -204,23 +200,17 @@ A V2 workspace uses a fresh database for every spawn rather than restoring Actio
 
 The workspace proxy translates the gateway bearer to the current spawn's Basic credential and forwards only `V2_GATEWAY_ROUTES`; credential enumeration never reaches the gateway-facing surface. Between spawns it returns unavailable instead of reusing a stale password. The image's baked `WORKSPACE_IMAGE_OPENCODE_VERSION` is reported on readiness and must pass the gateway's V2 admission check. Plugins are baked at image-build time, and the supervisor preserves the unprivileged process identity described below.
 
-## Harness Builds
-
-The Action no longer installs patched harness builds. OpenCode is consumed only as the stock upstream V2 release recorded in `opencode-v2-pin.json`. Historical harness releases (`<base>-harness.<sha>` tags in the `fro-bot/agent` release namespace, final build `1.19.5+harness.bf7f7dfe`) stay published, and the `+harness` tag filters in the release tooling stay in place so product-version discovery keeps ignoring them. A harness or stock V1 `opencode-version` fails input parsing (`parseOpenCodeVersion`); there is no download attempt.
-
 ## Platform Support
 
 The action runs on Linux and macOS, on x64 or arm64 — four combinations, and no others. `getPlatformInfo()` in `src/services/setup/opencode.ts` now asserts that matrix up front and throws a message naming the offending `platform/arch` pair, rather than mapping unknown values onto plausible-looking defaults.
 
-The earlier shape used lookup tables with fallbacks: an unrecognized platform silently became `linux`, an unrecognized architecture silently became `x64`. That was survivable while the default OpenCode version was a stock upstream release, because upstream publishes a broader asset matrix. It stopped being survivable once the default became a [harness build](#harness-builds), which publishes only `linux`/`darwin` × `x64`/`arm64` (`packages/harness/src/platform.ts`). On Windows the fallback produced a request for an asset that is never published, and the run failed several layers down with a 404 that said nothing about the platform. On an unsupported architecture the failure was worse than opaque — the arch fallback resolved to the x64 asset, so the download _succeeded_ and the binary failed to execute later, at a point far removed from the cause.
-
-Gating both halves in one place means the error names the real problem at the moment it is knowable. It also removed the Windows-shaped branches that existed downstream: archive-extension selection no longer special-cases `.zip` for Windows, and download validation no longer skips the `file(1)` check on a platform that can no longer be reached.
+There are no lookup-table fallbacks: an unsupported platform or architecture fails before a URL is built, and the error names the offending pair. Archive-extension selection does not special-case `.zip`, and download validation always runs the `file(1)` check, because no Windows path is reachable.
 
 ## The Install Directory and the Executable
 
 Two different strings describe an OpenCode install, and conflating them caused a cluster of `EACCES` failures worth understanding as one story.
 
-`installOpenCode()` returns a **directory** — that is what `@actions/tool-cache`'s `cacheDir`/`find` return, and it is what `core.addPath()` expects to receive. But several consumers need an **executable path** to hand to a child process: the Systematic plugin install spawns OpenCode directly, `@fro.bot/harness`'s `resolveBinary()` reads `OPENCODE_PATH` as a binary, and every child that inherits the environment sees `OPENCODE_PATH` too (the deny-by-default env filter lets the `OPENCODE_` prefix through). Passing the directory to any of those spawns it, which fails with `EACCES` because a directory is not executable.
+`installOpenCode()` returns a **directory** — that is what `@actions/tool-cache`'s `cacheDir`/`find` return, and it is what `core.addPath()` expects to receive. But several consumers need an **executable path** to hand to a child process: the Systematic plugin install spawns OpenCode directly, and every child that inherits the environment sees `OPENCODE_PATH` too (the deny-by-default env filter lets the `OPENCODE_` prefix through). Passing the directory to any of those spawns it, which fails with `EACCES` because a directory is not executable.
 
 The fix is a single helper, `opencodeBinaryPath()`, that owns the on-disk layout and is the only place allowed to turn an install directory into an executable path. `SetupResult` now carries both values as separately documented fields — `opencodePath` (the directory, consumed by `addPath` and reported as the `opencode-path` output) and `opencodeBinaryPath` (the executable, used by anything that spawns). `ensureOpenCodeAvailable()` in `packages/runtime/src/agent/ensure-opencode.ts` deliberately takes different halves for different purposes and logs both, on the reasoning that the entire failure mode was "which of these two strings got exported", so a recurrence should be diagnosable from the run log alone.
 
@@ -254,7 +244,7 @@ opencode-tools-v2-{os}-oc-{opencodeVersion}-sys-{systematicVersion}
 
 Advancing either version produces a new key and a fresh install. V2 also qualifies the tools key with the recorded binary digest identity and Fro Bot plugin version, preventing reuse of an older verified asset or guard/session-tools bundle.
 
-On a cache hit, the module verifies the binary is actually present in the tool cache before trusting it — cache hits where the binary is missing fall through to a fresh install. The lookup uses the tool-cache-safe form of the version (see [Harness Builds](#harness-builds)), so a harness build never reuses a stock binary's cache entry. This cache typically saves 10-20 seconds per run.
+On a cache hit, the module verifies the binary is actually present in the tool cache before trusting it — cache hits where the binary is missing fall through to a fresh install. This cache typically saves 10-20 seconds per run.
 
 A denied tools-cache write is now surfaced as a failure rather than swallowed. When the cache backend rejects a save — for example because the run holds a read-only cache token — the module reports it instead of pretending the save succeeded, so a silently non-persisting tools cache cannot masquerade as a healthy one. The same read-only-token discipline applies to the session cache; see [[Session Persistence]].
 

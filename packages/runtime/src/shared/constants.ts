@@ -34,7 +34,7 @@ export const DEFAULT_MODEL = {
 // version and the per-asset sha256 digests are recorded (Renovate bumps it and regenerates the digests; the
 // workspace Dockerfile reads the same file). A V2 install succeeds only against those digests.
 export const DEFAULT_OPENCODE_VERSION: string = v2PinFile.version
-export const DEFAULT_SYSTEMATIC_VERSION = '3.42.0'
+export const DEFAULT_SYSTEMATIC_VERSION = '3.43.0'
 
 // Systematic for OpenCode V2. 3.27.x loads on both V1 and V2, so the V2 path installs DEFAULT_SYSTEMATIC_VERSION too
 // and there is no separate V2 pin. The plugin id is the `id` of the object the package's default export carries
@@ -61,9 +61,7 @@ export const FRO_BOT_TRACING_LAUNCHER_ENV = 'OPENCODE_FROBOT_TRACING'
 // colocated with the retry logic that consumes the values.
 
 // Cache key components
-export const CACHE_PREFIX = 'opencode-storage' as const
-// Must not start with CACHE_PREFIX, and CACHE_PREFIX must not start with it: each generation's restore-key
-// prefixes then never match the other's entries. Distinct from TOOLS_CACHE_PREFIX ('opencode-tools-v2').
+// Distinct from TOOLS_CACHE_PREFIX ('opencode-tools-v2').
 export const CACHE_V2_PREFIX = 'opencode-v2-storage' as const
 export const DEFAULT_S3_PREFIX = 'fro-bot-state' as const
 export const TOOLS_CACHE_PREFIX = 'opencode-tools-v2' as const

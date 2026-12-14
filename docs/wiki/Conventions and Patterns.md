@@ -173,7 +173,7 @@ One directory sits outside this convention. `deploy/scripts/` is plain Node ESM 
 
 A second, less common pattern appears where one fact is necessarily produced in more than one place. The suite carries **drift guards**: tests that read the repository's own source text and fail by name when one producer changes without the others. `scripts/vitest-config-wiring.test.ts`, for example, checks package test entry points and the workspace image against the shared test configuration.
 
-These tests guard the actual producers rather than a mirrored predicate that could agree only with itself. The historical harness release-tag guard disappeared with the V1 release workflows; it is no longer an active setup invariant.
+These tests guard the actual producers rather than a mirrored predicate that could agree only with itself.
 
 ## Documented Solutions
 

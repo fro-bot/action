@@ -160,9 +160,9 @@ V2 startup names its failing stage: credentials, plugins, config, held claims, s
 
 An empty plugin list immediately after HTTP readiness is not proof that installation failed. Since OpenCode 2.2.7, `/api/agent` can answer before plugins activate. The startup gate polls `/api/plugin` for up to 60 seconds, fails immediately for an expected plugin explicitly marked failed, and otherwise waits for every required plugin to become active. Permission verification also tolerates transient plugin-activation readiness responses. [[Setup and Configuration]] distinguishes installation, activation, and effective-rule checks.
 
-An unrecorded stock V2 version, missing asset digest, or checksum mismatch prevents installation without a V1 fallback. The recorded version and platform assets are in `packages/runtime/src/shared/opencode-v2-pin.json`. This is separate from the V1 harness checksum manifest.
+An unrecorded stock V2 version, missing asset digest, or checksum mismatch prevents installation without a V1 fallback. The recorded version and platform assets are in `packages/runtime/src/shared/opencode-v2-pin.json`.
 
-A V2 import wait can report an import error, a 60-second progress stall, five consecutive unreadable observations, or the 300-second hard bound. Waiting for history import is expected after restoring V1 state; repeated failure is not a missing-session signal. [[Session Persistence]] describes restore precedence and the migration barrier.
+A V2 import wait can report an import error, a 60-second progress stall, five consecutive unreadable observations, or the 300-second hard bound. Waiting for history import is expected when a V1 database is already on disk; repeated failure is not a missing-session signal. [[Session Persistence]] describes restore precedence and the migration barrier.
 
 `Bundled Systematic skills directory not found` means the resolver could not grant the exact installed skills directory under the outside-checkout deny. A loaded skill may then fail reading its references or scripts. The grant is intentionally version-specific; a different operator-supplied plugin version does not inherit it. [[Setup and Configuration]] explains the resolver and its edit-tool restriction.
 

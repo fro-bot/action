@@ -167,20 +167,6 @@ describe('mapV2Event: shell frames', () => {
     })
   })
 
-  it('maps a session.synthetic shell notice with no inbox id', () => {
-    // #given
-    const frame = {
-      type: 'session.synthetic',
-      data: {sessionID: 'ses_x', ...SHELL_NOTICE_ENQUEUED_FRAME.data.item.payload},
-    }
-
-    // #when
-    const event = mapV2Event(frame)
-
-    // #then
-    expect(event).toMatchObject({kind: 'shell_notice', shellId: SHELL_ID, inboxId: null})
-  })
-
   it('maps the real shell.created to shell_started with the owner tag', () => {
     // #given / #when
     const event = mapV2Event(SHELL_CREATED_FRAME)

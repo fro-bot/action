@@ -64,7 +64,7 @@ describe('content sync', () => {
     const result = await syncSessionsToStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
     // #then only db is uploaded; neither the write-ahead log nor shm ever cross the
-    // boundary (see DB_TRANSPORTABLE_BASENAMES in ../session/version.js for why the log
+    // boundary (see DB_V2_TRANSPORTABLE_BASENAMES in ../session/version.js for why the log
     // was removed: per-key upload/overwrite here is not atomic across two files)
     expect(result).toEqual({uploaded: 1, failed: 0})
     expect(upload).toHaveBeenCalledTimes(1)
@@ -298,7 +298,7 @@ function createStore(initial: Readonly<Record<string, string>> = {}) {
   return {adapter: createAdapter({upload, download, list}), objects, upload, download, list}
 }
 
-describe('content sync, V2 generation', () => {
+describe('content sync, sessions-v2 store', () => {
   const v1Prefix = 'fro-bot-state/github/owner/repo/sessions/'
   const v2Prefix = 'fro-bot-state/github/owner/repo/sessions-v2/'
   let tempDir: string
@@ -324,15 +324,7 @@ describe('content sync, V2 generation', () => {
     const store = createStore()
 
     // #when syncing a V2 session to the store
-    const result = await syncSessionsToStore(
-      store.adapter,
-      config,
-      'github',
-      'owner/repo',
-      storagePath,
-      createLogger(),
-      'v2',
-    )
+    const result = await syncSessionsToStore(store.adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
     // #then exactly one object is written, at the V2 key, and nothing lands under the V1 prefix
     expect(result).toEqual({uploaded: 1, failed: 0})
@@ -345,7 +337,7 @@ describe('content sync, V2 generation', () => {
     await fs.writeFile(path.join(dbDir, 'opencode.db'), 'v2-db')
     const store = createStore()
 
-    await syncSessionsToStore(store.adapter, config, 'github', 'owner/repo', storagePath, createLogger(), 'v2')
+    await syncSessionsToStore(store.adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
     expect([...store.objects.keys()]).toEqual(['fro-bot-state/github/owner/repo/sessions-v2/opencode.db'])
   })
@@ -362,7 +354,6 @@ describe('content sync, V2 generation', () => {
       'owner/repo',
       storagePath,
       createLogger(),
-      'v2',
     )
 
     // #then the V2 prefix is listed and the database lands beside the storage directory
@@ -382,48 +373,38 @@ describe('content sync, V2 generation', () => {
       'owner/repo',
       storagePath,
       createLogger(),
-      'v2',
     )
 
     expect(result).toEqual({downloaded: 0, failed: 0, mainDbRestored: false})
     expect(store.download).not.toHaveBeenCalled()
   })
 
-  it('restores V2 by default and V1 only when asked, never listing the other prefix', async () => {
-    // #given both generations in the bucket
+  it('never lists or downloads the V1 prefix, even when V1 objects exist beside V2 ones', async () => {
+    // #given both a V1 and a V2 object in the bucket
     const store = createStore({
       [`${v1Prefix}opencode.db`]: 'v1-db',
       [`${v2Prefix}opencode.db`]: 'v2-db',
     })
 
-    // #when restoring with the default and with the explicit V1 generation (the restore fallback)
-    const implicit = await syncSessionsFromStore(
+    // #when restoring
+    const result = await syncSessionsFromStore(
       store.adapter,
       config,
       'github',
       'owner/repo',
       storagePath,
       createLogger(),
-    )
-    const explicit = await syncSessionsFromStore(
-      store.adapter,
-      config,
-      'github',
-      'owner/repo',
-      storagePath,
-      createLogger(),
-      'v1',
     )
 
-    // #then each call touches only its own prefix, because 'sessions/' never prefixes 'sessions-v2/'
-    expect(implicit).toEqual({downloaded: 1, failed: 0, mainDbRestored: true})
-    expect(explicit).toEqual(implicit)
-    expect(store.download.mock.calls.map(([key]) => key)).toEqual([`${v2Prefix}opencode.db`, `${v1Prefix}opencode.db`])
-    expect(store.list.mock.calls.map(([prefix]) => prefix)).toEqual([v2Prefix, v1Prefix])
+    // #then only the V2 prefix is touched, because 'sessions/' never prefixes 'sessions-v2/'
+    expect(result).toEqual({downloaded: 1, failed: 0, mainDbRestored: true})
+    expect(store.download.mock.calls.map(([key]) => key)).toEqual([`${v2Prefix}opencode.db`])
+    expect(store.list.mock.calls.map(([prefix]) => prefix)).toEqual([v2Prefix])
+    await expect(fs.readFile(path.join(dbDir, 'opencode.db'), 'utf8')).resolves.toBe('v2-db')
   })
 
-  it('uploads under sessions-v2 when the generation is omitted', async () => {
-    // #given a database #when uploading without a generation #then it lands under sessions-v2/ only
+  it('uploads under sessions-v2', async () => {
+    // #given a database #when uploading #then it lands under sessions-v2/ only
     await fs.writeFile(path.join(dbDir, 'opencode.db'), 'db')
     const store = createStore()
 

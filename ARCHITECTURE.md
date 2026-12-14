@@ -10,7 +10,6 @@ This monorepo ships its deployable surfaces from one codebase:
 
 - **GitHub Action** — a CI harness that runs OpenCode agents in response to GitHub webhook events (issues, PRs, comments, reviews, scheduled runs, workflow dispatches). The Action entry points are `src/main.ts` and `src/post.ts`; the real logic lives in the 4-layer `src/` tree and `packages/runtime/`. Sessions persist across CI runs via GitHub Actions cache when the trigger permits cache writes, and via an S3-compatible object store; `issue_comment` and `issues` runs cannot write the cache and depend on the object store for continuity.
 - **`@fro-bot/gateway`** (`packages/gateway/`) — a Discord-first daemon that listens for `@fro-bot` mentions in bound guild channels and runs OpenCode inside a sandboxed workspace container. Includes an operator web surface (Hono, gateway-net only), an inbound announce webhook, and an S3-backed coordination layer. The `/fro-bot dispatch` slash command is separate: it asks the bound repo's `fro-bot.yaml` workflow to run through the GitHub Actions API and returns the run URL, never touching the gateway's queue, cap or run-state.
-- **`@fro.bot/harness`** (`packages/harness/`) — the patched OpenCode build package, retired from every runtime path: the Action and the gateway run stock OpenCode V2 only. Its release workflows are removed; the final build (`1.19.5+harness.bf7f7dfe`) and the published packages stay available, and the package source remains until its removal.
 
 Supporting packages: `@fro-bot/runtime` (`packages/runtime/`) owns shared runtime primitives and version-pin constants; `@fro-bot/action` (`apps/action/`) is a thin wrapper whose build produces the committed root `dist/`; `@fro-bot/workspace-agent` (`apps/workspace-agent/`) is the Hono sidecar inside the workspace container. `@fro.bot/opencode-plugin` (`packages/opencode-plugin/`) is the OpenCode V2 plugin published to npm: the `session_*` tools, a guard that rejects `subagent` calls resuming a session, and opt-in run tracing. V2 skips a plugin that fails to load and keeps serving, so its id (`fro-bot.opencode-plugin`) is fixed and the surfaces confirm it by id. The Action and the workspace image load it; the gateway does not.
 
@@ -116,7 +115,7 @@ These are CI-enforced constraints. Violating any of them breaks the build or the
 
 ## Data Flow
 
-Three distinct execution flows operate in this system. They share the `packages/runtime/` primitives but have separate entry points, triggers, and lifecycles.
+Two distinct execution flows operate in this system. They share the `packages/runtime/` primitives but have separate entry points, triggers, and lifecycles.
 
 ### 1. Action Phase Pipeline
 
@@ -236,7 +235,7 @@ Session persistence spans two layers that are easy to conflate. The **agent-side
 
 `checkpointDatabase` (`src/services/cache/checkpoint.ts`) merges the session database's write-ahead log into `opencode.db` in `saveCache` (`src/services/cache/save.ts`) and again in `runCacheRestore` (`src/harness/phases/cache-restore.ts`), so a poisoned newest cache entry heals in place.
 
-- Success is judged by the WAL's on-disk size, never the pragma's `checkpointed` count. Only `opencode.db` crosses either transport (`DB_TRANSPORTABLE_BASENAMES`, `buildCachePaths`).
+- Success is judged by the WAL's on-disk size, never the pragma's `checkpointed` count. Only `opencode.db` crosses either transport (`DB_V2_TRANSPORTABLE_BASENAMES`, `buildCachePaths`).
 - The server must be quiescent first: `OpenCodeV2ServerHandle.shutdown()` (`packages/runtime/src/agent/server-v2.ts`) waits for the child to exit, and `cleanup.ts` awaits it before saving.
 - `src/services/cache/integrity.ts` and `sqlite-errors.ts` wipe session history only on a positively classified corruption.
 

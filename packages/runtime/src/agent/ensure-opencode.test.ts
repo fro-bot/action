@@ -83,7 +83,7 @@ describe('ensureOpenCodeAvailable', () => {
     const result = await ensureOpenCodeAvailable(createEnsureOptions(logger), setupAdapter)
 
     // #then the two consumers get different halves. OPENCODE_PATH is read back as an executable by
-    // @fro.bot/harness's resolveBinary() and by every child that inherits it; assigning the directory made them exec it.
+    // every child that inherits it; assigning the directory made them exec it.
     expect(setupAdapter.addToPath).toHaveBeenCalledWith(INSTALL_DIR)
     expect(process.env.OPENCODE_PATH).toBe(INSTALL_BINARY)
     expect(process.env.OPENCODE_PATH).not.toBe(INSTALL_DIR)
