@@ -156,6 +156,9 @@ const tierReason = (result: CacheResult): 'corrupted' | 'hit' | 'miss' =>
 
 async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<CacheResult> {
   const {storeConfig, storeAdapter, logger, storagePath, components} = options
+  // A read error must stay distinguishable from an empty store: the Actions-cache fallback below can restore an older
+  // database than the one the unreadable store holds, and the save must not publish that over it.
+  let objectStoreRead: NonNullable<CacheResult['objectStoreRead']> = 'empty'
 
   if (storeConfig?.enabled !== true) {
     return {
@@ -179,6 +182,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
     )
 
     if (syncResult.mainDbRestored === true) {
+      objectStoreRead = 'restored'
       // The object store sync writes opencode.db beside storagePath; ensure this cache directory exists before returning.
       await fs.mkdir(storagePath, {recursive: true})
       await deleteRestoredShm(storagePath, logger)
@@ -196,6 +200,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
           restoredPath: null,
           corrupted: true,
           source: null,
+          objectStoreRead,
         }
       }
 
@@ -209,6 +214,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
           restoredPath: null,
           corrupted: true,
           source: null,
+          objectStoreRead,
         }
       }
 
@@ -218,7 +224,14 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
         restoredPath: storagePath,
         corrupted: false,
         source: 'storage',
+        objectStoreRead,
       }
+    }
+
+    // `failed` counts a listing error, a main-database download error and a rejected key. Without a restored main
+    // database none of them is a confirmed-empty listing.
+    if (syncResult.failed > 0) {
+      objectStoreRead = 'failed'
     }
 
     if (syncResult.downloaded > 0) {
@@ -228,6 +241,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
       })
     }
   } catch (error) {
+    objectStoreRead = 'failed'
     logger.warning('Object store restore failed - treating as miss', {
       error: toErrorMessage(error),
     })
@@ -241,6 +255,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
     restoredPath: null,
     corrupted: false,
     source: null,
+    objectStoreRead,
   }
 }
 
@@ -336,11 +351,15 @@ export async function restoreCache(options: RestoreCacheOptions): Promise<CacheR
 
   const cacheSpan = (options.traceSpan ?? NOOP_SPAN).startChild(TIER_SPAN)
   cacheSpan.setAttribute(TIER_ATTRIBUTE, 'actions-cache')
-  return withSpan(
+  const cacheResult = await withSpan(
     cacheSpan,
     async () => restoreFromActionsCache(options, plan, objectStoreResult),
     restored => ({outcome: 'succeeded', reason: tierReason(restored)}),
   )
+  // What the object store reported outlives the fallback: the save needs it whichever tier supplied the database.
+  return objectStoreResult.objectStoreRead === undefined
+    ? cacheResult
+    : {...cacheResult, objectStoreRead: objectStoreResult.objectStoreRead}
 }
 
 /** The Actions-cache half of a restore, after the object store missed. Never throws: a failure is the object store's result. */

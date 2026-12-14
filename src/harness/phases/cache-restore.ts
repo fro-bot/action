@@ -128,6 +128,7 @@ export async function runCacheRestore(
       // latent, bug. Mirrors the shape restoreCache itself returns for its own
       // corruption/version-mismatch paths (see restoreAfterCorruption in restore.ts).
       cacheResult = {
+        ...cacheResult,
         hit: false,
         key: cacheResult.key,
         restoredPath: null,

@@ -36,6 +36,12 @@ export interface CacheResult {
   readonly corrupted: boolean
   /** null on miss, 'cache' on Actions cache hit, 'storage' on S3 fallback hit */
   readonly source: 'cache' | 'storage' | null
+  /**
+   * What the object-store read found; absent when no object store was consulted. `failed` (a listing or main-database
+   * download error) is not the same fact as `empty` (a confirmed listing with no main database): after `failed`, the
+   * store may hold a newer session than whatever the Actions cache restored, so the run must not publish over it.
+   */
+  readonly objectStoreRead?: 'restored' | 'empty' | 'failed'
 }
 
 // Run context from GitHub Actions

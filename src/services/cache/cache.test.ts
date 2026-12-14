@@ -545,6 +545,7 @@ describe('restoreCache', () => {
       restoredPath: null,
       corrupted: false,
       source: null,
+      objectStoreRead: 'empty',
     })
     // the object-store tier, then both Actions-cache tiers
     expect(storeList).toHaveBeenCalledTimes(1)
@@ -1007,6 +1008,7 @@ describe('restoreCache', () => {
       restoredPath: null,
       corrupted: false,
       source: null,
+      objectStoreRead: 'failed',
     })
     expect(logger.warning).toHaveBeenCalled()
   })

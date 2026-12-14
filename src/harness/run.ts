@@ -312,6 +312,8 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
   let skipSessionPersistence = false
   // Why persistence is skipped, when it is not the lock. Shown in the cleanup warning in place of the lock message.
   let persistenceDeclineReason: string | undefined
+  // The restore could not read the object store, so the cleanup save must not publish over it (see CleanupPhaseOptions).
+  let objectStoreReadFailed = false
   // Positive evidence that this invocation restored the cache and started the V2 server. Until then the OpenCode data on
   // the runner is whatever it already held (a persistent runner keeps its own), not this run's history, so no phase
   // before this point may persist it: the cleanup save and the post hook's retry both key off this.
@@ -688,6 +690,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
       return 1
     }
     serverHandleV2 = cacheRestore.serverHandle
+    objectStoreReadFailed = cacheRestore.cacheResult.objectStoreRead === 'failed'
     sandboxLifecycle = cacheRestore.sandbox ?? sandboxLifecycle
     sessionStateVouched = true
     // Armed here and nowhere earlier: the post hook retries a save only for a run that got this far.
@@ -1047,6 +1050,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
       ownershipLedger,
       leaseRenewal,
       skipSessionPersistence,
+      objectStoreReadFailed,
       sandboxOutputUntrusted,
       isolatedRun: isolationRequested || sandboxLifecycle !== null,
       logSnapshotPath,
