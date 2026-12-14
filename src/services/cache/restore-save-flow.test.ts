@@ -13,7 +13,6 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createRecordingTracer} from '../../shared/lifecycle-tracer.testing.js'
 import {err, ok} from '../../shared/types.js'
 import {restoreCache, saveCache, type CacheAdapter, type RestoreCacheOptions, type SaveCacheOptions} from './index.js'
-import {buildCachePathsV1Sqlite} from './paths.js'
 
 // The checkpoint decline path writes a job summary via core.summary. None of these tests
 // depend on real @actions/core behavior otherwise (logging uses the local test logger
@@ -575,7 +574,7 @@ function restoredRestoreKeys(restoreCache: ReturnType<typeof createTieredCacheAd
   return restoreCache.mock.calls.map(([, , restoreKeys]) => restoreKeys)
 }
 
-describe('restore/save flow: V2 keys first, V1 as the restore fallback', () => {
+describe('restore/save flow: V2 tiers only', () => {
   const v1ObjectKey = 'fro-bot-state/github/owner/repo/sessions/opencode.db'
   const v2ObjectKey = 'fro-bot-state/github/owner/repo/sessions-v2/opencode.db'
   const v2BranchKey = 'opencode-v2-storage-github-owner-repo-main-'
@@ -614,9 +613,9 @@ describe('restore/save flow: V2 keys first, V1 as the restore fallback', () => {
     }
   }
 
-  describe('object-store tiers', () => {
-    it('restores S3 V2 over S3 V1 and never consults the cache when both exist', async () => {
-      // #given both generations in the bucket and a cache that would also hit
+  describe('object-store tier', () => {
+    it('restores S3 V2 and never consults the cache or the V1 prefix, even when a V1 object exists', async () => {
+      // #given both a V1 and a V2 object in the bucket and a cache that would also hit
       const cache = createTieredCacheAdapter({[v2BranchKey]: 'v2-branch-hit'})
       const store = createInMemoryStoreAdapter({
         initialObjects: new Map([
@@ -635,25 +634,22 @@ describe('restore/save flow: V2 keys first, V1 as the restore fallback', () => {
       expect(cache.restoreCache).not.toHaveBeenCalled()
     })
 
-    it('falls through to S3 V1 when S3 V2 is absent, without consulting the cache', async () => {
-      // #given only a V1 object in the bucket
-      const cache = createTieredCacheAdapter({[v2BranchKey]: 'v2-branch-hit'})
+    it('starts fresh when the bucket holds only a V1 object', async () => {
+      // #given only a V1 object in the bucket and an empty cache
+      const cache = createTieredCacheAdapter()
       const store = createInMemoryStoreAdapter({initialObjects: new Map([[v1ObjectKey, Buffer.from('v1-db')]])})
 
-      // #when a run restores
+      // #when a V2 run restores
       const result = await restoreCache(restoreOptions(cache.adapter, store.adapter))
 
-      // #then V2 is tried first, V1 is restored second, and the cache stays untouched
-      expect(result).toMatchObject({hit: true, source: 'storage'})
-      await expect(fs.readFile(dbPath, 'utf8')).resolves.toBe('v1-db')
-      expect(store.list.mock.calls.map(([prefix]) => prefix)).toEqual([
-        'fro-bot-state/github/owner/repo/sessions-v2/',
-        'fro-bot-state/github/owner/repo/sessions/',
-      ])
-      expect(cache.restoreCache).not.toHaveBeenCalled()
+      // #then nothing is restored: the V1 prefix is never listed or downloaded, and no database lands on disk
+      expect(result).toMatchObject({hit: false, source: null})
+      expect(store.list.mock.calls.map(([prefix]) => prefix)).toEqual(['fro-bot-state/github/owner/repo/sessions-v2/'])
+      expect(store.download).not.toHaveBeenCalled()
+      await expect(fs.access(dbPath)).rejects.toThrow()
     })
 
-    it('falls through to S3 V1 when the V2 listing fails', async () => {
+    it('starts fresh when the V2 listing fails and a V1 object exists', async () => {
       // #given a V2 listing that errors and a V1 object that exists
       const cache = createTieredCacheAdapter()
       const store = createInMemoryStoreAdapter({initialObjects: new Map([[v1ObjectKey, Buffer.from('v1-db')]])})
@@ -662,12 +658,13 @@ describe('restore/save flow: V2 keys first, V1 as the restore fallback', () => {
       // #when a run restores
       const result = await restoreCache(restoreOptions(cache.adapter, store.adapter))
 
-      // #then the V1 object still restores
-      expect(result).toMatchObject({hit: true, source: 'storage'})
-      await expect(fs.readFile(dbPath, 'utf8')).resolves.toBe('v1-db')
+      // #then the V1 object is not a fallback
+      expect(result).toMatchObject({hit: false, source: null})
+      expect(store.download).not.toHaveBeenCalled()
+      await expect(fs.access(dbPath)).rejects.toThrow()
     })
 
-    it('falls through to the cache tiers when neither S3 generation exists', async () => {
+    it('falls through to the cache tiers when the V2 object is absent', async () => {
       // #given an empty bucket and a cache hit on the V2 branch tier
       const cache = createTieredCacheAdapter({[v2BranchKey]: 'opencode-v2-storage-github-owner-repo-main-Linux-1-1'})
       const store = createInMemoryStoreAdapter()
@@ -676,9 +673,9 @@ describe('restore/save flow: V2 keys first, V1 as the restore fallback', () => {
       // #when a run restores
       const result = await restoreCache(restoreOptions(cache.adapter, store.adapter))
 
-      // #then both S3 prefixes were tried and the cache supplied the hit
+      // #then the V2 prefix was tried once and the cache supplied the hit
       expect(result).toMatchObject({hit: true, source: 'cache'})
-      expect(store.list).toHaveBeenCalledTimes(2)
+      expect(store.list).toHaveBeenCalledTimes(1)
       expect(restoredRestoreKeys(cache.restoreCache)).toEqual([[v2BranchKey]])
     })
   })
@@ -687,27 +684,15 @@ describe('restore/save flow: V2 keys first, V1 as the restore fallback', () => {
     const tierCases = [
       {
         name: 'V2 branch',
-        hits: {[v2BranchKey]: 'v2-branch-entry', [v1BranchKey]: 'v1-branch-entry', [v2RepoKey]: 'v2-repo-entry'},
+        hits: {[v2BranchKey]: 'v2-branch-entry', [v2RepoKey]: 'v2-repo-entry'},
         expectedKey: 'v2-branch-entry',
         expectedCalls: [[v2BranchKey]],
       },
       {
-        name: 'V1 branch (V2 branch missed)',
-        hits: {[v1BranchKey]: 'v1-branch-entry', [v2RepoKey]: 'v2-repo-entry', [v1RepoKey]: 'v1-repo-entry'},
-        expectedKey: 'v1-branch-entry',
-        expectedCalls: [[v2BranchKey], [v1BranchKey]],
-      },
-      {
-        name: 'V2 repo (both branch tiers missed)',
-        hits: {[v2RepoKey]: 'v2-repo-entry', [v1RepoKey]: 'v1-repo-entry'},
+        name: 'V2 repo (branch tier missed)',
+        hits: {[v2RepoKey]: 'v2-repo-entry'},
         expectedKey: 'v2-repo-entry',
-        expectedCalls: [[v2BranchKey], [v1BranchKey], [v2RepoKey]],
-      },
-      {
-        name: 'V1 repo (every earlier tier missed)',
-        hits: {[v1RepoKey]: 'v1-repo-entry'},
-        expectedKey: 'v1-repo-entry',
-        expectedCalls: [[v2BranchKey], [v1BranchKey], [v2RepoKey], [v1RepoKey]],
+        expectedCalls: [[v2BranchKey], [v2RepoKey]],
       },
     ] as const
 
@@ -724,62 +709,55 @@ describe('restore/save flow: V2 keys first, V1 as the restore fallback', () => {
       expect(restoredRestoreKeys(cache.restoreCache)).toEqual(tier.expectedCalls)
     })
 
-    it('treats a V2 repo hit as winning over a V1 repo entry, but a V1 branch entry as winning over a V2 repo entry', async () => {
-      // #given the cache holds V1 data for the branch and V2 data for the repo
-      const cache = createTieredCacheAdapter({[v1BranchKey]: 'v1-branch-entry', [v2RepoKey]: 'v2-repo-entry'})
-      await fs.mkdir(storagePath, {recursive: true})
+    it('starts fresh when the cache holds only V1 entries', async () => {
+      // #given a cache holding a V1 branch entry and a V1 repo entry, and nothing under the V2 prefix
+      const cache = createTieredCacheAdapter({[v1BranchKey]: 'v1-branch-entry', [v1RepoKey]: 'v1-repo-entry'})
 
-      // #when a run restores
+      // #when a V2 run restores
       const result = await restoreCache(restoreOptions(cache.adapter))
 
-      // #then the V2 branch tier misses and the V1 branch tier wins, as the precedence order says
-      expect(result).toMatchObject({hit: true, key: 'v1-branch-entry'})
+      // #then neither V1 prefix is asked for, so nothing is restored and storage is prepared fresh
+      expect(result).toMatchObject({hit: false, source: null})
+      expect(restoredRestoreKeys(cache.restoreCache)).toEqual([[v2BranchKey], [v2RepoKey]])
+      expect((await fs.stat(storagePath)).isDirectory()).toBe(true)
     })
 
-    it('reports a miss after trying all four tiers', async () => {
+    it('reports a miss after trying both V2 tiers', async () => {
       // #given an empty cache
       const cache = createTieredCacheAdapter()
 
       // #when a run restores
       const result = await restoreCache(restoreOptions(cache.adapter))
 
-      // #then every tier was tried in order and the restore is a miss with a prepared storage directory
+      // #then both tiers were tried in order and the restore is a miss with a prepared storage directory
       expect(result).toMatchObject({hit: false, source: null})
-      expect(restoredRestoreKeys(cache.restoreCache)).toEqual([[v2BranchKey], [v1BranchKey], [v2RepoKey], [v1RepoKey]])
+      expect(restoredRestoreKeys(cache.restoreCache)).toEqual([[v2BranchKey], [v2RepoKey]])
       expect((await fs.stat(storagePath)).isDirectory()).toBe(true)
     })
 
-    it("asks each tier with that generation's own primary key and path list", async () => {
-      // #given an empty cache, a project id path, and the path list a V1 SQLite save wrote
+    it('asks each tier with the V2 primary key and the path list a save writes', async () => {
+      // #given an empty cache and a project id path
       const cache = createTieredCacheAdapter()
       const projectIdPath = path.join(tempDir, '.git', 'opencode')
-      const v1SavePaths = buildCachePathsV1Sqlite(storagePath, projectIdPath)
       await fs.mkdir(storagePath, {recursive: true})
 
       // #when a run restores
       await restoreCache({...restoreOptions(cache.adapter), projectIdPath})
 
-      // #then the V2 tiers use the V2 primary key and the V1 tiers use the V1 primary key
+      // #then every tier uses the V2 primary key and the pinned path list
       const primaryKeys = cache.restoreCache.mock.calls.map(([, primaryKey]) => primaryKey)
       expect(primaryKeys).toEqual([
         'opencode-v2-storage-github-owner-repo-main-Linux',
-        'opencode-storage-github-owner-repo-main-Linux',
         'opencode-v2-storage-github-owner-repo-main-Linux',
-        'opencode-storage-github-owner-repo-main-Linux',
       ])
       for (const [paths] of cache.restoreCache.mock.calls) {
         expect(paths).toEqual([storagePath, projectIdPath, dbPath])
       }
 
-      // #then each V1 tier asks for the entry version a V1 SQLite save wrote, so it can match an existing entry
-      expect(v1SavePaths).toEqual([storagePath, projectIdPath, dbPath])
+      // #and the entry version a restore asks for equals the one a save of that path list writes
       const getCacheVersion = loadGetCacheVersion()
-      const v1TierCalls = cache.restoreCache.mock.calls.filter(
-        ([, primaryKey]) => primaryKey === 'opencode-storage-github-owner-repo-main-Linux',
-      )
-      expect(v1TierCalls).toHaveLength(2)
-      for (const [paths] of v1TierCalls) {
-        expect(getCacheVersion(paths)).toBe(getCacheVersion([...v1SavePaths]))
+      for (const [paths] of cache.restoreCache.mock.calls) {
+        expect(getCacheVersion(paths)).toBe(getCacheVersion([storagePath, projectIdPath, dbPath]))
       }
     })
   })
@@ -950,7 +928,7 @@ describe('restore tiers in the lifecycle trace', () => {
     }
   }
 
-  it('reports miss, miss, hit for S3 V2, S3 V1 and an Actions cache hit, each a child of the restore span', async () => {
+  it('reports miss, hit for S3 V2 and an Actions cache hit, each a child of the restore span', async () => {
     // #given an empty bucket and an Actions cache that hits
     const cache = createTieredCacheAdapter({[v2BranchKey]: 'opencode-v2-storage-github-owner-repo-main-Linux-1-1'})
     await fs.mkdir(storagePath, {recursive: true})
@@ -965,7 +943,6 @@ describe('restore tiers in the lifecycle trace', () => {
     expect(result).toMatchObject({hit: true, source: 'cache'})
     expect(tiers).toEqual([
       ['s3-v2', 'succeeded', 'miss'],
-      ['s3-v1', 'succeeded', 'miss'],
       ['actions-cache', 'succeeded', 'hit'],
     ])
     expect(new Set(parents).size).toBe(1)
@@ -987,17 +964,18 @@ describe('restore tiers in the lifecycle trace', () => {
     expect(cache.restoreCache).not.toHaveBeenCalled()
   })
 
-  it('reports an S3 V1 hit after an S3 V2 miss as two tiers', async () => {
+  it('reports an S3 V2 miss, then an Actions cache miss, when the bucket holds only a V1 object', async () => {
     // #given only a V1 object
     const store = createInMemoryStoreAdapter({initialObjects: new Map([[v1ObjectKey, Buffer.from('v1-db')]])})
+    await fs.mkdir(storagePath, {recursive: true})
 
     // #when
     const {tiers} = await restoreTraced({cache: createTieredCacheAdapter().adapter, store: store.adapter})
 
-    // #then
+    // #then the V1 object is not a tier
     expect(tiers).toEqual([
       ['s3-v2', 'succeeded', 'miss'],
-      ['s3-v1', 'succeeded', 'hit'],
+      ['actions-cache', 'succeeded', 'miss'],
     ])
   })
 

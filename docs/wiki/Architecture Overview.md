@@ -38,12 +38,6 @@ sources:
   - src/shared/cache-save-result.ts
   - packages/runtime/src/index.ts
   - packages/runtime/src/coordination/types.ts
-  - packages/harness/src/cli.ts
-  - packages/harness/src/opencode.ts
-  - packages/harness/src/run-passthrough.ts
-  - packages/harness/src/resolve-binary.ts
-  - packages/harness/src/exec-binary.ts
-  - packages/harness/src/integrate.ts
   - packages/gateway/src/main.ts
   - packages/gateway/src/execute/run.ts
   - packages/gateway/src/execute/checkout-recovery.ts
@@ -64,7 +58,6 @@ sources:
   - packages/runtime/src/agent/error-format/types.ts
   - src/features/triggers/skip-conditions-pr.ts
   - src/features/delegated/brokered-push.ts
-  - packages/harness/harness.config.json
   - apps/workspace-agent/src/main.ts
   - apps/workspace-agent/src/server.ts
   - apps/workspace-agent/src/update.ts
@@ -93,7 +86,6 @@ The project is organized as a Bun workspace monorepo with two workspace areas:
 | Package | Path | Purpose |
 | --- | --- | --- |
 | `@fro-bot/runtime` | `packages/runtime/` | Shared runtime library: agent prompt, session management, object store, coordination primitives, and shared utilities. Consumed by both the Action and the Gateway. |
-| `@fro.bot/harness` | `packages/harness/` | Historical patched OpenCode V1 CLI and per-platform binary packages. Published builds remain available, but current Action setup does not install them. |
 | `@fro-bot/gateway` | `packages/gateway/` | Discord gateway daemon. Listens for Discord mentions and slash commands, acquires the per-repo gateway lock (`repo.json`), and dispatches agent runs via the runtime. Built with Effect for typed error handling and structured concurrency. |
 | Action root | `src/` + `apps/action/` | The GitHub Action itself. Contains the harness (orchestration phases), features (triggers, comments, reviews, observability), and service adapters (GitHub API, cache, setup). Imports `@fro-bot/runtime` for core logic. |
 | `@fro.bot/opencode-plugin` | `packages/opencode-plugin/` | OpenCode V2 plugin providing workspace session-history tools and a pre-dispatch guard that admits a subagent resume only for a child the same run dispatched, on the Action host. |
@@ -134,14 +126,6 @@ The action defines two Node 24 entry points in `action.yaml`:
 Both entry points are thin wrappers. `main.ts` delegates to `harness/run.ts`; `post.ts` delegates to `harness/post.ts`.
 
 ## Module Map
-
-### Harness Package (`packages/harness/`)
-
-`@fro.bot/harness` contains the historical patched OpenCode V1 CLI. Its LLM-merge integration method (`cortexkit/orw`) merged selected upstream refs onto a pinned release, then froze the reviewed integration SHA into per-platform binaries. Current execution uses digest-pinned stock V2 instead; the Action no longer accepts harness versions.
-
-The retained CLI passes ordinary arguments through to its native binary, while `info`, `patches`, and `doctor` report provenance and health. The release and integration workflows and the broker-credential mint were removed with the V1 cut. Published artifacts remain available for consumers pinned to the pre-cut Action, not as a selectable backend in the current release.
-
-The package ships as `@fro.bot/harness` (the main resolver) plus four per-platform packages (`@fro.bot/harness-linux-x64`, `-linux-arm64`, `-darwin-x64`, `-darwin-arm64`), each containing only its native binary. Its two commands have different roles: `harness` reserves provenance and maintenance subcommands, while `opencode` passes every argument directly to the native binary. Both passthrough paths share `run-passthrough.ts`, which resolves without a version-probe subprocess, forwards signals, and propagates the child's exit. Resolution selects an explicit native `OPENCODE_PATH`, then the platform package, and searches `PATH` only with `HARNESS_ALLOW_PATH_FALLBACK=1`; realpath and inode checks reject the shims themselves to prevent recursion. The advisory `postinstall` check is not required for command execution. Per-platform `optionalDependencies` are injected at publish time and are not listed in the workspace `package.json`. [[Setup and Configuration]] explains how Action setup separately verifies the requested version.
 
 ### Gateway Package (`packages/gateway/`)
 
@@ -298,7 +282,7 @@ The full, unabridged symbol rows for entries that [ARCHITECTURE.md](../../ARCHIT
 
 ## Annotated Data Flow
 
-The fully annotated gateway mention-loop and harness release trees that [ARCHITECTURE.md](../../ARCHITECTURE.md) condenses in its Data Flow section. The annotated Action phase pipeline is in [[Execution Lifecycle]].
+The fully annotated gateway mention-loop tree that [ARCHITECTURE.md](../../ARCHITECTURE.md) condenses in its Data Flow section. The annotated Action phase pipeline is in [[Execution Lifecycle]].
 
 ### Gateway Mention-Loop
 
@@ -372,8 +356,6 @@ Discord messageCreate event
                     run → COMPLETED; heartbeat stop; lock release
                     on failure → FAILED; coarse error reply to thread
 ```
-
-The harness release workflows (`harness-release.yaml`, `harness-integrate.yaml`) were removed with the Action's V1 cut. Published harness releases and npm packages stay available.
 
 ## Design Decisions
 

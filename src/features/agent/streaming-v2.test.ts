@@ -939,14 +939,13 @@ describe('subagent notice diagnostics', () => {
   const SECRET_BODY = 'SECRET-BODY-ghp_0123456789abcdef'
   const SECRET_DESCRIPTION = 'SECRET-DESCRIPTION-sk-live-123'
 
-  /** A notice to `parent`: the tag says `tagState`, `metadata.state` says `metadataState`. Delivered as `via`. */
+  /** A notice to `parent`: the tag says `tagState`, `metadata.state` says `metadataState`. Delivered as an inbox item. */
   function noticeFrame(options: {
     readonly tagState: string
     readonly metadataState: string
     readonly parent?: string
     readonly child?: string
     readonly background?: boolean
-    readonly via?: 'inbox' | 'synthetic'
     readonly inboxId?: string
     /** `subagent` is the 2.3.2 header; `background-result` is the 2.4.1 one (upstream #64971). */
     readonly form?: 'subagent' | 'background-result'
@@ -959,9 +958,6 @@ describe('subagent notice diagnostics', () => {
         ? `<background-result kind="subagent" ${attributes}>\n${SECRET_BODY}${marker}\n</background-result>`
         : `<subagent ${attributes}>\n${SECRET_BODY}${marker}\n</subagent>`
     const metadata = {source: 'subagent', childID: child, agent: 'General', state: metadataState}
-    if (options.via === 'synthetic') {
-      return frame('session.synthetic', {sessionID: parent, text, description: SECRET_DESCRIPTION, metadata})
-    }
     return frame('session.inbox.enqueued', {
       inboxID: options.inboxId ?? 'msg_notice_1',
       sessionID: parent,
@@ -1021,18 +1017,6 @@ describe('subagent notice diagnostics', () => {
         backgroundWorkRunning: false,
         classification: 'already-settled',
       },
-    ])
-  })
-
-  it('logs a notice delivered as a session.synthetic event the same way', async () => {
-    // #given / #when
-    const {logger} = await observe([
-      noticeFrame({tagState: 'running', metadataState: 'completed', background: true, via: 'synthetic'}),
-    ])
-
-    // #then
-    expect(noticeLines(logger)).toMatchObject([
-      {tagState: 'running', metadataState: 'completed', backgroundWorkRunning: true, classification: 'settled'},
     ])
   })
 

@@ -381,3 +381,29 @@ describe('main', () => {
     expect(h.cloneDepsWrites).toEqual([])
   })
 })
+
+describe('committed .slim/clonedeps.json', () => {
+  it('pins every OpenCode entry to the V2 version the Action runs', () => {
+    // #given the committed V2 pin and source-clone manifest
+    const pin = JSON.parse(
+      readFileSync(new URL('../packages/runtime/src/shared/opencode-v2-pin.json', import.meta.url), 'utf8'),
+    ) as {readonly version: string}
+    const manifest = JSON.parse(readFileSync(new URL('../.slim/clonedeps.json', import.meta.url), 'utf8')) as {
+      readonly dependencies: readonly {
+        readonly name: string
+        readonly repoUrl: string
+        readonly resolvedVersion: string
+        readonly ref: string
+      }[]
+    }
+
+    // #when
+    const upstream = manifest.dependencies.filter(entry => entry.repoUrl === UPSTREAM)
+
+    // #then
+    expect(upstream.length).toBeGreaterThan(0)
+    expect(upstream.map(({name, resolvedVersion, ref}) => ({name, resolvedVersion, ref}))).toEqual(
+      upstream.map(({name}) => ({name, resolvedVersion: pin.version, ref: `v${pin.version}`})),
+    )
+  })
+})

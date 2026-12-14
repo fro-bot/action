@@ -97,7 +97,7 @@ Fetch `https://raw.githubusercontent.com/fro-bot/agent/refs/heads/main/docs/exam
 
 Each run moves through a multi-phase pipeline: restore cached session state, discover relevant prior sessions, acknowledge the request, execute the OpenCode agent with full history, publish exactly one comment or review, then prune old sessions and persist session state — to S3 if configured, and to the Actions cache when the trigger permits cache writes. Session state is cached under a branch-scoped key so branches stay isolated while continuity is preserved within a feature branch.
 
-For the full execution model, invariants, and the three data flows, see **[ARCHITECTURE.md](ARCHITECTURE.md)** or the [Execution Lifecycle](docs/wiki/Execution%20Lifecycle.md) deep dive.
+For the full execution model, invariants, and the two data flows, see **[ARCHITECTURE.md](ARCHITECTURE.md)** or the [Execution Lifecycle](docs/wiki/Execution%20Lifecycle.md) deep dive.
 
 ## Usage
 
@@ -307,7 +307,7 @@ The Action runs stock [OpenCode V2](https://opencode.ai/) only. The V1 path and 
 - **`opencode-version`**: leave it unset (or `latest`) for the pinned V2 release. A V1 value (`1.19.4`, `1.19.5+harness.bf7f7dfe`, `1.19.5-harness.bf7f7dfe`) fails input parsing with an error that names the input and the value. So does any other version that is not the pin (for example `2.3.0`): only the recorded release is supported, and a matching binary already on the runner is never reached. The Action never tries to download it.
 - **`auth-json`**: only `{"type": "api", "key": "..."}` entries are accepted. An old `{"apiKey": "..."}` entry, or an `oauth`/`wellknown` entry, fails setup.
 - **`opencode-config`**: `permission`, `tools`, `autoupdate` and `subagent_depth` are stripped with a warning, not translated.
-- **Session history**: a V2 run still imports a V1 session database and restores V1 cache and S3 entries when it finds no V2 one. V2 saves only to its own cache and S3 keys, so the V1 data is left untouched. A run saves session state only after it has restored the cache and started the V2 server: a run that ends earlier (a rejected input, a failed setup, a skipped event) saves nothing, so stale data on a persistent runner can't replace good V2 history.
+- **Session history**: a V2 run restores session history only from V2 cache and S3 saves, so a repository whose only history is a V1 cache entry or S3 object starts fresh. A V1 `opencode.db` already on disk is still imported. V1 S3 objects are left untouched. A run saves session state only after it has restored the cache and started the V2 server: a run that ends earlier (a rejected input, a failed setup, a skipped event) saves nothing, so stale data on a persistent runner can't replace good V2 history.
 - **Rollback**: pin the Action itself to the last release that still ran V1, `fro-bot/agent@v0.137.0`, and set `opencode-version` to the V1 harness build (`1.19.5+harness.bf7f7dfe`) if you want V1. Release tags are immutable, so the pin keeps working. Releases after `v0.137.0` run V2 only.
 - **History forks on rollback.** A V1 run cannot see sessions created on V2, and a later V2 run keeps its own copy. Nothing reconciles the two.
 

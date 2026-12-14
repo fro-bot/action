@@ -1,13 +1,12 @@
-import type {SessionGeneration} from '@fro-bot/runtime'
 import type {Logger} from '../../shared/logger.js'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import {
   DB_FAMILY_BASENAMES,
-  DB_MAIN_BASENAME,
   DB_V2_FAMILY_BASENAMES,
   DB_V2_MAIN_BASENAME,
-  getSessionDbBasenames,
+  DB_V2_SHM_BASENAME,
+  DB_V2_WAL_BASENAME,
 } from '@fro-bot/runtime'
 import {toErrorMessage} from '../../shared/errors.js'
 
@@ -86,8 +85,8 @@ export {
 } from '@fro-bot/runtime'
 
 /**
- * Builds absolute paths for every DB-family file beside `storagePath`, present or not. Covers both generations'
- * names (deduplicated), because the clean-slate path must remove whatever a restore from either generation left.
+ * Builds absolute paths for every DB-family file beside `storagePath`, present or not. Covers the V1 and V2 names
+ * (deduplicated), because the clean-slate path must also remove a local V1 database left beside the V2 one.
  */
 export function buildDbFamilyPaths(storagePath: string): string[] {
   const dbDir = path.dirname(storagePath)
@@ -95,31 +94,18 @@ export function buildDbFamilyPaths(storagePath: string): string[] {
 }
 
 /** The machine-local wal-index sidecar path beside `storagePath`. Never valid to transport. */
-export function buildDbShmPath(storagePath: string, generation: SessionGeneration = 'v2'): string {
-  return path.join(path.dirname(storagePath), getSessionDbBasenames(generation).shm)
+export function buildDbShmPath(storagePath: string): string {
+  return path.join(path.dirname(storagePath), DB_V2_SHM_BASENAME)
 }
 
 /**
  * The write-ahead log path beside `storagePath`. Exported for the object-store restore
  * path (`restore.ts`'s `deleteDownloadedObjectStoreWal`), which must delete a downloaded
- * write-ahead log before anything opens the database -- see `DB_TRANSPORTABLE_BASENAMES`
+ * write-ahead log before anything opens the database -- see `DB_V2_TRANSPORTABLE_BASENAMES`
  * in `packages/runtime/src/session/version.ts` for why that log can no longer be trusted.
  */
-export function buildDbWalPath(storagePath: string, generation: SessionGeneration = 'v2'): string {
-  return path.join(path.dirname(storagePath), getSessionDbBasenames(generation).wal)
-}
-
-/**
- * The path list a V1 SQLite save wrote. A V2 run restoring its V1 fallback tiers needs exactly this list: those
- * tiers look up entries a V1 SQLite run saved, and `@actions/cache` hashes the path list into the entry version.
- */
-export function buildCachePathsV1Sqlite(storagePath: string, projectIdPath: string | undefined): string[] {
-  const paths = [storagePath]
-  if (projectIdPath != null) {
-    paths.push(projectIdPath)
-  }
-  paths.push(path.join(path.dirname(storagePath), DB_MAIN_BASENAME))
-  return paths
+export function buildDbWalPath(storagePath: string): string {
+  return path.join(path.dirname(storagePath), DB_V2_WAL_BASENAME)
 }
 
 /**

@@ -5,7 +5,7 @@
 Read these files before implementing anything:
 
 - **AGENTS.md** — Conventions, anti-patterns, commands, and a where-to-look pointer index
-- **ARCHITECTURE.md** — System design, invariants, the three data flows, SDK execution patterns, cross-cutting concerns (credential handling, log redaction, authorization)
+- **ARCHITECTURE.md** — System design, invariants, the two data flows, SDK execution patterns, cross-cutting concerns (credential handling, log redaction, authorization)
 - **STRUCTURE.md** — Directory layout, key file locations, where to add new code
 - **CONTRIBUTING.md** — Setup, command surface, testing standards, commit conventions
 - **RFCs/** — Check relevant RFCs for feature-specific architecture decisions

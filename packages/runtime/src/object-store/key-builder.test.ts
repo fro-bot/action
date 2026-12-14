@@ -27,10 +27,10 @@ describe('buildObjectStoreKey', () => {
     const identity = 'github'
     const repo = 'owner/repo'
 
-    const result = buildObjectStoreKey(config, identity, repo, 'sessions')
+    const result = buildObjectStoreKey(config, identity, repo, 'sessions-v2')
 
     expect(result.success).toBe(true)
-    expect(result.success && result.data).toBe('fro-bot-state/github/owner/repo/sessions/')
+    expect(result.success && result.data).toBe('fro-bot-state/github/owner/repo/sessions-v2/')
   })
 
   it('rejects key components that contain traversal markers', () => {

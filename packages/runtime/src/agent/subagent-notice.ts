@@ -31,8 +31,8 @@ function isNoticeState(value: string | null): value is SubagentNoticeState {
 }
 
 /**
- * Read a notice from any object that carries the server's `metadata`: a persisted synthetic message, a
- * `session.synthetic` event's `data`, or a synthetic inbox item's `payload`.
+ * Read a notice from any object that carries the server's `metadata`: a persisted synthetic message or a
+ * synthetic inbox item's `payload`.
  *
  * A `type` property, when present, must be `synthetic`. Returns `null` for anything that is not a well-formed
  * subagent notice, including `state: "running"` (never delivered) and any unknown state.

@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'vitest'
 import {createMockLogger, serializeLoggerCalls, unwrapErr} from '../../shared/test-helpers.js'
-import {buildCachePathsV1Sqlite, buildCachePathsV2} from '../cache/paths.js'
+import {buildCachePathsV2} from '../cache/paths.js'
 import {
   parseProviderKeysV2,
   removeStaleAuthJsonV2,
@@ -225,10 +225,7 @@ describe('credential-files-v2', () => {
       const keyFile = written.data.keyFiles.anthropic as string
 
       // #when the path lists every save and upload uses are built
-      const sessionPaths = [
-        ...buildCachePathsV2(storagePath, projectIdPath),
-        ...buildCachePathsV1Sqlite(storagePath, projectIdPath),
-      ]
+      const sessionPaths = buildCachePathsV2(storagePath, projectIdPath)
       const toolsPaths = buildToolsCachePaths({toolCachePath, opencodeCachePath})
       // The object-store sync transports only the database file; the log artifact uploads one log file.
       const dbDir = path.dirname(storagePath)

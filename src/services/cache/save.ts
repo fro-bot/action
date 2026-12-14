@@ -1,11 +1,17 @@
-import type {SessionGeneration} from '@fro-bot/runtime'
 import type {CacheSaveResult} from '../../shared/cache-save-result.js'
 import type {Logger} from '../../shared/logger.js'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import process from 'node:process'
 import * as core from '@actions/core'
-import {createS3Adapter, getSessionDbBasenames, syncSessionsToStore} from '@fro-bot/runtime'
+import {
+  createS3Adapter,
+  DB_V2_FAMILY_BASENAMES,
+  DB_V2_MAIN_BASENAME,
+  DB_V2_TRANSPORTABLE_BASENAMES,
+  DB_V2_WAL_BASENAME,
+  syncSessionsToStore,
+} from '@fro-bot/runtime'
 import {STORAGE_VERSION} from '../../shared/constants.js'
 import {getGitHubRunAttempt, getInvocationIdentity} from '../../shared/env.js'
 import {toErrorMessage} from '../../shared/errors.js'
@@ -58,7 +64,7 @@ async function directoryHasContent(dirPath: string): Promise<boolean> {
  * check ever sees it (checkpoint.test.ts pins that as 'checkpointed', not skipped as
  * 'nothing-to-checkpoint'). This matters more now than it used to: neither
  * buildCachePaths (paths.ts) nor the object-store upload set
- * (DB_TRANSPORTABLE_BASENAMES, packages/runtime/src/session/version.ts) includes the
+ * (DB_V2_TRANSPORTABLE_BASENAMES, packages/runtime/src/session/version.ts) includes the
  * write-ahead log at all any more, so if content were still sitting only in the WAL by
  * this point, it would be invisible here — not merely deprioritized. We still check every
  * DB-family path present in cachePaths here (not a hardcoded opencode.db reference), as a
@@ -69,11 +75,7 @@ async function directoryHasContent(dirPath: string): Promise<boolean> {
  * machine-local and stale by construction), so it never appears in cachePaths here. A
  * workspace whose only non-empty file is -shm correctly reports no cacheable content.
  */
-async function hasCacheableContent(
-  storagePath: string,
-  cachePaths: readonly string[],
-  generation: SessionGeneration,
-): Promise<boolean> {
+async function hasCacheableContent(storagePath: string, cachePaths: readonly string[]): Promise<boolean> {
   if (await directoryHasContent(storagePath)) {
     return true
   }
@@ -82,7 +84,7 @@ async function hasCacheableContent(
   // sufficient. DB_FAMILY_BASENAMES is the single shared definition of these filenames
   // (see paths.ts); checking cachePaths membership is the right gate (avoids redundant
   // stat calls) and naturally excludes -shm since it is never in cachePaths.
-  const dbFamilyPaths = cachePaths.filter(p => getSessionDbBasenames(generation).family.includes(path.basename(p)))
+  const dbFamilyPaths = cachePaths.filter(p => DB_V2_FAMILY_BASENAMES.includes(path.basename(p)))
 
   for (const dbPath of dbFamilyPaths) {
     try {
@@ -180,8 +182,7 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
   // Saves write only V2 keys (`opencode-v2-storage-*` in the cache, `sessions-v2/` in the object store), and the post
   // hook saves under the same keys as cleanup. Whether to save at all is not decided here: `run.ts` declines the cleanup
   // save, and never arms the post hook, for a run that ended before the V2 server started.
-  const generation: SessionGeneration = 'v2'
-  const saveKey = buildSaveCacheKey(components, runId, getGitHubRunAttempt(), getInvocationIdentity(), generation)
+  const saveKey = buildSaveCacheKey(components, runId, getGitHubRunAttempt(), getInvocationIdentity())
   // Tracked across the try block (and visible to the catch below) because the store sync
   // and the cache write are independent backends: a thrown error from the cache write
   // (including the caught "already exists" collision) must not erase whatever the object
@@ -190,11 +191,10 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
 
   try {
     // Before anything reads or writes the session files: a link or special file where they belong is never followed.
-    const dbNames = getSessionDbBasenames(generation)
     const unsafePath = await findUnsafeSessionPath(storagePath, projectIdPath, [
-      dbNames.main,
-      dbNames.wal,
-      ...dbNames.transportable,
+      DB_V2_MAIN_BASENAME,
+      DB_V2_WAL_BASENAME,
+      ...DB_V2_TRANSPORTABLE_BASENAMES,
     ])
     if (unsafePath !== null) {
       logger.warning('Declining cache save: a session path is a symlink or not a regular file', {path: unsafePath})
@@ -208,14 +208,13 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
     // file, which changes which files are non-empty for hasCacheableContent below and for
     // the S3 sync further down. buildCachePaths (paths.ts) never includes the
     // write-ahead log at all any more — neither transport does (see
-    // DB_TRANSPORTABLE_BASENAMES, packages/runtime/src/session/version.ts) — so ordering
+    // DB_V2_TRANSPORTABLE_BASENAMES, packages/runtime/src/session/version.ts) — so ordering
     // this checkpoint first is what guarantees a healthy save's data is actually reachable
     // through opencode.db by the time either transport looks for it, rather than sitting
     // unmerged in a file neither one will ever pick up.
     const dbDir = path.dirname(storagePath)
-    const dbBasenames = getSessionDbBasenames(generation)
-    const dbPath = path.join(dbDir, dbBasenames.main)
-    const walPath = path.join(dbDir, dbBasenames.wal)
+    const dbPath = path.join(dbDir, DB_V2_MAIN_BASENAME)
+    const walPath = path.join(dbDir, DB_V2_WAL_BASENAME)
     const checkpointOutcome = await checkpointDatabase({dbPath, walPath, logger})
     if (checkpointOutcome.status === 'failed') {
       logger.warning('Declining cache save: SQLite checkpoint did not complete', {
@@ -228,7 +227,7 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
     const cachePaths = buildCachePathsV2(storagePath, projectIdPath)
     logger.info('Saving cache', {saveKey, paths: cachePaths})
 
-    const hasContent = await hasCacheableContent(storagePath, cachePaths, generation)
+    const hasContent = await hasCacheableContent(storagePath, cachePaths)
     if (hasContent === false) {
       logger.info('No storage content to cache')
       return {cachePersisted: false, storePersisted: false, outcome: 'skipped-empty'}
@@ -251,7 +250,6 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
           components.repo,
           storagePath,
           logger,
-          generation,
         )
         logger.info('Object store session sync completed', syncResult)
         storePersisted = syncResult.uploaded > 0 && syncResult.failed === 0

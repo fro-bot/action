@@ -1,4 +1,4 @@
-import type {ExecAdapter, Logger} from './types.js'
+import type {ExecAdapter, ExecOptions, Logger} from './types.js'
 import {Buffer} from 'node:buffer'
 import * as fs from 'node:fs/promises'
 import {tmpdir} from 'node:os'
@@ -31,6 +31,16 @@ function createMockExecAdapter(overrides: Partial<ExecAdapter> = {}): ExecAdapte
     getExecOutput: vi.fn().mockResolvedValue({exitCode: 0, stdout: '', stderr: ''}),
     ...overrides,
   }
+}
+
+/** An adapter whose `execWithTimeout` replays the given chunks to the stderr listener, then exits 1. */
+function createListenerExec(chunks: readonly Buffer[]): ExecAdapter {
+  const execWithTimeout = vi.fn().mockImplementation(async (...callArgs: unknown[]) => {
+    const options = callArgs[3] as ExecOptions
+    for (const chunk of chunks) options.listeners?.stderr?.(chunk)
+    return 1
+  })
+  return createMockExecAdapter({execWithTimeout})
 }
 
 function createGitConfigMock(name: string | null, email: string | null) {
@@ -345,6 +355,155 @@ describe('gh-auth', () => {
         expect.objectContaining({exitCode: 'timed-out'}),
       )
       expect(process.env.GH_CONFIG_DIR).toBeUndefined()
+    })
+
+    describe('gh auth login failure reason', () => {
+      it('logs the reason gh gave on stderr when the login fails', async () => {
+        // #given
+        const mockOctokit = createMockOctokit()
+        const stderr = "error validating token: missing required scope 'read:org'\n"
+        const getExecOutput = vi.fn().mockResolvedValue({exitCode: 1, stdout: '', stderr})
+        const mockExec = createMockExecAdapter({getExecOutput})
+
+        // #when
+        await configureGhAuth(mockOctokit, 'app-token', 'default', mockLogger, mockExec)
+
+        // #then
+        expect(mockLogger.warning).toHaveBeenCalledWith(
+          'gh auth login failed; the supplied GitHub token could not be provisioned for the agent',
+          {exitCode: 1, reason: "error validating token: missing required scope 'read:org'"},
+        )
+      })
+
+      it('collects the reason from stderr listeners when login runs through execWithTimeout', async () => {
+        // #given
+        const mockOctokit = createMockOctokit()
+        const execWithTimeout = vi.fn().mockImplementation(async (...callArgs: unknown[]) => {
+          const options = callArgs[3] as ExecOptions
+          options.listeners?.stderr?.(Buffer.from("error validating token: missing required scope 'read:org'\n"))
+          return 1
+        })
+        const mockExec = createMockExecAdapter({execWithTimeout})
+
+        // #when
+        await configureGhAuth(mockOctokit, 'app-token', 'default', mockLogger, mockExec)
+
+        // #then
+        expect(mockLogger.warning).toHaveBeenCalledWith(expect.stringContaining('gh auth login failed'), {
+          exitCode: 1,
+          reason: "error validating token: missing required scope 'read:org'",
+        })
+      })
+
+      it('redacts the token when the reason contains it', async () => {
+        // #given
+        const mockOctokit = createMockOctokit()
+        const token = 'ghp_supersecrettokenvalue1234567890'
+        const getExecOutput = vi.fn().mockResolvedValue({
+          exitCode: 1,
+          stdout: '',
+          stderr: `error validating token ${token}: bad credentials (${token})`,
+        })
+        const mockExec = createMockExecAdapter({getExecOutput})
+
+        // #when
+        await configureGhAuth(mockOctokit, token, 'default', mockLogger, mockExec)
+
+        // #then
+        const warnings = JSON.stringify(vi.mocked(mockLogger.warning).mock.calls)
+        expect(warnings).not.toContain(token)
+        expect(mockLogger.warning).toHaveBeenCalledWith(
+          expect.stringContaining('gh auth login failed'),
+          expect.objectContaining({reason: 'error validating token [REDACTED]: bad credentials ([REDACTED])'}),
+        )
+      })
+
+      describe('through the execWithTimeout stderr listener', () => {
+        it('leaks no token fragment when the echoed token is longer than the old 4096-char buffer', async () => {
+          // #given a token echoed back in full, in chunks, with total stderr well under the byte cap
+          const mockOctokit = createMockOctokit()
+          const token = `ghp_${'AbCdEfGh01'.repeat(500)}`
+          const stderr = Buffer.from(`error validating token ${token}`)
+          const chunks = [stderr.subarray(0, 1000), stderr.subarray(1000, 3000), stderr.subarray(3000)]
+
+          // #when
+          await configureGhAuth(mockOctokit, token, 'default', mockLogger, createListenerExec(chunks))
+
+          // #then
+          const warnings = JSON.stringify(vi.mocked(mockLogger.warning).mock.calls)
+          expect(warnings).not.toContain(token.slice(-40))
+          expect(warnings).not.toContain(token.slice(0, 40))
+          expect(mockLogger.warning).toHaveBeenCalledWith(
+            expect.stringContaining('gh auth login failed'),
+            expect.objectContaining({reason: expect.stringContaining('[REDACTED]') as unknown}),
+          )
+        })
+
+        it('logs no reason when stderr goes past the byte cap', async () => {
+          // #given 20000 bytes of stderr, token included, delivered in 4000-byte chunks
+          const mockOctokit = createMockOctokit()
+          const token = 'ghp_overcaptoken1234567890'
+          const stderr = Buffer.from(`${'a'.repeat(19_000)} ${token}`)
+          const chunks: Buffer[] = []
+          for (let offset = 0; offset < stderr.length; offset += 4000) {
+            chunks.push(stderr.subarray(offset, offset + 4000))
+          }
+
+          // #when
+          await configureGhAuth(mockOctokit, token, 'default', mockLogger, createListenerExec(chunks))
+
+          // #then
+          expect(mockLogger.warning).toHaveBeenCalledWith(expect.stringContaining('gh auth login failed'), {
+            exitCode: 1,
+          })
+        })
+
+        it('keeps a multibyte character split across two listener callbacks', async () => {
+          // #given the three bytes of the euro sign split 2 + 1 across chunks
+          const mockOctokit = createMockOctokit()
+          const euro = Buffer.from('€')
+          const chunks = [Buffer.concat([Buffer.from('price: '), euro.subarray(0, 2)]), euro.subarray(2)]
+
+          // #when
+          await configureGhAuth(mockOctokit, 'app-token', 'default', mockLogger, createListenerExec(chunks))
+
+          // #then
+          expect(mockLogger.warning).toHaveBeenCalledWith(expect.stringContaining('gh auth login failed'), {
+            exitCode: 1,
+            reason: 'price: €',
+          })
+        })
+      })
+
+      it('keeps only the last 300 characters of a long reason on one line', async () => {
+        // #given
+        const mockOctokit = createMockOctokit()
+        const stderr = `${'a'.repeat(500)}\nline two\n  final line\n`
+        const getExecOutput = vi.fn().mockResolvedValue({exitCode: 1, stdout: '', stderr})
+        const mockExec = createMockExecAdapter({getExecOutput})
+
+        // #when
+        await configureGhAuth(mockOctokit, 'app-token', 'default', mockLogger, mockExec)
+
+        // #then
+        const context = vi.mocked(mockLogger.warning).mock.calls[0]?.[1] as {reason: string}
+        expect(context.reason.length).toBeLessThanOrEqual(300)
+        expect(context.reason).not.toContain('\n')
+        expect(context.reason.endsWith('line two final line')).toBe(true)
+      })
+
+      it('logs no reason when gh wrote nothing to stderr', async () => {
+        // #given
+        const mockOctokit = createMockOctokit()
+        const getExecOutput = vi.fn().mockResolvedValue({exitCode: 1, stdout: '', stderr: '  \n'})
+        const mockExec = createMockExecAdapter({getExecOutput})
+
+        // #when
+        await configureGhAuth(mockOctokit, 'app-token', 'default', mockLogger, mockExec)
+
+        // #then
+        expect(mockLogger.warning).toHaveBeenCalledWith(expect.stringContaining('gh auth login failed'), {exitCode: 1})
+      })
     })
 
     it('sets process.env.GH_CONFIG_DIR to the temp dir only when gh auth login succeeds', async () => {

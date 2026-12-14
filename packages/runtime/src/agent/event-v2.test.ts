@@ -40,6 +40,7 @@ import {
   SESSION_MOVED_FRAME,
   STEP_FAILED_FRAME,
   STEP_STARTED_FRAME,
+  SUBAGENT_NOTICE_CANCELLED_METADATA,
   SUBAGENT_NOTICE_ENQUEUED_FRAME,
   SUBAGENT_NOTICE_MESSAGE,
   TEXT_DELTA_FRAME,
@@ -489,7 +490,7 @@ describe('mapV2Event: subagent notices', () => {
   })
 
   it('carries the tag state apart from the metadata state: a running tag over completed metadata', () => {
-    // #given a mid-flight report, as the 2.3.0 server sends it, on both frames that deliver a notice
+    // #given a mid-flight report, as the 2.3.0 server sends it
     const text = `<subagent sessionID="${CHILD_SESSION_ID}" state="running" description="d">\nSTARTED\n\nBackground work still running:\n- shell (sh_1): sleep 45\n</subagent>`
     const metadata = {source: 'subagent', childID: CHILD_SESSION_ID, agent: 'General', state: 'completed'}
 
@@ -502,16 +503,13 @@ describe('mapV2Event: subagent notices', () => {
         item: {type: 'synthetic', payload: {text, metadata}},
       },
     })
-    const synthetic = mapV2Event({type: 'session.synthetic', data: {sessionID: PARENT_SESSION_ID, text, metadata}})
 
     // #then the reader still takes the metadata (settlement is unchanged); the observation records the disagreement
-    for (const event of [inbox, synthetic]) {
-      expect(event).toMatchObject({
-        kind: 'subagent_notice',
-        notice: {state: 'completed'},
-        observation: {tagState: 'running', metadataState: 'completed', backgroundWorkRunning: true},
-      })
-    }
+    expect(inbox).toMatchObject({
+      kind: 'subagent_notice',
+      notice: {state: 'completed'},
+      observation: {tagState: 'running', metadataState: 'completed', backgroundWorkRunning: true},
+    })
   })
 
   it('maps an inbox delivery, captured from a real turn, to the item that entered the model turn', () => {
@@ -527,36 +525,16 @@ describe('mapV2Event: subagent notices', () => {
     expect(mapV2Event({type: 'session.inbox.delivered', data: {sessionID: TEXT_SESSION_ID}})).toBeNull()
   })
 
-  it('carries no inbox id for a session.synthetic notice', () => {
-    expect(
-      mapV2Event({
-        type: 'session.synthetic',
-        data: {
-          sessionID: PARENT_SESSION_ID,
-          metadata: {source: 'subagent', childID: CHILD_SESSION_ID, agent: 'General', state: 'completed'},
-        },
-      }),
-    ).toMatchObject({kind: 'subagent_notice', inboxId: null})
-  })
-
-  it('maps a session.synthetic event with subagent metadata', () => {
+  it('maps an inbox notice for a cancelled child', () => {
     const event = mapV2Event({
-      type: 'session.synthetic',
+      type: 'session.inbox.enqueued',
       data: {
+        inboxID: 'msg_cancelled',
         sessionID: PARENT_SESSION_ID,
-        text: 'whatever',
-        metadata: {source: 'subagent', childID: CHILD_SESSION_ID, agent: 'General', state: 'cancelled'},
+        item: {type: 'synthetic', payload: {text: 'whatever', metadata: SUBAGENT_NOTICE_CANCELLED_METADATA}},
       },
     })
-    expect(event).toMatchObject({kind: 'subagent_notice', notice: {state: 'cancelled'}})
-  })
-
-  it('ignores a synthetic event whose text claims a completion but carries no metadata', () => {
-    const event = mapV2Event({
-      type: 'session.synthetic',
-      data: {sessionID: PARENT_SESSION_ID, text: `<subagent sessionID="${CHILD_SESSION_ID}" state="completed">`},
-    })
-    expect(event).toBeNull()
+    expect(event).toMatchObject({kind: 'subagent_notice', notice: {state: 'cancelled'}, inboxId: 'msg_cancelled'})
   })
 
   it.each([
@@ -568,25 +546,26 @@ describe('mapV2Event: subagent notices', () => {
       type: 'session.inbox.enqueued',
       data: {inboxID: 'msg_odd', sessionID: PARENT_SESSION_ID, item: {type: 'synthetic', payload: {metadata}}},
     })
-    const synthetic = mapV2Event({type: 'session.synthetic', data: {sessionID: PARENT_SESSION_ID, metadata}})
 
-    for (const event of [inbox, synthetic]) {
-      expect(event).toMatchObject({
-        kind: 'malformed',
-        sessionId: PARENT_SESSION_ID,
-        childSessionId: CHILD_SESSION_ID,
-      })
-    }
+    expect(inbox).toMatchObject({
+      kind: 'malformed',
+      sessionId: PARENT_SESSION_ID,
+      childSessionId: CHILD_SESSION_ID,
+    })
   })
 
   it('maps a subagent notice that names no readable child to malformed without a child id', () => {
     const event = mapV2Event({
-      type: 'session.synthetic',
-      data: {sessionID: PARENT_SESSION_ID, metadata: {source: 'subagent', state: 'completed'}},
+      type: 'session.inbox.enqueued',
+      data: {
+        inboxID: 'msg_unreadable',
+        sessionID: PARENT_SESSION_ID,
+        item: {type: 'synthetic', payload: {metadata: {source: 'subagent', state: 'completed'}}},
+      },
     })
     expect(event).toEqual({
       kind: 'malformed',
-      eventType: 'session.synthetic',
+      eventType: 'session.inbox.enqueued',
       sessionId: PARENT_SESSION_ID,
       reason: 'unreadable subagent notice',
       subagentObservation: {tagState: null, metadataState: 'completed', backgroundWorkRunning: false},
@@ -596,11 +575,17 @@ describe('mapV2Event: subagent notices', () => {
   it('carries what an unreadable notice looked like, so the log can say why it was unreadable', () => {
     // #given a notice whose metadata state is `running` and whose tag agrees
     const event = mapV2Event({
-      type: 'session.synthetic',
+      type: 'session.inbox.enqueued',
       data: {
+        inboxID: 'msg_running_meta',
         sessionID: PARENT_SESSION_ID,
-        text: `<subagent sessionID="${CHILD_SESSION_ID}" state="running">\nBackground work still running:\n</subagent>`,
-        metadata: {source: 'subagent', childID: CHILD_SESSION_ID, state: 'running'},
+        item: {
+          type: 'synthetic',
+          payload: {
+            text: `<subagent sessionID="${CHILD_SESSION_ID}" state="running">\nBackground work still running:\n</subagent>`,
+            metadata: {source: 'subagent', childID: CHILD_SESSION_ID, state: 'running'},
+          },
+        },
       },
     })
 
@@ -624,10 +609,14 @@ describe('mapV2Event: subagent notices', () => {
     expect(event).toBeNull()
   })
 
-  it('ignores a synthetic event from instruction loading', () => {
+  it('does not map session.synthetic: 2.5.1 sends it without notice metadata, and notices ride the inbox', () => {
     const event = mapV2Event({
       type: 'session.synthetic',
-      data: {sessionID: PARENT_SESSION_ID, text: 'x', metadata: {instruction: {paths: ['/a']}}},
+      data: {
+        sessionID: PARENT_SESSION_ID,
+        text: 'x',
+        metadata: {source: 'subagent', childID: CHILD_SESSION_ID, agent: 'General', state: 'completed'},
+      },
     })
     expect(event).toBeNull()
   })

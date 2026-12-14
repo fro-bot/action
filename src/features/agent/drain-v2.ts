@@ -27,9 +27,9 @@ import {reconcileOwnedWorkV2} from './reconcile-v2.js'
  * Why the directory decides and the ledger does not. Stock v2.3.0 gives no way to prove that nothing the run started can
  * still wake one of its sessions: a background child's notice and a shell's exit queue an inbox item and wake the owner
  * (a connected stream carries that notice and the wake, but a lost stream carries nothing and no read proves none is
- * still to come; probe P2), the global active list lists a running child but not the idle owner whose only activity is
- * that background job (pinned in `run-core-v2.e2e.test.ts`), and an `interrupt` reply is a delivery receipt. So the run is released when the run's
- * DIRECTORY has shown no active session, no running shell and no queued inbox item for a stability window
+ * still to come; probe P2), the global active list lists a running background child but omits its idle owner (the
+ * parent), whose only activity is that child (pinned in `run-core-v2.e2e.test.ts`; verified live on 2.5.1), and an
+ * `interrupt` reply is a delivery receipt. So the run is released when the run's DIRECTORY has shown no active session, no running shell and no queued inbox item for a stability window
  * (`createDirectoryStabilityGate`), and the ledger, the notices and the reconcile passes are inputs to the wait, never
  * the verdict.
  *

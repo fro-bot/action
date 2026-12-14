@@ -64,10 +64,7 @@ function createMockStoreAdapter(overrides: Partial<ObjectStoreAdapter> = {}): Ob
   }
 }
 
-/**
- * An object-store listing that holds `keys` under the V2 `sessions-v2/` namespace only, as a real bucket would: the V1
- * `sessions/` listing (the restore fallback) finds nothing.
- */
+/** An object-store listing that holds `keys` under the V2 `sessions-v2/` namespace only, as a real bucket would. */
 function onlyV2Listing(keys: readonly string[]) {
   return vi.fn(async (prefix: string) => ok(prefix.endsWith('/sessions-v2/') ? [...keys] : []))
 }
@@ -123,7 +120,7 @@ describe('restoreCache', () => {
   ])('honors the skipCache option ($label)', async ({options: skipOptions, adapterCalls}) => {
     // #given a cache adapter that would hit, and no SKIP_CACHE in the environment
     vi.stubEnv('SKIP_CACHE', '')
-    const adapter = createMockCacheAdapter({restoreResult: 'opencode-storage-github-owner-repo-main-Linux'})
+    const adapter = createMockCacheAdapter({restoreResult: 'opencode-v2-storage-github-owner-repo-main-Linux'})
     const restoreSpy = vi.spyOn(adapter, 'restoreCache')
 
     // #when restoring with the option
@@ -143,7 +140,7 @@ describe('restoreCache', () => {
   it('returns a miss without restoring when skipCache is true', async () => {
     // #given a cache adapter that would hit
     vi.stubEnv('SKIP_CACHE', '')
-    const adapter = createMockCacheAdapter({restoreResult: 'opencode-storage-github-owner-repo-main-Linux'})
+    const adapter = createMockCacheAdapter({restoreResult: 'opencode-v2-storage-github-owner-repo-main-Linux'})
 
     // #when restoring with skipCache: true
     const result = await restoreCache({
@@ -194,7 +191,7 @@ describe('restoreCache', () => {
   it('skips the restore when SKIP_CACHE=true even though the harness forwards skipCache: false', async () => {
     // #given the environment variable set and the option explicitly false
     vi.stubEnv('SKIP_CACHE', 'true')
-    const adapter = createMockCacheAdapter({restoreResult: 'opencode-storage-github-owner-repo-main-Linux'})
+    const adapter = createMockCacheAdapter({restoreResult: 'opencode-v2-storage-github-owner-repo-main-Linux'})
     const restoreSpy = vi.spyOn(adapter, 'restoreCache')
 
     // #when restoring
@@ -215,7 +212,7 @@ describe('restoreCache', () => {
   it('still skips the restore when SKIP_CACHE=true and the option is unset', async () => {
     // #given the environment variable callers set today
     vi.stubEnv('SKIP_CACHE', 'true')
-    const adapter = createMockCacheAdapter({restoreResult: 'opencode-storage-github-owner-repo-main-Linux'})
+    const adapter = createMockCacheAdapter({restoreResult: 'opencode-v2-storage-github-owner-repo-main-Linux'})
     const restoreSpy = vi.spyOn(adapter, 'restoreCache')
 
     // #when restoring
@@ -234,7 +231,7 @@ describe('restoreCache', () => {
 
   it('returns hit: true with key on cache hit', async () => {
     // #given a cache adapter that returns a key (hit)
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const adapter = createMockCacheAdapter({restoreResult: restoredKey})
 
     // Create storage directory to simulate restored cache
@@ -416,8 +413,8 @@ describe('restoreCache', () => {
     // deleted immediately after the object-store sync returns, not left on disk for
     // whatever the Actions cache restores next to be paired with.
     expect(result).toMatchObject({hit: true, source: 'cache', key: 'cache-key'})
-    // the V2 listing, then the V1 fallback listing (which finds nothing)
-    expect(storeList).toHaveBeenCalledTimes(2)
+    // the V2 listing only
+    expect(storeList).toHaveBeenCalledTimes(1)
     expect(storeDownload).toHaveBeenCalledTimes(1)
     await expect(fs.access(path.join(path.dirname(storagePath), 'opencode.db-wal'))).rejects.toThrow()
     expect(cacheRestore).toHaveBeenCalledTimes(1)
@@ -516,8 +513,8 @@ describe('restoreCache', () => {
 
     // #then the object-store failure is non-fatal and cache restore succeeds
     expect(result).toMatchObject({hit: true, source: 'cache', key: 'cache-key'})
-    // each object-store tier fails soft, V2 then V1
-    expect(storeList).toHaveBeenCalledTimes(2)
+    // the object-store tier fails soft
+    expect(storeList).toHaveBeenCalledTimes(1)
     expect(cacheRestore).toHaveBeenCalledTimes(1)
     expect(storeList.mock.invocationCallOrder[0]).toBeLessThan(cacheRestore.mock.invocationCallOrder[0] ?? 0)
   })
@@ -549,15 +546,15 @@ describe('restoreCache', () => {
       corrupted: false,
       source: null,
     })
-    // both object-store tiers, then all four Actions-cache tiers
-    expect(storeList).toHaveBeenCalledTimes(2)
-    expect(cacheRestore).toHaveBeenCalledTimes(4)
+    // the object-store tier, then both Actions-cache tiers
+    expect(storeList).toHaveBeenCalledTimes(1)
+    expect(cacheRestore).toHaveBeenCalledTimes(2)
     expect(storeList.mock.invocationCallOrder[0]).toBeLessThan(cacheRestore.mock.invocationCallOrder[0] ?? 0)
   })
 
   it('detects corruption when storage is not a directory', async () => {
     // #given storage path is a file instead of directory
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const adapter = createMockCacheAdapter({restoreResult: restoredKey})
 
     // Create a file at storage path (corrupted state)
@@ -583,7 +580,7 @@ describe('restoreCache', () => {
 
   it('detects version mismatch and treats as corruption', async () => {
     // #given storage with wrong version
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const adapter = createMockCacheAdapter({restoreResult: restoredKey})
 
     await fs.mkdir(storagePath, {recursive: true})
@@ -608,7 +605,7 @@ describe('restoreCache', () => {
 
   it('removes the database family, not just storagePath, when declaring cache corruption', async () => {
     // #given a cache hit whose storage is corrupted, with a full DB family present beside it
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const adapter = createMockCacheAdapter({restoreResult: restoredKey})
     const dbDir = path.dirname(storagePath)
 
@@ -638,7 +635,7 @@ describe('restoreCache', () => {
 
   it('removes the database family when the storage version mismatches', async () => {
     // #given a cache hit whose storage version does not match, with a DB family present
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const adapter = createMockCacheAdapter({restoreResult: restoredKey})
     const dbDir = path.dirname(storagePath)
 
@@ -666,7 +663,7 @@ describe('restoreCache', () => {
 
   it('does not throw when the database family is already absent during cleanup', async () => {
     // #given a corrupted restore where no DB-family file was ever written
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const adapter = createMockCacheAdapter({restoreResult: restoredKey})
 
     await fs.mkdir(path.dirname(storagePath), {recursive: true})
@@ -714,7 +711,7 @@ describe('restoreCache', () => {
 
   it('deletes a restored opencode.db-shm before returning a hit', async () => {
     // #given a cache adapter that "restores" a stale shm sidecar alongside the db
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const dbDir = path.dirname(storagePath)
     const adapter: CacheAdapter = {
       restoreCache: async () => {
@@ -746,7 +743,7 @@ describe('restoreCache', () => {
   it('suppresses ENOENT when no opencode.db-shm was restored', async () => {
     // #given a cache adapter that restores a plain db with no shm sidecar at all — the
     // errno guard's ENOENT branch must stay silent for this, the common case
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const dbDir = path.dirname(storagePath)
     const adapter: CacheAdapter = {
       restoreCache: async () => {
@@ -780,7 +777,7 @@ describe('restoreCache', () => {
     // #given opencode.db-shm is a directory, not a file — fs.unlink fails with a real
     // non-ENOENT error (EISDIR/EPERM depending on platform), which the errno guard must
     // not misclassify as "nothing to delete"
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const dbDir = path.dirname(storagePath)
     const adapter: CacheAdapter = {
       restoreCache: async () => {
@@ -816,7 +813,7 @@ describe('restoreCache', () => {
 
   it('deletes auth.json if present inside storage after restore', async () => {
     // #given auth.json exists inside storage directory after cache restore
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const adapter = createMockCacheAdapter({restoreResult: restoredKey})
 
     await fs.mkdir(storagePath, {recursive: true})
@@ -840,7 +837,7 @@ describe('restoreCache', () => {
 
   it('does NOT delete auth.json if outside storage path', async () => {
     // #given auth.json exists outside storage directory
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const adapter = createMockCacheAdapter({restoreResult: restoredKey})
 
     await fs.mkdir(storagePath, {recursive: true})
@@ -889,7 +886,7 @@ describe('restoreCache', () => {
 
   it('accepts matching version file', async () => {
     // #given storage with correct version (1)
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const adapter = createMockCacheAdapter({restoreResult: restoredKey})
 
     await fs.mkdir(storagePath, {recursive: true})
@@ -915,7 +912,7 @@ describe('restoreCache', () => {
 
   it('treats missing version file as compatible (first run)', async () => {
     // #given storage without version file
-    const restoredKey = 'opencode-storage-github-owner-repo-main-Linux'
+    const restoredKey = 'opencode-v2-storage-github-owner-repo-main-Linux'
     const adapter = createMockCacheAdapter({restoreResult: restoredKey})
 
     await fs.mkdir(storagePath, {recursive: true})
@@ -1780,7 +1777,7 @@ describe('saveCache', () => {
     // Before the write-ahead log was removed from the save boundary, this combination
     // proceeded with save because a save-only path builder captured a non-empty wal
     // directly. It no longer can: the log is never selected for transport on save (see
-    // DB_TRANSPORTABLE_BASENAMES in packages/runtime/src/session/version.ts and
+    // DB_V2_TRANSPORTABLE_BASENAMES in packages/runtime/src/session/version.ts and
     // buildCachePaths in paths.ts), so its content is invisible to hasCacheableContent
     // regardless of size. In practice this exact shape — a genuinely zero-byte main db
     // with real committed data sitting only in its write-ahead log — does not occur for a
@@ -2363,7 +2360,7 @@ describe('isAuthPathSafe', () => {
   })
 })
 
-describe('restoreCache, V2 session generation', () => {
+describe('restoreCache, V2 tiers only', () => {
   let tempDir: string
   let storagePath: string
   let authPath: string
@@ -2404,8 +2401,8 @@ describe('restoreCache, V2 session generation', () => {
     }
   }
 
-  it('keeps a restored V1 entry whose .version marker is 1', async () => {
-    // #given the cache holds only a V1 entry, saved with the unchanged marker
+  it('starts fresh when the cache holds only a V1 entry', async () => {
+    // #given the cache holds only a V1 entry, saved by an older run
     const cache = createExtractingAdapter({
       'opencode-storage-github-owner-repo-main-Linux-1-1': {version: '1', db: 'v1'},
     })
@@ -2419,9 +2416,13 @@ describe('restoreCache, V2 session generation', () => {
       cacheAdapter: cache.adapter,
     })
 
-    // #then the V1 entry is accepted and its database survives, because V2 uses marker 1 too
-    expect(result).toMatchObject({hit: true, source: 'cache', key: 'opencode-storage-github-owner-repo-main-Linux-1-1'})
-    await expect(fs.readFile(path.join(tempDir, 'opencode.db'), 'utf8')).resolves.toBe('v1')
+    // #then only V2 prefixes were offered, so the V1 entry is never restored and its database never lands
+    expect(cache.calls).toEqual([
+      'opencode-v2-storage-github-owner-repo-main-',
+      'opencode-v2-storage-github-owner-repo-',
+    ])
+    expect(result).toMatchObject({hit: false, key: null, source: null})
+    await expect(fs.access(path.join(tempDir, 'opencode.db'))).rejects.toThrow()
   })
 
   it('still wipes a restored V2-tier entry whose .version marker does not match', async () => {
@@ -2444,7 +2445,7 @@ describe('restoreCache, V2 session generation', () => {
     await expect(fs.access(path.join(tempDir, 'opencode.db'))).rejects.toThrow()
   })
 
-  it('lists V2 before V1: a V2 entry is hit at the first tier, so the V1 prefixes are never offered', async () => {
+  it('hits a V2 entry at the first tier, so the repo tier is never offered', async () => {
     // #given a cache that holds a V2 entry
     const v2Cache = createExtractingAdapter({
       'opencode-v2-storage-github-owner-repo-main-Linux-1-1': {version: '1', db: 'v2'},
@@ -2464,7 +2465,7 @@ describe('restoreCache, V2 session generation', () => {
     expect(v2Result).toMatchObject({hit: true, key: 'opencode-v2-storage-github-owner-repo-main-Linux-1-1'})
   })
 
-  it('reports corrupted when a corrupt S3 V2 object is followed by an S3 V1 miss and a cache miss', async () => {
+  it('reports corrupted when a corrupt S3 V2 object is followed by a cache miss', async () => {
     // #given only a V2 object, whose storage version marker is wrong
     const store = createMockStoreAdapter({
       list: async prefix =>
@@ -2493,7 +2494,7 @@ describe('restoreCache, V2 session generation', () => {
     expect(result).toMatchObject({hit: false, corrupted: true})
   })
 
-  it('falls through from a corrupt S3 V2 object to S3 V1', async () => {
+  it('does not fall back to S3 V1 after a corrupt S3 V2 object', async () => {
     // #given a V2 object that downloads, but whose storage version marker is wrong, and a good V1 object
     const objects = new Map<string, string>([
       ['fro-bot-state/github/owner/repo/sessions-v2/opencode.db', 'v2-db'],
@@ -2524,8 +2525,8 @@ describe('restoreCache, V2 session generation', () => {
       storeAdapter: store,
     })
 
-    // #then the V2 object is discarded and the V1 object is restored in its place
-    expect(result).toMatchObject({hit: true, source: 'storage'})
-    await expect(fs.readFile(path.join(tempDir, 'opencode.db'), 'utf8')).resolves.toBe('v1-db')
+    // #then the V2 object is discarded, the V1 object is never restored, and the corruption is reported
+    expect(result).toMatchObject({hit: false, corrupted: true})
+    await expect(fs.access(path.join(tempDir, 'opencode.db'))).rejects.toThrow()
   })
 })
