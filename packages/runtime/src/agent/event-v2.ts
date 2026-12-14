@@ -10,9 +10,9 @@ import {
   getStringProperty,
   ownValue,
 } from './payload-accessors.js'
-import {classifyShellNotice, classifyShellNoticeItem, isShellStatus} from './shell-notice.js'
-import {observeSubagentNotice, observeSubagentNoticeItem} from './subagent-notice-observation.js'
-import {classifySubagentNotice, classifySubagentNoticeItem} from './subagent-notice.js'
+import {classifyShellNoticeItem, isShellStatus} from './shell-notice.js'
+import {observeSubagentNoticeItem} from './subagent-notice-observation.js'
+import {classifySubagentNoticeItem} from './subagent-notice.js'
 
 /**
  * OpenCode V2 event mapper: turns parsed V2 event frames into one small, surface-neutral domain union that the Action
@@ -189,8 +189,7 @@ export type V2DomainEvent =
   /**
    * The parent session `sessionId` received a completion notice for a child. Read from event `metadata`, never text.
    * `inboxId` is the inbox item that carries it, when the notice arrived as an enqueued item: the item is queued, not
-   * yet part of a model turn, until a matching `inbox_delivered`. `null` for a `session.synthetic` event, which is the
-   * message already in the transcript.
+   * yet part of a model turn, until a matching `inbox_delivered`. `null` when the frame names no inbox id.
    */
   | {
       readonly kind: 'subagent_notice'
@@ -703,13 +702,8 @@ export function mapV2Event(frame: unknown): V2DomainEvent | null {
       return sessionId === null || inboxId === null ? null : {kind: 'inbox_delivered', sessionId, inboxId}
     }
 
-    case 'session.synthetic': {
-      const subagent = classifySubagentNotice(data)
-      return subagent.kind === 'none'
-        ? mapShellNotice(type, data, classifyShellNotice(data), null)
-        : mapNotice(type, data, subagent, observeSubagentNotice(data), null)
-    }
-
+    // `session.synthetic` is deliberately unmapped: on 2.5.1 its only publishers (the runner, restart, instruction
+    // loading) never carry subagent or shell notice metadata. Notices ride `session.inbox.enqueued` above.
     default:
       return null
   }

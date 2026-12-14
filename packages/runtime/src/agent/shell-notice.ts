@@ -54,8 +54,8 @@ function nonEmpty(value: string | null): string | null {
 }
 
 /**
- * Read a shell job notice from any object that carries the server's `metadata`: a `session.synthetic` event's `data`,
- * or a synthetic inbox item's `payload`. A `type` property, when present, must be `synthetic`.
+ * Read a shell job notice from any object that carries the server's `metadata`, such as a synthetic inbox
+ * item's `payload`. A `type` property, when present, must be `synthetic`.
  */
 export function classifyShellNotice(value: unknown): ShellNoticeRead {
   const type = getStringProperty(value, 'type')
