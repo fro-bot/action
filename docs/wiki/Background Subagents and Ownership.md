@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-12-07"
-updated-by: "293b21ed"
+last-updated: "2026-12-14"
+updated-by: "ses_d8c408677ffekiO93fWuKRfBxH"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - src/features/agent/usage-v2.ts
@@ -58,6 +58,8 @@ Ownership is learned from observed dispatch metadata. `event-v2.ts` projects nat
 Reconciliation repairs a missed settlement, not a missed adoption. The ledger reconciler checks that a tracked session is a direct child of the expected parent and separately checks directory-scoped liveness. A confirmed child that is no longer live settles; failed reads or mismatched parentage remain unknown. It never adopts every child returned by discovery, because a foreground delegation has the same child-session shape as a background dispatch.
 
 V2's `ledger-reconcile-v2.ts` and `shell-jobs-v2.ts` perform the corresponding session and shell checks. Shared notice parsers (`subagent-notice.ts`, `shell-notice.ts`) recognize upstream completion messages that can wake the parent. Ledger settlement and the parent's response to a notice are separate events: a child can stop before the notice is queued, and the parent's old terminal reply says nothing about the next turn.
+
+Notices reach the event adapter through one channel: the synthetic item a `session.inbox.enqueued` frame carries, or a synthetic message already persisted in the transcript. `event-v2.ts` deliberately leaves `session.synthetic` unmapped. On the pinned 2.5.1 server its only publishers (the runner, a restart, instruction loading) never carry subagent or shell notice metadata, so the event cannot announce a notice (#2662). The test fixtures use the live 2.5.1 notice frame for the same reason. The V1 task-notice parser that once read notices from the old SDK's message shape has been removed (#2605).
 
 The Action also keeps a read-only diagnostic log of subagent notices (`src/features/agent/subagent-notice-log.ts`). It is never an input to settlement. It writes one `Subagent notice observed` line per notice (parent and child ids, the tag's `state`, `metadata.state`, whether the body carries `Background work still running`, and the Action's classification) and one `Subagent notices by child` line when the event stream stops. A 2.3.0 server reports a mid-flight child as `state="running"` in the tag with `metadata.state: "completed"`; the settlement reader trusts the metadata, so these lines are how a premature settlement is told from a terminal one. The body and description are untrusted and never logged.
 
