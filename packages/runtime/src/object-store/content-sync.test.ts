@@ -246,7 +246,7 @@ describe('content sync', () => {
     const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
     expect(result).toEqual({downloaded: 3, failed: 0, mainDbRestored: true, mainDbFailed: false})
-    expect(list).toHaveBeenCalledWith('fro-bot-state/github/owner/repo/sessions-v2/')
+    expect(list).toHaveBeenCalledWith('fro-bot-state/github/owner/repo/sessions-v2/', {requireComplete: true})
     expect(download).toHaveBeenCalledTimes(3)
     const currentDbDir = path.dirname(storagePath)
     await expect(fs.readFile(path.join(currentDbDir, 'opencode.db'), 'utf8')).resolves.toContain('opencode.db')
@@ -396,7 +396,7 @@ describe('content sync, sessions-v2 store', () => {
 
     // #then the V2 prefix is listed and the database lands beside the storage directory
     expect(result).toEqual({downloaded: 1, failed: 0, mainDbRestored: true, mainDbFailed: false})
-    expect(store.list).toHaveBeenCalledWith(v2Prefix)
+    expect(store.list).toHaveBeenCalledWith(v2Prefix, {requireComplete: true})
     await expect(fs.readFile(path.join(dbDir, 'opencode.db'), 'utf8')).resolves.toBe('v2-db')
   })
 

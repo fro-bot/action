@@ -359,6 +359,33 @@ describe('createS3Adapter', () => {
     expect(getCommandInput(1)).toMatchObject({ContinuationToken: 'page-2'})
   })
 
+  it('fails a required-complete listing that ends on a truncated page with no continuation token', async () => {
+    sendMock.mockResolvedValueOnce({Contents: [{Key: 'p/opencode.db-wal'}], IsTruncated: true})
+    const adapter = createS3Adapter(baseConfig, createLogger())
+
+    const result = await adapter.list('p/', {requireComplete: true})
+
+    expect(result.success).toBe(false)
+  })
+
+  it('fails a required-complete listing that hits the iteration cap', async () => {
+    sendMock.mockResolvedValue({Contents: [{Key: 'p/other'}], IsTruncated: true, NextContinuationToken: 'next'})
+    const adapter = createS3Adapter(baseConfig, createLogger())
+
+    const result = await adapter.list('p/', {requireComplete: true})
+
+    expect(result.success).toBe(false)
+  })
+
+  it('still returns the partial keys of a cut-short listing when completeness is not required', async () => {
+    sendMock.mockResolvedValueOnce({Contents: [{Key: 'p/opencode.db-wal'}], IsTruncated: true})
+    const adapter = createS3Adapter(baseConfig, createLogger())
+
+    const result = await adapter.list('p/')
+
+    expect(result.success && result.data).toEqual(['p/opencode.db-wal'])
+  })
+
   it('downloads objects without throwing on S3 errors', async () => {
     sendMock.mockResolvedValue({Body: Readable.from(['downloaded bytes'])})
     const logger = createLogger()

@@ -84,6 +84,8 @@ function createInMemoryStoreAdapter(options?: {
   readonly downloadError?: Error
   /** Downloads of these keys fail; every other key downloads normally. */
   readonly failDownloadKeys?: ReadonlySet<string>
+  /** A listing that had to be cut short: `list` fails when the caller requires a complete one, as the S3 adapter does. */
+  readonly incompleteList?: boolean
 }): {
   adapter: ObjectStoreAdapter
   objects: Map<string, Buffer>
@@ -122,9 +124,13 @@ function createInMemoryStoreAdapter(options?: {
     return ok(undefined)
   })
 
-  const list = vi.fn<ObjectStoreAdapter['list']>(async prefix => {
+  const list = vi.fn<ObjectStoreAdapter['list']>(async (prefix, listOptions) => {
     if (options?.listError != null) {
       return err(options.listError)
+    }
+
+    if (options?.incompleteList === true && listOptions?.requireComplete === true) {
+      return err(new Error('Object store list failed: the listing was incomplete'))
     }
 
     const keys = [...objects.keys()]
@@ -517,21 +523,19 @@ describe('restore/save object-store integration flow', () => {
   })
 
   it('deletes the downloaded write-ahead log even when the object-store download loop throws partway through (regression: deletion previously lived inside the try it could never reach)', async () => {
-    // #given a healthy-looking object-store restore where opencode.db and opencode.db-wal
-    // both download successfully, but a later key in the same listing throws mid-loop --
-    // mirroring content-sync.ts's real throw site (fs.mkdir per key) under ENOSPC/EACCES.
-    // Keys download in the store's listed order (lexicographic, matching real S3), so
-    // 'opencode.db' and 'opencode.db-wal' both land on disk before the trigger key is ever
-    // reached, proving the wal was genuinely downloaded and not merely absent.
+    // #given an object-store restore where the canonical opencode.db download throws
+    // (content-sync.ts's real throw site, fs.mkdir/download per key, under ENOSPC/EACCES) while
+    // opencode.db-wal, listed after it, downloads successfully. A throw on a non-canonical key no
+    // longer aborts the restore, so the canonical key is the one whose throw sends the run to the
+    // Actions cache; the wal still lands on disk, proving it was downloaded and not merely absent.
     const store = createInMemoryStoreAdapter({
       initialObjects: new Map([
         ['fro-bot-state/github/owner/repo/sessions-v2/opencode.db', Buffer.from('object-store-db')],
         ['fro-bot-state/github/owner/repo/sessions-v2/opencode.db-wal', Buffer.from('stale-generation-wal')],
-        ['fro-bot-state/github/owner/repo/sessions-v2/zzz-throw-trigger', Buffer.from('irrelevant')],
       ]),
     })
     store.download.mockImplementation(async (key, localPath) => {
-      if (key.endsWith('zzz-throw-trigger')) {
+      if (key.endsWith('/opencode.db')) {
         throw new Error('ENOSPC: no space left on device, mkdir')
       }
       await fs.mkdir(path.dirname(localPath), {recursive: true})
@@ -1175,6 +1179,44 @@ describe('a failed object-store read is not a confirmed-empty store', () => {
     const {restoreResult, saveResult} = await restoreThenSave({store, cache})
 
     // #then there is no main database in the store, so this is empty and the run seeds it
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'empty'})
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OLDER-generation-2')
+  })
+
+  it('withholds the S3 publish when the listing is incomplete and omits the canonical key', async () => {
+    // #given a listing cut short that shows only a sidecar, while the newer database sits past the cut
+    const store = createInMemoryStoreAdapter({
+      initialObjects: new Map([
+        [dbKey, Buffer.from('NEWER-generation-5')],
+        ['fro-bot-state/github/owner/repo/sessions-v2/opencode.db-wal', Buffer.from('wal')],
+      ]),
+      incompleteList: true,
+    })
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult} = await restoreThenSave({store, cache})
+
+    // #then an incomplete listing is not an empty store
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'failed'})
+    expect(store.upload).not.toHaveBeenCalled()
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('NEWER-generation-5')
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: false})
+  })
+
+  it('still publishes when a nested copy cannot be set up locally, since the canonical key is absent', async () => {
+    // #given a complete listing with only a nested copy, and `archive` already exists locally as a file
+    const nestedKey = 'fro-bot-state/github/owner/repo/sessions-v2/archive/opencode.db'
+    const store = createInMemoryStoreAdapter({initialObjects: new Map([[nestedKey, Buffer.from('nested-copy')]])})
+    await fs.mkdir(path.dirname(storagePath), {recursive: true})
+    await fs.writeFile(path.join(path.dirname(storagePath), 'archive'), 'not a directory', 'utf8')
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult} = await restoreThenSave({store, cache})
+
+    // #then the throw is the nested key's own failure: the store is empty of the canonical database, so the run seeds it
     expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'empty'})
     expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true})
     expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OLDER-generation-2')

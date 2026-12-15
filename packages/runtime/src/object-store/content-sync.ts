@@ -5,6 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {DB_V2_MAIN_BASENAME, DB_V2_TRANSPORTABLE_BASENAMES} from '../session/version.js'
 import {toErrorMessage} from '../shared/errors.js'
+import {err} from '../shared/types.js'
 import {buildObjectStoreKey} from './key-builder.js'
 import {validateDownloadPath} from './validation.js'
 
@@ -129,7 +130,8 @@ export async function syncSessionsFromStore(
     return {downloaded: 0, failed: 0, mainDbRestored: false, mainDbFailed: false}
   }
 
-  const listedKeys = await adapter.list(prefix)
+  // A listing cut short could be missing the canonical key, so it must fail rather than read as empty.
+  const listedKeys = await adapter.list(prefix, {requireComplete: true})
   if (listedKeys.success === false) {
     logger.warning('Failed to list object store session files', {
       prefix,
@@ -163,8 +165,12 @@ export async function syncSessionsFromStore(
       continue
     }
 
-    await fs.mkdir(path.dirname(localPathResult.data), {recursive: true})
-    const downloadResult = await adapter.download(key, localPathResult.data)
+    // A throw while setting up or downloading one key is that key's failure, not the whole listing's: only the canonical
+    // key's failure may mark the main database failed.
+    const downloadResult = await fs
+      .mkdir(path.dirname(localPathResult.data), {recursive: true})
+      .then(async () => adapter.download(key, localPathResult.data))
+      .catch((error: unknown) => err(error instanceof Error ? error : new Error(toErrorMessage(error))))
     if (downloadResult.success) {
       downloaded++
       if (key === canonicalMainDbKey) {
