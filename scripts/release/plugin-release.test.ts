@@ -621,6 +621,8 @@ describe('opencode-plugin-release workflow shape', () => {
     expect(script).toMatch(/if \[ "\$\{IS_DRAFT\}" = "true" \]; then[\s\S]*?still a draft[\s\S]*?exit 1/)
     // the "already released" skip comes after the draft check
     expect(script.indexOf('still a draft')).toBeLessThan(script.indexOf('Already released'))
+    expect(script).toContain('is still a draft from an interrupted run: delete the draft and re-run')
+    expect(script).not.toContain('publish or delete')
   })
 
   it('checks the npm floor in verify, which holds no id-token', () => {
@@ -694,6 +696,22 @@ describe('opencode-plugin-release workflow shape', () => {
     expect(script).toMatch(/if \[ "\$\{PUBLISHED\}" != "\$\{PACKED\}" \]; then[\s\S]*?exit 1/)
     // #and github-release cannot run unless publish succeeded
     expect(job('github-release').needs).toContain('publish')
+  })
+
+  it('rechecks that npm latest is not newer, after the already-published retry path and before npm publish', () => {
+    // #given the publish step
+    const script = job('publish').steps.find(step => step.name === 'Publish to npm (trusted publishing)')?.run ?? ''
+
+    // #then a stable version is compared with dist-tags.latest using plain bash, only after the retry branch exits
+    expect(script).toContain('npm view @fro.bot/opencode-plugin dist-tags.latest')
+    expect(script).toContain('sort -V | tail -1)" != "${VERSION}"')
+    expect(script).toContain('would move latest backwards')
+    expect(script.indexOf('Already published')).toBeLessThan(script.indexOf('dist-tags.latest'))
+    expect(script.indexOf('dist-tags.latest')).toBeLessThan(script.indexOf('npm publish'))
+    // the prerelease arm does not run the check
+    expect(script.indexOf('DIST_TAG="next"')).toBeLessThan(script.indexOf('dist-tags.latest'))
+    // #and the publish job runs no repo code
+    expect(job('publish').steps.some(step => (step.run ?? '').includes('scripts/release/'))).toBe(false)
   })
 
   it('narrates a rerun whose release exists, unless the body is already narrated', () => {

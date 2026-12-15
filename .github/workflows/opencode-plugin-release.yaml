@@ -272,9 +272,18 @@ jobs:
             exit 0
           fi
 
+          # Re-running only this job reuses verify's npm floor check. A newer stable version may have shipped since, and
+          # publishing an older one would move `latest` backwards. Plain bash: this job holds id-token and runs no repo code.
           case "${VERSION}" in
             *-*) DIST_TAG="next" ;;
-            *) DIST_TAG="latest" ;;
+            *)
+              DIST_TAG="latest"
+              LATEST="$(npm view @fro.bot/opencode-plugin dist-tags.latest 2>/dev/null || true)"
+              if [ -n "${LATEST}" ] && [ "${LATEST}" != "${VERSION}" ] && [ "$(printf '%s\n%s\n' "${LATEST}" "${VERSION}" | sort -V | tail -1)" != "${VERSION}" ]; then
+                echo "::error::npm latest is ${LATEST}, which is newer than ${VERSION}; publishing ${VERSION} would move latest backwards"
+                exit 1
+              fi
+              ;;
           esac
 
           echo "Publishing @fro.bot/opencode-plugin@${VERSION} (dist-tag ${DIST_TAG})..."
@@ -315,7 +324,7 @@ jobs:
           # leave a draft behind; it needs a person, not silent resume logic.
           if IS_DRAFT="$(gh release view "${TAG}" --repo "${REPO}" --json isDraft --jq .isDraft 2>/dev/null)"; then
             if [ "${IS_DRAFT}" = "true" ]; then
-              echo "::error::release ${TAG} is still a draft from an interrupted run: publish or delete it, then re-run"
+              echo "::error::release ${TAG} is still a draft from an interrupted run: delete the draft and re-run"
               exit 1
             fi
             echo "Already released: ${TAG}; skipping"
