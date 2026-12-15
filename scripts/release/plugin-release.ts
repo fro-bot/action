@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 
 // Release helpers for @fro.bot/opencode-plugin, run by opencode-plugin-release.yaml:
-//   check-version <version>                  fail unless <version> is greater than every opencode-plugin-v* tag
-//   changelog <sha> <out-file>               write the release body: conventional commits under the plugin path
+//   check-version <version> <sha>            fail unless <version> is greater than every opencode-plugin-v* tag, or equal to
+//                                            one whose tag already points at <sha> (a rerun of the same release)
+//   check-ancestor <version> <sha>           fail unless the previous plugin release's commit is an ancestor of <sha>
+//   changelog <version> <sha> <out-file>     write the release body: conventional commits under the plugin path
+//   narration-applied <tag>                  exit 0 when the release body already carries the narration
 //
 // This file uses .ts imports because it runs directly under Node's --experimental-strip-types. The test file uses
 // .js because it runs under Vitest with bundler module resolution. Both are correct for their runtime.
@@ -12,7 +15,7 @@ import {writeFileSync} from 'node:fs'
 import process from 'node:process'
 import {fileURLToPath} from 'node:url'
 import {BREAKING_CHANGE_PATTERN, parseConventionalCommit} from './preview.ts'
-import {PLUGIN_PATH_SCOPE, PLUGIN_TAG_PREFIX} from './release-notes.ts'
+import {hasAppliedNarration, PLUGIN_PATH_SCOPE, PLUGIN_TAG_PREFIX} from './release-notes.ts'
 
 // The commit the plugin build for 0.3.19 ran on (the opencode-plugin-release run that published it at
 // 2026-12-13T02:56Z checked out this SHA, #2645). 0.3.19 shipped before the plugin had its own tags, so the first
@@ -87,16 +90,40 @@ export function highestPluginTag(tags: readonly string[]): string | null {
 
 export type VersionCheckResult = {readonly ok: true} | {readonly ok: false; readonly error: string}
 
-/** The version must be strictly greater than the highest existing plugin tag. With no plugin tag it always passes. */
-export function checkVersionIsNewer(version: string, tags: readonly string[]): VersionCheckResult {
+export interface BuiltCommit {
+  /** The commit being built. */
+  readonly sha: string
+  /** The commit a tag points at, or null when the tag does not exist. */
+  readonly tagSha: (tag: string) => string | null
+}
+
+/**
+ * The version must be strictly greater than the highest existing plugin tag. With no plugin tag it always passes.
+ * An equal version passes only as a rerun: its `opencode-plugin-v<version>` tag already points at the commit being
+ * built, so a run that tagged and then failed (release assets, narration) can be repeated. A lower version, or an equal
+ * one whose tag points elsewhere, fails.
+ */
+export function checkVersionIsNewer(version: string, tags: readonly string[], built?: BuiltCommit): VersionCheckResult {
   if (parseSemver(version) == null) {
     return {ok: false, error: `'${version}' is not a plain semver version`}
   }
   const highest = highestPluginTag(tags)
   if (highest === null) return {ok: true}
   const highestVersion = highest.slice(PLUGIN_TAG_PREFIX.length)
-  if ((compareVersions(version, highestVersion) ?? 0) > 0) return {ok: true}
+  const order = compareVersions(version, highestVersion) ?? 0
+  if (order > 0) return {ok: true}
+  if (order === 0 && built !== undefined && built.tagSha(highest) === built.sha) return {ok: true}
   return {ok: false, error: `${version} is not greater than the latest plugin release (${highest})`}
+}
+
+/** The highest plugin tag strictly below `version`: the previous release, even when `version` itself is already tagged. */
+export function previousPluginTag(tags: readonly string[], version: string): string | null {
+  return highestPluginTag(
+    tags.filter(tag => {
+      const tagVersion = PLUGIN_TAG_PATTERN.exec(tag)?.[1]
+      return tagVersion !== undefined && (compareVersions(tagVersion, version) ?? 0) < 0
+    }),
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -164,19 +191,27 @@ export function buildChangelog(commits: readonly ChangelogCommit[], repo: string
   return `${range}\n\n${blocks.join('\n\n')}\n`
 }
 
-function git(args: readonly string[]): string {
-  return execFileSync('git', [...args], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit']})
+function git(args: readonly string[], cwd?: string): string {
+  return execFileSync('git', [...args], {cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit']})
 }
 
-function listPluginTags(): readonly string[] {
-  return git(['tag', '--list', `${PLUGIN_TAG_PREFIX}*`])
+function listPluginTags(cwd?: string): readonly string[] {
+  return git(['tag', '--list', `${PLUGIN_TAG_PREFIX}*`], cwd)
     .split('\n')
     .filter(Boolean)
 }
 
-function listPluginCommits(base: string, sha: string): readonly ChangelogCommit[] {
+function resolveTagSha(tag: string, cwd?: string): string | null {
+  try {
+    return git(['rev-parse', '--verify', '--quiet', `${tag}^{commit}`], cwd).trim()
+  } catch {
+    return null
+  }
+}
+
+function listPluginCommits(base: string, sha: string, cwd?: string): readonly ChangelogCommit[] {
   // Unit and record separators keep a multi-line commit message in one record.
-  const raw = git(['log', '--format=%H%x1f%B%x1e', `${base}..${sha}`, '--', PLUGIN_PATH_SCOPE])
+  const raw = git(['log', '--format=%H%x1f%B%x1e', `${base}..${sha}`, '--', PLUGIN_PATH_SCOPE], cwd)
   return raw
     .split('\x1E')
     .map(record => record.trim())
@@ -187,29 +222,89 @@ function listPluginCommits(base: string, sha: string): readonly ChangelogCommit[
     })
 }
 
-function main(): void {
-  const [command, first, second] = process.argv.slice(2)
+export interface RepoOptions {
+  readonly version: string
+  readonly sha: string
+  /** Repository directory; defaults to the current one. */
+  readonly cwd?: string
+}
 
-  if (command === 'check-version' && first !== undefined) {
-    const result = checkVersionIsNewer(first, listPluginTags())
-    if (!result.ok) {
-      process.stdout.write(`::error::${result.error}\n`)
-      process.exit(1)
-    }
-    return
+/** `checkVersionIsNewer` against the repository's real plugin tags. */
+export function verifyVersion({version, sha, cwd}: RepoOptions): VersionCheckResult {
+  return checkVersionIsNewer(version, listPluginTags(cwd), {sha, tagSha: tag => resolveTagSha(tag, cwd)})
+}
+
+/**
+ * The previous release's commit (the bootstrap commit before the first tagged release) must be an ancestor of the
+ * commit being built. A run dispatched from a stale ref would otherwise publish a build that lacks an earlier release's
+ * changes and list a changelog that skips them.
+ */
+export function verifyAncestry({
+  version,
+  sha,
+  cwd,
+  bootstrapSha = PLUGIN_BOOTSTRAP_SHA,
+}: RepoOptions & {readonly bootstrapSha?: string}): VersionCheckResult {
+  const previous = previousPluginTag(listPluginTags(cwd), version)
+  const base = previous === null ? bootstrapSha : (resolveTagSha(previous, cwd) ?? previous)
+  const label = previous ?? `the 0.3.19 publish (${bootstrapSha.slice(0, 7)})`
+  try {
+    git(['merge-base', '--is-ancestor', base, sha], cwd)
+    return {ok: true}
+  } catch {
+    return {ok: false, error: `${label} is not an ancestor of ${sha}; dispatch the release from a ref that contains it`}
   }
+}
 
-  if (command === 'changelog' && first !== undefined && second !== undefined) {
-    const repo = process.env.GITHUB_REPOSITORY ?? ''
-    const previousTag = highestPluginTag(listPluginTags())
-    const base = previousTag ?? PLUGIN_BOOTSTRAP_SHA
-    const previous = previousTag ?? `the 0.3.19 publish (${PLUGIN_BOOTSTRAP_SHA.slice(0, 7)})`
-    writeFileSync(second, buildChangelog(listPluginCommits(base, first), repo, previous), 'utf8')
-    return
-  }
+/** The release body: conventional commits under the plugin path between the previous release and `sha`. */
+export function generateChangelog({
+  repo,
+  version,
+  sha,
+  cwd,
+  bootstrapSha = PLUGIN_BOOTSTRAP_SHA,
+}: RepoOptions & {readonly repo: string; readonly bootstrapSha?: string}): string {
+  const previousTag = previousPluginTag(listPluginTags(cwd), version)
+  const base = previousTag ?? bootstrapSha
+  const previous = previousTag ?? `the 0.3.19 publish (${bootstrapSha.slice(0, 7)})`
+  return buildChangelog(listPluginCommits(base, sha, cwd), repo, previous)
+}
 
-  process.stdout.write('::error::usage: plugin-release.ts check-version <version> | changelog <sha> <out-file>\n')
+function fail(message: string): never {
+  process.stdout.write(`::error::${message}\n`)
   process.exit(1)
+}
+
+function main(): void {
+  const [command, first, second, third] = process.argv.slice(2)
+
+  if (command === 'check-version' && first !== undefined && second !== undefined) {
+    const result = verifyVersion({version: first, sha: second})
+    if (!result.ok) fail(result.error)
+    return
+  }
+
+  if (command === 'check-ancestor' && first !== undefined && second !== undefined) {
+    const result = verifyAncestry({version: first, sha: second})
+    if (!result.ok) fail(result.error)
+    return
+  }
+
+  if (command === 'changelog' && first !== undefined && second !== undefined && third !== undefined) {
+    const repo = process.env.GITHUB_REPOSITORY ?? ''
+    writeFileSync(third, generateChangelog({repo, version: first, sha: second}), 'utf8')
+    return
+  }
+
+  if (command === 'narration-applied' && first !== undefined) {
+    const body = execFileSync('gh', ['release', 'view', first, '--json', 'body', '--jq', '.body'], {encoding: 'utf8'})
+    process.exit(hasAppliedNarration(body) ? 0 : 1)
+  }
+
+  fail(
+    'usage: plugin-release.ts check-version <version> <sha> | check-ancestor <version> <sha> | ' +
+      'changelog <version> <sha> <out-file> | narration-applied <tag>',
+  )
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
