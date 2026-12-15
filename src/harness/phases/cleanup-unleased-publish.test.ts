@@ -79,6 +79,7 @@ async function cleanup(overrides: {
   readonly runId?: string
   readonly lockEtag?: string | null
   readonly leaseRenewal?: LeaseController
+  readonly objectStoreReadFailed?: boolean
 }) {
   const {runCleanup} = await import('./cleanup.js')
   const logger = createMockLogger()
@@ -93,6 +94,7 @@ async function cleanup(overrides: {
     repo: overrides.repo ?? '',
     runId: overrides.runId ?? '',
     lockEtag: overrides.lockEtag ?? null,
+    ...(overrides.objectStoreReadFailed === undefined ? {} : {objectStoreReadFailed: overrides.objectStoreReadFailed}),
     ...(overrides.leaseRenewal === undefined ? {} : {leaseRenewal: overrides.leaseRenewal}),
   })
   return logger
@@ -209,6 +211,25 @@ describe('runCleanup publishes to the object store only when the run acquired th
     // #then
     expect(storeAdapter.upload).toHaveBeenCalledTimes(1)
     expect(await summaryText()).not.toContain('Object Store Publish')
+  })
+
+  it('a lease holder whose object-store read failed writes the Actions cache but not the store, and says so once', async () => {
+    // #when the restore could not read the store and the run still holds the lease
+    await cleanup({repo: 'owner/repo', runId: '99999', lockEtag: 'etag-1', objectStoreReadFailed: true})
+
+    // #then the store is untouched, the cache is written, and the withhold is logged and summarized
+    expect(storeAdapter.upload).not.toHaveBeenCalled()
+    const {saveCache} = await import('@actions/cache')
+    expect(saveCache).toHaveBeenCalledTimes(1)
+    const core = await import('@actions/core')
+    expect(
+      vi
+        .mocked(core.warning)
+        .mock.calls.filter(call => String(call[0]).includes('Object store session publish withheld')),
+    ).toHaveLength(1)
+    const text = await summaryText()
+    expect(text).toContain('Object Store Publish')
+    expect(text).toContain('object store read failed')
   })
 
   it('a run whose lease renewal is running still publishes, even without the original ETag', async () => {

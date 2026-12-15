@@ -7,7 +7,8 @@ export type ContentType = 'artifacts' | 'bindings' | 'locks' | 'metadata' | 'run
 export interface ObjectStoreAdapter {
   readonly upload: (key: string, localPath: string) => Promise<Result<void, Error>>
   readonly download: (key: string, localPath: string) => Promise<Result<void, Error>>
-  readonly list: (prefix: string) => Promise<Result<string[], Error>>
+  /** `requireComplete` turns a listing that had to be cut short (page cap, or a truncated page with no continuation token) into `err`. */
+  readonly list: (prefix: string, options?: {requireComplete?: boolean}) => Promise<Result<string[], Error>>
   /**
    * `signal` aborts the in-flight request; an aborted call resolves to `err`. Aborting narrows the window but cannot
    * close it: a PUT already on the wire can still commit server-side and surface here as an error.

@@ -42,10 +42,13 @@ export interface RestoreCacheOptions {
  * - `withhold`: write only to the Actions cache. For a caller that does not hold the lease, such as the
  *   post hook, which runs after the main step has released it.
  *
+ * - `withhold-read-failed`: like `withhold`, for a lease holder whose object-store read failed at restore. The store may
+ *   hold a newer session than the Actions-cache fallback this run is carrying, and the upload would overwrite it.
+ *
  * Named separately from the absence of `storeConfig`: a missing `storeConfig` means "no object store is
  * configured", which is a different fact from "a store exists but this caller must not publish to it".
  */
-export type ObjectStorePublish = 'publish' | 'withhold'
+export type ObjectStorePublish = 'publish' | 'withhold' | 'withhold-read-failed'
 
 export interface SaveCacheOptions {
   readonly components: CacheKeyComponents

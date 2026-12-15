@@ -226,16 +226,18 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
         return err(logS3Error(logger, 'download', error))
       }
     },
-    list: async prefix => {
+    list: async (prefix, options) => {
       logger.debug('Listing object store keys', {prefix})
 
       try {
         const keys: string[] = []
         let continuationToken: string | undefined
         let iterations = 0
+        let incomplete = false
 
         do {
           if (iterations >= S3_LIST_MAX_ITERATIONS) {
+            incomplete = true
             logger.warning('Object store list hit iteration cap, truncating result', {
               prefix,
               maxIterations: S3_LIST_MAX_ITERATIONS,
@@ -261,7 +263,12 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
           }
 
           continuationToken = response.IsTruncated === true ? response.NextContinuationToken : undefined
+          if (response.IsTruncated === true && continuationToken == null) incomplete = true
         } while (continuationToken != null)
+
+        if (incomplete && options?.requireComplete === true) {
+          return err(createObjectStoreOperationError('Object store list failed: the listing was incomplete'))
+        }
 
         logger.info('Listed object store keys', {count: keys.length, prefix})
         return ok(keys)

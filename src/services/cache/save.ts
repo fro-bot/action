@@ -240,6 +240,10 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
     // publishing without the lease can roll back a newer session a successor run already published.
     if (options.storeConfig?.enabled === true && options.objectStorePublish === 'withhold') {
       logger.info('Object store session publish withheld: this caller does not hold the lease')
+    } else if (options.storeConfig?.enabled === true && options.objectStorePublish === 'withhold-read-failed') {
+      logger.warning(
+        'Object store session publish withheld: the object store could not be read at restore, so the session database this run holds may be older than the one in the store',
+      )
     } else if (options.storeConfig?.enabled === true) {
       try {
         const adapter = options.storeAdapter ?? createS3Adapter(options.storeConfig, logger)

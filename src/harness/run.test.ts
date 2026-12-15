@@ -1380,3 +1380,52 @@ describe('reviewDeliveryReceiptOps construction and threading (src/harness/run.t
     )
   })
 })
+
+describe('object-store read outcome reaches cleanup', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  async function cleanupOptionsAfterRestore(objectStoreRead: 'restored' | 'empty' | 'failed' | undefined) {
+    await mockHappyPathThrough()
+    const {runCacheRestore} = await import('./phases/cache-restore.js')
+    const {runCleanup} = await import('./phases/cleanup.js')
+    vi.mocked(runCacheRestore).mockResolvedValue({
+      cacheResult: {
+        hit: true,
+        key: 'cache-key',
+        restoredPath: '/storage',
+        corrupted: false,
+        source: 'cache',
+        ...(objectStoreRead === undefined ? {} : {objectStoreRead}),
+      },
+      cacheStatus: 'hit',
+      serverHandle: {url: 'http://127.0.0.1:4096', shutdown: vi.fn()} as unknown as OpenCodeV2ServerHandle,
+    })
+
+    await run()
+
+    return vi.mocked(runCleanup).mock.calls[0]?.[0]
+  }
+
+  it('tells cleanup the object-store read failed when the restore reports a failed read', async () => {
+    // #given a restore that fell back to the Actions cache after the store could not be read
+    // #when the run reaches cleanup
+    const options = await cleanupOptionsAfterRestore('failed')
+
+    // #then cleanup is told to withhold the publish
+    expect(options?.objectStoreReadFailed).toBe(true)
+  })
+
+  it.each(['restored', 'empty', undefined] as const)(
+    'tells cleanup the read did not fail when the restore reports %s',
+    async objectStoreRead => {
+      // #given a restore whose object-store read did not fail
+      // #when the run reaches cleanup
+      const options = await cleanupOptionsAfterRestore(objectStoreRead)
+
+      // #then publishing is not withheld
+      expect(options?.objectStoreReadFailed).toBe(false)
+    },
+  )
+})

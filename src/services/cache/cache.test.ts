@@ -545,6 +545,7 @@ describe('restoreCache', () => {
       restoredPath: null,
       corrupted: false,
       source: null,
+      objectStoreRead: 'empty',
     })
     // the object-store tier, then both Actions-cache tiers
     expect(storeList).toHaveBeenCalledTimes(1)
@@ -955,7 +956,7 @@ describe('restoreCache', () => {
     })
 
     expect(result).toMatchObject({hit: true, source: 'storage', corrupted: false, restoredPath: storagePath})
-    expect(list).toHaveBeenCalledWith('fro-bot-state/github/owner/repo/sessions-v2/')
+    expect(list).toHaveBeenCalledWith('fro-bot-state/github/owner/repo/sessions-v2/', {requireComplete: true})
     await expect(fs.readFile(path.join(path.dirname(storagePath), 'opencode.db'), 'utf8')).resolves.toContain(
       'opencode.db',
     )
@@ -1007,6 +1008,7 @@ describe('restoreCache', () => {
       restoredPath: null,
       corrupted: false,
       source: null,
+      objectStoreRead: 'failed',
     })
     expect(logger.warning).toHaveBeenCalled()
   })
