@@ -1,8 +1,9 @@
 export type ReleaseType = 'none' | 'patch' | 'minor' | 'major'
 
-interface ParsedCommit {
+export interface ParsedCommit {
   readonly type: string
   readonly scope: string | null
+  readonly description: string
   readonly isBreakingHeader: boolean
   readonly body: string
 }
@@ -14,10 +15,10 @@ const RELEASE_PRIORITY: Readonly<Record<ReleaseType, number>> = {
   major: 3,
 }
 
-const CONVENTIONAL_HEADER_PATTERN = /^(?<type>[a-z]+)(?:\((?<scope>[^()\r\n]+)\))?(?<breaking>!)?:\s.+$/
-const BREAKING_CHANGE_PATTERN = /(?:^|\n)BREAKING[ -]CHANGE:\s.+/m
+const CONVENTIONAL_HEADER_PATTERN = /^(?<type>[a-z]+)(?:\((?<scope>[^()\r\n]+)\))?(?<breaking>!)?:\s(?<description>.+)$/
+export const BREAKING_CHANGE_PATTERN = /(?:^|\n)BREAKING[ -]CHANGE:\s.+/m
 
-function parseConventionalCommit(message: string): ParsedCommit | null {
+export function parseConventionalCommit(message: string): ParsedCommit | null {
   const [header, ...bodyLines] = message.split('\n')
   if (header == null || header.trim().length === 0) {
     return null
@@ -29,7 +30,8 @@ function parseConventionalCommit(message: string): ParsedCommit | null {
   }
 
   const type = match.groups.type
-  if (type == null) {
+  const description = match.groups.description
+  if (type == null || description == null) {
     return null
   }
 
@@ -39,6 +41,7 @@ function parseConventionalCommit(message: string): ParsedCommit | null {
   return {
     type,
     scope: scope ?? null,
+    description,
     isBreakingHeader: breaking === '!',
     body: bodyLines.join('\n'),
   }

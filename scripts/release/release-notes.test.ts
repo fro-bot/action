@@ -7,6 +7,7 @@ import {
   escapeAnnotation,
   hasAppliedNarration,
   NARRATION_MARKER,
+  narrationPathScope,
   parseDispatchedRuns,
   resolveNarrationModel,
   selectDispatchedRun,
@@ -207,6 +208,29 @@ describe('validateTag', () => {
 
     // #then
     expect(result.ok).toBe(false)
+  })
+})
+
+describe('validateTag: plugin tags', () => {
+  it.each(['opencode-plugin-v0.3.20', 'opencode-plugin-v0.4.0-rc.1'])('accepts %s', tag => {
+    expect(validateTag(tag).ok).toBe(true)
+  })
+
+  it.each([
+    '0.3.20+opencode-plugin',
+    'v0.3.20-opencode-plugin',
+    'v0.3.20-opencode-plugin.1',
+    'v0.3.20+opencode-plugin',
+    '0.3.20-opencode-plugin',
+    'opencode-plugin-0.3.20',
+    'opencode-plugin-v0.3',
+    'xopencode-plugin-v0.3.20',
+  ])('rejects %s', tag => {
+    expect(validateTag(tag).ok).toBe(false)
+  })
+
+  it('still accepts an Action prerelease that does not name the plugin', () => {
+    expect(validateTag('v0.3.20-rc.1').ok).toBe(true)
   })
 })
 
@@ -713,6 +737,33 @@ describe('selectDispatchedRun', () => {
 
 describe('buildNarrationPrompt', () => {
   const opts = {tag: 'v2.23.0', repo: 'fro-bot/agent', correlationId: 'test-corr-id-123'}
+
+  it('carries a path scope for a plugin tag and not for an Action tag', () => {
+    // #given / #when
+    const plugin = buildNarrationPrompt({...opts, tag: 'opencode-plugin-v0.3.20'})
+    const action = buildNarrationPrompt(opts)
+
+    // #then
+    expect(plugin).toContain('## Path scope')
+    expect(plugin).toContain('ONLY changes under `packages/opencode-plugin/`')
+    expect(plugin).toContain('narrate only the part under `packages/opencode-plugin/`')
+    expect(plugin).toContain('opencode-plugin-v0.3.20')
+    expect(action).not.toContain('Path scope')
+    expect(action).not.toContain('packages/opencode-plugin')
+  })
+
+  it('honors an explicit path scope', () => {
+    // #given / #when
+    const prompt = buildNarrationPrompt({...opts, pathScope: 'packages/gateway/'})
+
+    // #then
+    expect(prompt).toContain('ONLY changes under `packages/gateway/`')
+  })
+
+  it('derives the scope from the tag', () => {
+    expect(narrationPathScope('opencode-plugin-v0.3.20')).toBe('packages/opencode-plugin/')
+    expect(narrationPathScope('v0.3.20')).toBeUndefined()
+  })
 
   it('starts with correlation= on the first line', () => {
     // #given / #when
