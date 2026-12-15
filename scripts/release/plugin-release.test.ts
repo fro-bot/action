@@ -732,6 +732,24 @@ describe('opencode-plugin-release workflow shape', () => {
     expect(job('publish').steps.some(step => (step.run ?? '').includes('scripts/release/'))).toBe(false)
   })
 
+  it('refuses a re-run of publish after the already-published branch and before the latest recheck and npm publish', () => {
+    // #given the publish step
+    const step = job('publish').steps.find(step => step.name === 'Publish to npm (trusted publishing)')
+    const script = step?.run ?? ''
+
+    // #then the attempt number arrives through env, never expanded into the script
+    expect(step?.env?.RUN_ATTEMPT).toBe('${{ github.run_attempt }}')
+    expect(script).not.toContain('github.run_attempt')
+    expect(script).toMatch(
+      /if \[ "\$\{RUN_ATTEMPT\}" -gt 1 \]; then[\s\S]*?::error::re-running publish is not supported[\s\S]*?exit 1/,
+    )
+    // #and an already-published version with the same build still exits 0 first, so that retry keeps working
+    const guard = script.indexOf('"${RUN_ATTEMPT}" -gt 1')
+    expect(script.indexOf('Already published')).toBeLessThan(guard)
+    expect(guard).toBeLessThan(script.indexOf('dist-tags.latest'))
+    expect(guard).toBeLessThan(script.indexOf('npm publish'))
+  })
+
   it('narrates a rerun whose release exists, unless the body is already narrated', () => {
     // #given
     const narrate = job('narrate')

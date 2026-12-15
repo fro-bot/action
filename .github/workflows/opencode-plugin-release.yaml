@@ -258,6 +258,7 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
           TARBALL: ${{ needs.verify.outputs.tarball }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           if npm view "@fro.bot/opencode-plugin@${VERSION}" version >/dev/null 2>&1; then
@@ -271,6 +272,12 @@ jobs:
             fi
             echo "Already published: @fro.bot/opencode-plugin@${VERSION} (same build); skipping"
             exit 0
+          fi
+
+          # A re-run reuses an earlier verify (and its checks), so it could ship stale code after another version went out.
+          if [ "${RUN_ATTEMPT}" -gt 1 ]; then
+            echo "::error::re-running publish is not supported (run attempt ${RUN_ATTEMPT}); dispatch the release again"
+            exit 1
           fi
 
           # Re-running only this job reuses verify's npm floor check. A newer stable version may have shipped since, and
