@@ -6,6 +6,7 @@ import type {ToolCallBefore} from './task-reuse-guard.js'
 import type {ObserverHost} from './tracing/record-observations.js'
 import process from 'node:process'
 import {logPluginLine} from './log.js'
+import {createPluginOrderCheck} from './plugin-order.js'
 import {createPluginSessionClient} from './session-client.js'
 import {createSessionTools} from './session-tools.js'
 import {createSubagentResumeGuard} from './task-reuse-guard.js'
@@ -31,6 +32,8 @@ export interface HostSurface {
     }
   }
   readonly event: ObserverHost['event']
+  /** `Plugin.Context.plugin`: the host's plugin list, read once per activation by the order check. */
+  readonly plugin?: {readonly list: () => Promise<unknown>} | undefined
 }
 
 /** Cleanup the host runs when the location shuts down. */
@@ -68,6 +71,7 @@ async function startTracing(
         ...(typeof host.app?.version === 'string' ? {opencodeVersion: host.app.version} : {}),
       },
     )
+    await registerOrderCheck(host, log)
     return async () => {
       try {
         await handle.stop()
@@ -78,6 +82,23 @@ async function startTracing(
   } catch (error) {
     log(`tracing could not start (${error instanceof Error ? error.name : 'unknown error'})`)
     return undefined
+  }
+}
+
+/**
+ * With tracing on, one more `context` hook that checks once per activation whether a user plugin is listed after this one (the
+ * recorder snapshots a request before such a plugin runs). It reads no event and never fails the plugin: a refused
+ * registration leaves the plugin as it was.
+ */
+async function registerOrderCheck(host: HostSurface, log: (line: string) => void): Promise<void> {
+  try {
+    const api = host.plugin
+    const check = createPluginOrderCheck({list: api === undefined ? undefined : async () => api.list(), log})
+    await host.session.hook('context', () => {
+      check()
+    })
+  } catch {
+    // No warning is lost that the plugin could act on.
   }
 }
 
