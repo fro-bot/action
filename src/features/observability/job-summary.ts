@@ -112,8 +112,8 @@ function cacheSaveResultRemediation(
     return undefined
   }
   if (typeof entry === 'string') {
-    // `s3-backup` is already on and the publish was withheld on purpose, so advising it would be wrong.
-    return storePublishWithheld === 'store-read-failed' ? entry.replace(S3_BACKUP_ADVICE, '') : entry
+    // A withheld publish exists only when the object store is enabled, so `s3-backup` is already on.
+    return storePublishWithheld === undefined ? entry : entry.replace(S3_BACKUP_ADVICE, '')
   }
 
   // Only the main-phase write is followed by an actual post-action retry -- this call

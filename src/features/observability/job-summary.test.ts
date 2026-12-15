@@ -593,6 +593,17 @@ describe('writeCacheSaveResultSummary', () => {
     expect(text).not.toContain('came from the Actions cache')
   })
 
+  it('gives no s3-backup advice when the post-action retry is rejected with the publish withheld', async () => {
+    // #given the post hook's cache-only retry is rejected; the store is enabled but the lease was released
+    // #when
+    await writeCacheSaveResultSummary(cacheRejectedResult, 'post-retry', logger, undefined, 'lease-released')
+
+    // #then the rejected write is reported, but not with advice to enable a backup that is already on
+    const text = vi.mocked(core.summary).addRaw.mock.calls.flat().join(' ')
+    expect(text).toContain('did not accept the write')
+    expect(text).not.toContain('s3-backup')
+  })
+
   it('does not mention s3-backup for a deliberate skip', async () => {
     // #given SKIP_CACHE
     // #when
