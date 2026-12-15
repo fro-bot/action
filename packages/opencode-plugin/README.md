@@ -103,3 +103,5 @@ bun run --filter @fro.bot/opencode-plugin build       # bundle to dist/
 ## Release
 
 Dispatch `.github/workflows/opencode-plugin-release.yaml` with the version to publish. It publishes with npm trusted publishing (OIDC). See [`BOOTSTRAP.md`](BOOTSTRAP.md) for the one-time setup.
+
+A real publish also creates a GitHub release tagged `opencode-plugin-v<version>`, on the commit that was built, with the packed tarball attached. Only stable `MAJOR.MINOR.PATCH` versions are accepted; a prerelease is rejected. The tag never starts with `v`, so the Action's release tooling ignores it, and the release is never marked latest. Its body is a changelog of the conventional commits under `packages/opencode-plugin/` since the previous `opencode-plugin-v*` tag (the first release starts after the commit that published 0.3.19). Fro Bot then adds a narrative summary through the same two-phase flow as the Action's releases, scoped to the plugin's directory; it is skipped when the `RELEASE_NOTES_MODEL` repository variable is unset. The dispatched `version` must be greater than the highest existing plugin tag. Nothing is committed: there is no `CHANGELOG.md`.

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version to publish (for example 0.1.0 or 0.2.0-rc.1)
+        description: Version to publish, stable MAJOR.MINOR.PATCH only (for example 0.3.20; prereleases are rejected)
         required: true
         type: string
       dry_run:
@@ -13,8 +13,10 @@ on:
         type: boolean
         default: false
 
+# One group for every ref: the version check, the tag and the npm publish are repo-wide, so two releases dispatched from
+# different refs must not run at once.
 concurrency:
-  group: opencode-plugin-release-${{ github.ref }}
+  group: opencode-plugin-release
   cancel-in-progress: false
 
 permissions:
@@ -32,12 +34,20 @@ jobs:
       version: ${{ steps.params.outputs.version }}
       dry_run: ${{ steps.params.outputs.dry_run }}
       tarball: ${{ steps.pack.outputs.tarball }}
+      sha: ${{ steps.sha.outputs.sha }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # Full history and tags: the version check reads the plugin tags and the changelog reads git log.
+          fetch-depth: 0
           persist-credentials: false
+
+      # The release tag is created on exactly the commit that was built and published, not on whatever the ref moves to.
+      - name: Record the built commit
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
 
       - name: Resolve version
         id: params
@@ -47,8 +57,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "::error::'${VERSION}' is not a plain semver version"
+          # Stable versions only: the plugin publishes no prereleases. Leading zeros are rejected by check-version below.
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::'${VERSION}' is not a stable MAJOR.MINOR.PATCH version (prereleases are not supported)"
             exit 1
           fi
 
@@ -57,6 +68,25 @@ jobs:
 
       - name: Setup Node.js and Bun
         uses: ./.github/actions/setup
+
+      # Greater than the last plugin tag, or equal to it with the tag already on this commit (a rerun that can finish).
+      - name: Check the version is newer than the last plugin release
+        env:
+          VERSION: ${{ steps.params.outputs.version }}
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: node --experimental-strip-types --experimental-transform-types scripts/release/plugin-release.ts check-version "${VERSION}" "${SHA}"
+
+      # Read from npm here, not in publish: verify may run repo code, publish holds id-token and must not.
+      - name: Check the version is above every version on npm
+        env:
+          VERSION: ${{ steps.params.outputs.version }}
+        run: node --experimental-strip-types --experimental-transform-types scripts/release/plugin-release.ts check-npm "${VERSION}"
+
+      - name: Check the previous release is an ancestor of this commit
+        env:
+          VERSION: ${{ steps.params.outputs.version }}
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: node --experimental-strip-types --experimental-transform-types scripts/release/plugin-release.ts check-ancestor "${VERSION}" "${SHA}"
 
       - name: Lint, type-check and test
         run: |
@@ -174,6 +204,17 @@ jobs:
             || { echo "::error::the tarball is missing THIRD_PARTY_NOTICES.md"; exit 1; }
           echo "tarball=${TARBALL}" >> "${GITHUB_OUTPUT}"
 
+      # Built here, where repository code already runs, so the github-release job only handles the artifact.
+      - name: Generate release notes
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ steps.params.outputs.version }}
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types --experimental-transform-types scripts/release/plugin-release.ts changelog "${VERSION}" "${SHA}" dist-tarball/release-notes.md
+          cat dist-tarball/release-notes.md
+
       - name: Upload tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -217,17 +258,139 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
           TARBALL: ${{ needs.verify.outputs.tarball }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           if npm view "@fro.bot/opencode-plugin@${VERSION}" version >/dev/null 2>&1; then
-            echo "Already published: @fro.bot/opencode-plugin@${VERSION}; skipping"
+            # The release below attaches this tarball and tags this commit. They must describe what npm serves, so an
+            # existing version published from a different build stops here instead of getting a mismatched release.
+            PUBLISHED="$(npm view "@fro.bot/opencode-plugin@${VERSION}" dist.shasum)"
+            PACKED="$(sha1sum "./dist-tarball/${TARBALL}" | cut -d' ' -f1)"
+            if [ "${PUBLISHED}" != "${PACKED}" ]; then
+              echo "::error::@fro.bot/opencode-plugin@${VERSION} is already on npm with shasum ${PUBLISHED}, but this build packed ${PACKED}. A GitHub release for it would attach a different build; publish a new version instead."
+              exit 1
+            fi
+            echo "Already published: @fro.bot/opencode-plugin@${VERSION} (same build); skipping"
             exit 0
           fi
 
-          case "${VERSION}" in
-            *-*) DIST_TAG="next" ;;
-            *) DIST_TAG="latest" ;;
-          esac
+          # A re-run reuses an earlier verify (and its checks), so it could ship stale code after another version went out.
+          if [ "${RUN_ATTEMPT}" -gt 1 ]; then
+            echo "::error::re-running publish is not supported (run attempt ${RUN_ATTEMPT}); dispatch the release again"
+            exit 1
+          fi
 
-          echo "Publishing @fro.bot/opencode-plugin@${VERSION} (dist-tag ${DIST_TAG})..."
-          npm publish "./dist-tarball/${TARBALL}" --tag "${DIST_TAG}"
+          # Re-running only this job reuses verify's npm floor check. A newer stable version may have shipped since, and
+          # publishing an older one would move `latest` backwards. Plain bash: this job holds id-token and runs no repo code.
+          # Fails closed: an unreadable or empty latest stops the job. The package already has a latest, so empty is an error.
+          LATEST="$(npm view @fro.bot/opencode-plugin dist-tags.latest 2>/dev/null)" || LATEST=""
+          if [ -z "${LATEST}" ]; then
+            echo "::error::could not read the latest dist-tag of @fro.bot/opencode-plugin from npm; not publishing ${VERSION}"
+            exit 1
+          fi
+          if [ "${LATEST}" != "${VERSION}" ] && [ "$(printf '%s\n%s\n' "${LATEST}" "${VERSION}" | sort -V | tail -1)" != "${VERSION}" ]; then
+            echo "::error::npm latest is ${LATEST}, which is newer than ${VERSION}; publishing ${VERSION} would move latest backwards"
+            exit 1
+          fi
+
+          echo "Publishing @fro.bot/opencode-plugin@${VERSION} (dist-tag latest)..."
+          npm publish "./dist-tarball/${TARBALL}" --tag latest
+
+  # contents: write goes here only, on a job that runs none of the repository's code. It tags the commit verify built
+  # and attaches the tarball verify packed. --latest=false: the plugin must never take GitHub's "latest" pointer from the
+  # Action. The tag never starts with `v`, so semantic-release and the `v*` tag filters ignore it.
+  github-release:
+    name: github-release (tag, notes, tarball)
+    needs: [verify, publish]
+    # publish is skipped on a dry run, so this runs only after a real publish (or an already-published version).
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download tarball and release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: opencode-plugin-tarball
+          path: dist-tarball
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARBALL: ${{ needs.verify.outputs.tarball }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          set -euo pipefail
+          TAG="opencode-plugin-v${VERSION}"
+
+          # Only a published release counts as done. gh creates a draft, uploads, then publishes, so a cancelled run can
+          # leave a draft behind; it needs a person, not silent resume logic.
+          if IS_DRAFT="$(gh release view "${TAG}" --repo "${REPO}" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "${IS_DRAFT}" = "true" ]; then
+              echo "::error::release ${TAG} is still a draft from an interrupted run: delete the draft and re-run"
+              exit 1
+            fi
+            echo "Already released: ${TAG}; skipping"
+            exit 0
+          fi
+
+          gh release create "${TAG}" "dist-tarball/${TARBALL}" \
+            --repo "${REPO}" \
+            --target "${SHA}" \
+            --latest=false \
+            --title "@fro.bot/opencode-plugin ${VERSION}" \
+            --notes-file dist-tarball/release-notes.md
+
+  # Narrates the release through the same two-phase flow the Action's releases use: dispatch fro-bot.yaml, whose
+  # generate job is read-only and whose apply job edits the release with FRO_BOT_PAT. FRO_BOT_PAT reaches this job only.
+  # Fail-soft like the Action's dispatch: a skipped or failed narration leaves the changelog body; only an auth failure
+  # fails the job. Runs for a release created in this run or already present, so a rerun after a failed narration
+  # retries it; a body that already carries the narration is skipped, so a rerun never narrates twice.
+  narrate:
+    name: narrate (release notes)
+    needs: [verify, github-release]
+    if: ${{ !cancelled() && needs.github-release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Checkout the released commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+
+      - name: Check whether the release is already narrated
+        id: narrated
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          if node --experimental-strip-types --experimental-transform-types scripts/release/plugin-release.ts narration-applied "opencode-plugin-v${VERSION}"; then
+            echo "applied=true" >> "${GITHUB_OUTPUT}"
+            echo "Already narrated; skipping"
+          else
+            echo "applied=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Dispatch release-notes narration
+        if: ${{ steps.narrated.outputs.applied != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES_DISPATCH_TOKEN: ${{ secrets.FRO_BOT_PAT }}
+          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: node --experimental-strip-types --experimental-transform-types scripts/release/dispatch-release-notes.ts "opencode-plugin-v${VERSION}"

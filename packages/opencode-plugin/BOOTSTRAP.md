@@ -56,6 +56,6 @@ Dispatch the workflow with a version and `dry_run=false`:
 gh workflow run opencode-plugin-release.yaml --repo fro-bot/agent --field version=<version> --field dry_run=false
 ```
 
-A version with a prerelease suffix is published under the `next` dist-tag and never moves `latest`.
+Only stable `MAJOR.MINOR.PATCH` versions are accepted; the workflow rejects a prerelease, and every publish uses the `latest` dist-tag.
 
 After the first real publish, pin that exact version in `packages/runtime/src/shared/constants.ts` (next to `DEFAULT_SYSTEMATIC_VERSION`) so the surfaces install it.
