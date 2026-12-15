@@ -8,10 +8,12 @@ import {parse} from 'yaml'
 
 import {
   buildChangelog,
+  checkNpmFloor,
   checkVersionIsNewer,
   compareVersions,
   generateChangelog,
   highestPluginTag,
+  parsePublishedVersions,
   PLUGIN_BOOTSTRAP_SHA,
   previousPluginTag,
   verifyAncestry,
@@ -145,6 +147,88 @@ describe('checkVersionIsNewer', () => {
     it('still fails a lower version at the same commit', () => {
       expect(checkVersionIsNewer('0.3.19', tags, built('built')).ok).toBe(false)
     })
+  })
+})
+
+describe('strict SemVer', () => {
+  const tags = ['opencode-plugin-v0.3.19']
+
+  it.each([
+    '0.3.20-rc..1',
+    '0.3.20-',
+    '0.3.20-rc.',
+    '00.3.20',
+    '0.03.20',
+    '0.3.020',
+    '0.3.20-01',
+    '0.3',
+    '0.3.20+build',
+  ])('rejects %s before any tag comparison', version => {
+    expect(checkVersionIsNewer(version, tags).ok).toBe(false)
+    expect(checkVersionIsNewer(version, []).ok).toBe(false)
+    expect(checkNpmFloor(version, []).ok).toBe(false)
+  })
+
+  it.each(['0.3.20-rc.1', '0.3.20-0', '0.3.20-x-y.1a', '10.0.0'])('accepts %s', version => {
+    expect(checkVersionIsNewer(version, tags)).toEqual({ok: true})
+  })
+
+  it('ignores tags whose version is not strict SemVer', () => {
+    expect(
+      highestPluginTag(['opencode-plugin-v00.9.9', 'opencode-plugin-v0.9.9-rc..1', 'opencode-plugin-v0.3.1']),
+    ).toBe('opencode-plugin-v0.3.1')
+  })
+
+  it('retries only against the exact tag name for the version', () => {
+    // #given a tag at the built commit whose name is a different spelling of the same rank
+    const built = {sha: 'built', tagSha: () => 'built'}
+
+    // #then only opencode-plugin-v<version> itself counts as the same release
+    expect(checkVersionIsNewer('0.3.20', ['opencode-plugin-v0.3.20'], built)).toEqual({ok: true})
+    expect(checkVersionIsNewer('0.3.20', ['opencode-plugin-v0.3.21'], built).ok).toBe(false)
+    expect(checkVersionIsNewer('0.3.20-0', ['opencode-plugin-v0.3.20'], built).ok).toBe(false)
+  })
+})
+
+describe('checkNpmFloor', () => {
+  it('fails a version lower than the highest published one', () => {
+    expect(checkNpmFloor('0.3.18', ['0.3.17', '0.3.20'])).toEqual({
+      ok: false,
+      error: '0.3.18 is not greater than the highest version on npm (0.3.20)',
+    })
+  })
+
+  it('compares by SemVer precedence, not string order', () => {
+    expect(checkNpmFloor('0.3.9', ['0.3.10']).ok).toBe(false)
+    expect(checkNpmFloor('0.3.20-rc.1', ['0.3.20']).ok).toBe(false)
+  })
+
+  it('passes an already-published version so the shasum-verified retry path runs', () => {
+    expect(checkNpmFloor('0.3.19', ['0.3.19', '0.3.20'])).toEqual({ok: true})
+  })
+
+  it('passes a higher version', () => {
+    expect(checkNpmFloor('0.3.21', ['0.3.19', '0.3.20'])).toEqual({ok: true})
+  })
+
+  it('passes when nothing is published', () => {
+    expect(checkNpmFloor('0.0.1', [])).toEqual({ok: true})
+  })
+
+  it('fails closed when the lookup failed', () => {
+    expect(checkNpmFloor('0.3.21', null).ok).toBe(false)
+  })
+})
+
+describe('parsePublishedVersions', () => {
+  it('reads a list, a single version and a missing package', () => {
+    expect(parsePublishedVersions('["0.3.18","0.3.19"]')).toEqual(['0.3.18', '0.3.19'])
+    expect(parsePublishedVersions('"0.0.1"')).toEqual(['0.0.1'])
+    expect(parsePublishedVersions('{"error":{"code":"E404","summary":"Not found"}}')).toEqual([])
+  })
+
+  it.each(['', 'not json', '{"error":{"code":"E401"}}', '[1,2]', 'null', '{}'])('returns null for %j', output => {
+    expect(parsePublishedVersions(output)).toBeNull()
   })
 })
 
@@ -510,8 +594,46 @@ describe('opencode-plugin-release workflow shape', () => {
     expect(script).toContain('opencode-plugin-v${VERSION}')
     expect(script).toContain('--latest=false')
     expect(script).toContain('--target "${SHA}"')
-    expect(script).not.toContain('--prerelease')
+
     expect(script).toContain('gh release view')
+  })
+
+  it('marks a prerelease version as a GitHub prerelease and never as latest', () => {
+    // #given
+    const script = job('github-release')
+      .steps.map(step => step.run ?? '')
+      .join('\n')
+
+    // #then
+    expect(script).toMatch(/case "\$\{VERSION\}" in \*-\*\) PRERELEASE=\(--prerelease\)/)
+    expect(script).toContain('"${PRERELEASE[@]}"')
+    expect(script).toContain('--latest=false')
+  })
+
+  it('fails on a draft left by an interrupted run instead of treating it as released', () => {
+    // #given
+    const script = job('github-release')
+      .steps.map(step => step.run ?? '')
+      .join('\n')
+
+    // #then
+    expect(script).toContain('--json isDraft')
+    expect(script).toMatch(/if \[ "\$\{IS_DRAFT\}" = "true" \]; then[\s\S]*?still a draft[\s\S]*?exit 1/)
+    // the "already released" skip comes after the draft check
+    expect(script.indexOf('still a draft')).toBeLessThan(script.indexOf('Already released'))
+  })
+
+  it('checks the npm floor in verify, which holds no id-token', () => {
+    // #given
+    const verify = job('verify')
+    const names = verify.steps.map(step => step.name ?? '')
+
+    // #then
+    expect(verify.steps.find(step => step.name === 'Check the version is above every version on npm')?.run).toContain(
+      'check-npm "${VERSION}"',
+    )
+    expect(names.indexOf('Check the version is above every version on npm')).toBeLessThan(names.indexOf('Pack'))
+    expect(job('verify').permissions).toEqual({contents: 'read'})
   })
 
   it('hands the PAT and model to the narration dispatch, and to nothing else', () => {

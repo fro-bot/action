@@ -75,6 +75,12 @@ jobs:
           SHA: ${{ steps.sha.outputs.sha }}
         run: node --experimental-strip-types --experimental-transform-types scripts/release/plugin-release.ts check-version "${VERSION}" "${SHA}"
 
+      # Read from npm here, not in publish: verify may run repo code, publish holds id-token and must not.
+      - name: Check the version is above every version on npm
+        env:
+          VERSION: ${{ steps.params.outputs.version }}
+        run: node --experimental-strip-types --experimental-transform-types scripts/release/plugin-release.ts check-npm "${VERSION}"
+
       - name: Check the previous release is an ancestor of this commit
         env:
           VERSION: ${{ steps.params.outputs.version }}
@@ -305,15 +311,25 @@ jobs:
           set -euo pipefail
           TAG="opencode-plugin-v${VERSION}"
 
-          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+          # Only a published release counts as done. gh creates a draft, uploads, then publishes, so a cancelled run can
+          # leave a draft behind; it needs a person, not silent resume logic.
+          if IS_DRAFT="$(gh release view "${TAG}" --repo "${REPO}" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "${IS_DRAFT}" = "true" ]; then
+              echo "::error::release ${TAG} is still a draft from an interrupted run: publish or delete it, then re-run"
+              exit 1
+            fi
             echo "Already released: ${TAG}; skipping"
             exit 0
           fi
+
+          PRERELEASE=()
+          case "${VERSION}" in *-*) PRERELEASE=(--prerelease) ;; esac
 
           gh release create "${TAG}" "dist-tarball/${TARBALL}" \
             --repo "${REPO}" \
             --target "${SHA}" \
             --latest=false \
+            "${PRERELEASE[@]}" \
             --title "@fro.bot/opencode-plugin ${VERSION}" \
             --notes-file dist-tarball/release-notes.md
 

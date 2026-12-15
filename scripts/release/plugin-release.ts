@@ -3,6 +3,7 @@
 // Release helpers for @fro.bot/opencode-plugin, run by opencode-plugin-release.yaml:
 //   check-version <version> <sha>            fail unless <version> is greater than every opencode-plugin-v* tag, or equal to
 //                                            one whose tag already points at <sha> (a rerun of the same release)
+//   check-npm <version>                      fail unless <version> is greater than every version on npm (or already there)
 //   check-ancestor <version> <sha>           fail unless the previous plugin release's commit is an ancestor of <sha>
 //   changelog <version> <sha> <out-file>     write the release body: conventional commits under the plugin path
 //   narration-applied <tag>                  exit 0 when the release body already carries the narration
@@ -24,8 +25,6 @@ import {hasAppliedNarration, PLUGIN_PATH_SCOPE, PLUGIN_TAG_PREFIX} from './relea
 // opencode-plugin-v* tag exists.
 export const PLUGIN_BOOTSTRAP_SHA = '81eebcbc576eaf2739d9d0b0874c514793c62768'
 
-const PLUGIN_TAG_PATTERN = new RegExp(String.raw`^${PLUGIN_TAG_PREFIX}(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$`)
-
 // ---------------------------------------------------------------------------
 // Versions
 // ---------------------------------------------------------------------------
@@ -35,8 +34,12 @@ interface Semver {
   readonly prerelease: readonly string[]
 }
 
+// SemVer 2.0.0 without build metadata: no leading zeros, no empty prerelease identifier.
+const SEMVER_PATTERN =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-z-][0-9a-z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-z-][0-9a-z-]*))*))?$/i
+
 function parseSemver(version: string): Semver | null {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([a-z0-9.-]+))?$/i.exec(version)
+  const match = SEMVER_PATTERN.exec(version)
   if (match == null) return null
   return {
     core: [Number(match[1]), Number(match[2]), Number(match[3])],
@@ -75,11 +78,17 @@ export function compareVersions(a: string, b: string): number | null {
   return Math.sign(left.prerelease.length - right.prerelease.length)
 }
 
+/** The version in an `opencode-plugin-v<semver>` tag name, or undefined for any other tag. */
+function pluginTagVersion(tag: string): string | undefined {
+  const version = tag.startsWith(PLUGIN_TAG_PREFIX) ? tag.slice(PLUGIN_TAG_PREFIX.length) : ''
+  return parseSemver(version) === null ? undefined : version
+}
+
 /** The highest `opencode-plugin-v<semver>` tag in `tags`, or null when there is none. Other tags are ignored. */
 export function highestPluginTag(tags: readonly string[]): string | null {
   let highest: {readonly tag: string; readonly version: string} | null = null
   for (const tag of tags) {
-    const version = PLUGIN_TAG_PATTERN.exec(tag)?.[1]
+    const version = pluginTagVersion(tag)
     if (version === undefined) continue
     if (highest === null || (compareVersions(version, highest.version) ?? 0) > 0) {
       highest = {tag, version}
@@ -112,7 +121,9 @@ export function checkVersionIsNewer(version: string, tags: readonly string[], bu
   const highestVersion = highest.slice(PLUGIN_TAG_PREFIX.length)
   const order = compareVersions(version, highestVersion) ?? 0
   if (order > 0) return {ok: true}
-  if (order === 0 && built !== undefined && built.tagSha(highest) === built.sha) return {ok: true}
+  // The retry needs the exact tag name for this version, not just an equal-ranking one.
+  const exact = `${PLUGIN_TAG_PREFIX}${version}`
+  if (order === 0 && built !== undefined && highest === exact && built.tagSha(exact) === built.sha) return {ok: true}
   return {ok: false, error: `${version} is not greater than the latest plugin release (${highest})`}
 }
 
@@ -120,10 +131,42 @@ export function checkVersionIsNewer(version: string, tags: readonly string[], bu
 export function previousPluginTag(tags: readonly string[], version: string): string | null {
   return highestPluginTag(
     tags.filter(tag => {
-      const tagVersion = PLUGIN_TAG_PATTERN.exec(tag)?.[1]
+      const tagVersion = pluginTagVersion(tag)
       return tagVersion !== undefined && (compareVersions(tagVersion, version) ?? 0) < 0
     }),
   )
+}
+
+/** The `npm view <pkg> versions --json` output as a list; [] when the package does not exist (E404), else null. */
+export function parsePublishedVersions(output: string): readonly string[] | null {
+  try {
+    const parsed: unknown = JSON.parse(output)
+    if (typeof parsed === 'string') return [parsed]
+    if (Array.isArray(parsed) && parsed.every(item => typeof item === 'string')) return parsed
+    return (parsed as {error?: {code?: unknown}} | null)?.error?.code === 'E404' ? [] : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The version must be greater than every version on npm, so a lower unused version can never publish as `latest` after
+ * a higher one got through without its tag. A version that is already published passes: the publish job then verifies
+ * the shasum and skips. `published` null (the lookup failed or was unreadable) fails closed.
+ */
+export function checkNpmFloor(version: string, published: readonly string[] | null): VersionCheckResult {
+  if (parseSemver(version) === null) return {ok: false, error: `'${version}' is not a plain semver version`}
+  if (published === null) return {ok: false, error: 'could not read the published versions from npm'}
+  if (published.includes(version)) return {ok: true}
+  const highest = published.reduce<string | null>(
+    (best, candidate) =>
+      parseSemver(candidate) !== null && (best === null || (compareVersions(candidate, best) ?? 0) > 0)
+        ? candidate
+        : best,
+    null,
+  )
+  if (highest === null || (compareVersions(version, highest) ?? 0) > 0) return {ok: true}
+  return {ok: false, error: `${version} is not greater than the highest version on npm (${highest})`}
 }
 
 // ---------------------------------------------------------------------------
@@ -284,6 +327,18 @@ function main(): void {
     return
   }
 
+  if (command === 'check-npm' && first !== undefined) {
+    let output = ''
+    try {
+      output = execFileSync('npm', ['view', '@fro.bot/opencode-plugin', 'versions', '--json'], {encoding: 'utf8'})
+    } catch (error) {
+      output = (error as {stdout?: string}).stdout ?? '' // a missing package prints its E404 JSON on stdout
+    }
+    const result = checkNpmFloor(first, parsePublishedVersions(output))
+    if (!result.ok) fail(result.error)
+    return
+  }
+
   if (command === 'check-ancestor' && first !== undefined && second !== undefined) {
     const result = verifyAncestry({version: first, sha: second})
     if (!result.ok) fail(result.error)
@@ -302,7 +357,7 @@ function main(): void {
   }
 
   fail(
-    'usage: plugin-release.ts check-version <version> <sha> | check-ancestor <version> <sha> | ' +
+    'usage: plugin-release.ts check-version <version> <sha> | check-npm <version> | check-ancestor <version> <sha> | ' +
       'changelog <version> <sha> <out-file> | narration-applied <tag>',
   )
 }
