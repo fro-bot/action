@@ -245,7 +245,7 @@ describe('content sync', () => {
 
     const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
-    expect(result).toEqual({downloaded: 3, failed: 0, mainDbRestored: true})
+    expect(result).toEqual({downloaded: 3, failed: 0, mainDbRestored: true, mainDbFailed: false})
     expect(list).toHaveBeenCalledWith('fro-bot-state/github/owner/repo/sessions-v2/')
     expect(download).toHaveBeenCalledTimes(3)
     const currentDbDir = path.dirname(storagePath)
@@ -264,7 +264,7 @@ describe('content sync', () => {
 
     const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, logger)
 
-    expect(result).toEqual({downloaded: 0, failed: 1, mainDbRestored: false})
+    expect(result).toEqual({downloaded: 0, failed: 1, mainDbRestored: false, mainDbFailed: false})
     expect(download).not.toHaveBeenCalled()
     expect(logger.warning).toHaveBeenCalledWith('Rejected object store session key during download', expect.any(Object))
   })
@@ -274,7 +274,45 @@ describe('content sync', () => {
 
     const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
-    expect(result).toEqual({downloaded: 0, failed: 0, mainDbRestored: false})
+    expect(result).toEqual({downloaded: 0, failed: 0, mainDbRestored: false, mainDbFailed: false})
+  })
+
+  it('reports the main database failed when the listing errors', async () => {
+    const adapter = createAdapter({list: async () => err(new Error('SlowDown'))})
+
+    const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
+
+    expect(result).toEqual({downloaded: 0, failed: 1, mainDbRestored: false, mainDbFailed: true})
+  })
+
+  it('reports the main database failed when the canonical download fails, even if a nested copy downloads', async () => {
+    const prefix = 'fro-bot-state/github/owner/repo/sessions-v2/'
+    const download = vi.fn<ObjectStoreAdapter['download']>(async (key: string, localPath: string) => {
+      if (key === `${prefix}opencode.db`) return err(new Error('Throttled'))
+      await fs.mkdir(path.dirname(localPath), {recursive: true})
+      await fs.writeFile(localPath, key)
+      return ok(undefined)
+    })
+    const adapter = createAdapter({
+      list: async () => ok([`${prefix}archive/opencode.db`, `${prefix}opencode.db`]),
+      download,
+    })
+
+    const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
+
+    expect(result).toEqual({downloaded: 1, failed: 1, mainDbRestored: false, mainDbFailed: true})
+  })
+
+  it('does not count a sidecar download failure against the main database', async () => {
+    const prefix = 'fro-bot-state/github/owner/repo/sessions-v2/'
+    const adapter = createAdapter({
+      list: async () => ok([`${prefix}opencode.db-wal`]),
+      download: async () => err(new Error('Throttled')),
+    })
+
+    const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
+
+    expect(result).toEqual({downloaded: 0, failed: 1, mainDbRestored: false, mainDbFailed: false})
   })
 })
 
@@ -357,7 +395,7 @@ describe('content sync, sessions-v2 store', () => {
     )
 
     // #then the V2 prefix is listed and the database lands beside the storage directory
-    expect(result).toEqual({downloaded: 1, failed: 0, mainDbRestored: true})
+    expect(result).toEqual({downloaded: 1, failed: 0, mainDbRestored: true, mainDbFailed: false})
     expect(store.list).toHaveBeenCalledWith(v2Prefix)
     await expect(fs.readFile(path.join(dbDir, 'opencode.db'), 'utf8')).resolves.toBe('v2-db')
   })
@@ -375,7 +413,7 @@ describe('content sync, sessions-v2 store', () => {
       createLogger(),
     )
 
-    expect(result).toEqual({downloaded: 0, failed: 0, mainDbRestored: false})
+    expect(result).toEqual({downloaded: 0, failed: 0, mainDbRestored: false, mainDbFailed: false})
     expect(store.download).not.toHaveBeenCalled()
   })
 
@@ -397,7 +435,7 @@ describe('content sync, sessions-v2 store', () => {
     )
 
     // #then only the V2 prefix is touched, because 'sessions/' never prefixes 'sessions-v2/'
-    expect(result).toEqual({downloaded: 1, failed: 0, mainDbRestored: true})
+    expect(result).toEqual({downloaded: 1, failed: 0, mainDbRestored: true, mainDbFailed: false})
     expect(store.download.mock.calls.map(([key]) => key)).toEqual([`${v2Prefix}opencode.db`])
     expect(store.list.mock.calls.map(([prefix]) => prefix)).toEqual([v2Prefix])
     await expect(fs.readFile(path.join(dbDir, 'opencode.db'), 'utf8')).resolves.toBe('v2-db')

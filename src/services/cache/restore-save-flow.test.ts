@@ -82,6 +82,8 @@ function createInMemoryStoreAdapter(options?: {
   readonly uploadError?: Error
   readonly listError?: Error
   readonly downloadError?: Error
+  /** Downloads of these keys fail; every other key downloads normally. */
+  readonly failDownloadKeys?: ReadonlySet<string>
 }): {
   adapter: ObjectStoreAdapter
   objects: Map<string, Buffer>
@@ -104,6 +106,10 @@ function createInMemoryStoreAdapter(options?: {
   const download = vi.fn<ObjectStoreAdapter['download']>(async (key, localPath) => {
     if (options?.downloadError != null) {
       return err(options.downloadError)
+    }
+
+    if (options?.failDownloadKeys?.has(key) === true) {
+      return err(new Error(`Download failed for key: ${key}`))
     }
 
     const contents = objects.get(key)
@@ -1131,6 +1137,47 @@ describe('a failed object-store read is not a confirmed-empty store', () => {
     expect(
       warning.mock.calls.filter(call => String(call[0]).includes('Object store session publish withheld')),
     ).toHaveLength(1)
+  })
+
+  it('withholds the S3 publish when the canonical download fails but a nested copy downloads', async () => {
+    // #given the canonical key holds the newer generation, a nested copy also exists, and only the canonical download fails
+    const nestedKey = 'fro-bot-state/github/owner/repo/sessions-v2/archive/opencode.db'
+    const store = createInMemoryStoreAdapter({
+      initialObjects: new Map([
+        [dbKey, Buffer.from('NEWER-generation-5')],
+        [nestedKey, Buffer.from('nested-copy')],
+      ]),
+      failDownloadKeys: new Set([dbKey]),
+    })
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult} = await restoreThenSave({store, cache})
+
+    // #then the nested copy does not count as the database, and the newer object is untouched
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'failed'})
+    expect(await fs.readFile(dbPath, 'utf8')).toBe('OLDER-generation-2')
+    expect(store.upload).not.toHaveBeenCalled()
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('NEWER-generation-5')
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: false})
+  })
+
+  it('still publishes when the listing holds only a sidecar whose download fails', async () => {
+    // #given a listing with a stale write-ahead log and no main database, and that download fails
+    const walKey = 'fro-bot-state/github/owner/repo/sessions-v2/opencode.db-wal'
+    const store = createInMemoryStoreAdapter({
+      initialObjects: new Map([[walKey, Buffer.from('stale-wal')]]),
+      failDownloadKeys: new Set([walKey]),
+    })
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult} = await restoreThenSave({store, cache})
+
+    // #then there is no main database in the store, so this is empty and the run seeds it
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'empty'})
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OLDER-generation-2')
   })
 
   it('still publishes after a confirmed-empty store, so a first run seeds S3', async () => {

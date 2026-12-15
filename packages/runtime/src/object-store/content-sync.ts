@@ -102,6 +102,19 @@ export async function syncSessionsToStore(
   return {uploaded, failed}
 }
 
+/**
+ * What a restore from the store found. `mainDbRestored` and `mainDbFailed` speak only about the canonical session
+ * database key (`<prefix>opencode.db`), the one local path OpenCode opens: a sidecar or a nested copy that downloads or
+ * fails changes `downloaded` and `failed`, never these two. Neither is set for a listing that succeeded without that key.
+ * `mainDbFailed` is set when the listing errored, or the canonical key was rejected or failed to download.
+ */
+export interface SessionsFromStoreResult {
+  readonly downloaded: number
+  readonly failed: number
+  readonly mainDbRestored: boolean
+  readonly mainDbFailed: boolean
+}
+
 export async function syncSessionsFromStore(
   adapter: ObjectStoreAdapter,
   config: ObjectStoreConfig,
@@ -109,11 +122,11 @@ export async function syncSessionsFromStore(
   repo: string,
   sessionStoragePath: string,
   logger: Logger,
-): Promise<{downloaded: number; failed: number; mainDbRestored: boolean}> {
+): Promise<SessionsFromStoreResult> {
   const prefix = buildSessionsPrefix(config, identity, repo)
   if (prefix == null) {
     logger.warning('Failed to build object store sessions prefix for download', {identity, repo})
-    return {downloaded: 0, failed: 0, mainDbRestored: false}
+    return {downloaded: 0, failed: 0, mainDbRestored: false, mainDbFailed: false}
   }
 
   const listedKeys = await adapter.list(prefix)
@@ -122,18 +135,19 @@ export async function syncSessionsFromStore(
       prefix,
       error: toErrorMessage(listedKeys.error),
     })
-    return {downloaded: 0, failed: 1, mainDbRestored: false}
+    return {downloaded: 0, failed: 1, mainDbRestored: false, mainDbFailed: true}
   }
 
   if (listedKeys.data.length === 0) {
-    return {downloaded: 0, failed: 0, mainDbRestored: false}
+    return {downloaded: 0, failed: 0, mainDbRestored: false, mainDbFailed: false}
   }
 
   const dbDirectory = getSessionDbDirectory(sessionStoragePath)
   let downloaded = 0
   let failed = 0
   let mainDbRestored = false
-  const mainDbFilename = DB_V2_MAIN_BASENAME
+  let mainDbFailed = false
+  const canonicalMainDbKey = `${prefix}${DB_V2_MAIN_BASENAME}`
 
   for (const key of listedKeys.data) {
     const relativePath = key.startsWith(prefix) ? key.slice(prefix.length) : key
@@ -141,6 +155,7 @@ export async function syncSessionsFromStore(
 
     if (localPathResult.success === false) {
       failed++
+      if (key === canonicalMainDbKey) mainDbFailed = true
       logger.warning('Rejected object store session key during download', {
         key,
         error: toErrorMessage(localPathResult.error),
@@ -152,13 +167,14 @@ export async function syncSessionsFromStore(
     const downloadResult = await adapter.download(key, localPathResult.data)
     if (downloadResult.success) {
       downloaded++
-      if (path.basename(localPathResult.data) === mainDbFilename) {
+      if (key === canonicalMainDbKey) {
         mainDbRestored = true
       }
       continue
     }
 
     failed++
+    if (key === canonicalMainDbKey) mainDbFailed = true
     logger.warning('Failed to download session database file from object store', {
       key,
       localPath: localPathResult.data,
@@ -166,7 +182,7 @@ export async function syncSessionsFromStore(
     })
   }
 
-  return {downloaded, failed, mainDbRestored}
+  return {downloaded, failed, mainDbRestored, mainDbFailed}
 }
 
 export async function syncArtifactsToStore(

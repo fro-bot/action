@@ -228,9 +228,10 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
       }
     }
 
-    // `failed` counts a listing error, a main-database download error and a rejected key. Without a restored main
-    // database none of them is a confirmed-empty listing.
-    if (syncResult.failed > 0) {
+    // Only the canonical database key decides this: a listing error or a failed canonical download leaves what the store
+    // holds unknown. A sidecar or nested copy that fails says nothing about the database OpenCode opens, so a listing
+    // without the canonical key stays `empty` and the run may seed the store.
+    if (syncResult.mainDbFailed) {
       objectStoreRead = 'failed'
     }
 
