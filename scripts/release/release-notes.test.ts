@@ -212,7 +212,7 @@ describe('validateTag', () => {
 })
 
 describe('validateTag: plugin tags', () => {
-  it.each(['opencode-plugin-v0.3.20', 'opencode-plugin-v0.4.0-rc.1'])('accepts %s', tag => {
+  it.each(['opencode-plugin-v0.3.20'])('accepts %s', tag => {
     expect(validateTag(tag).ok).toBe(true)
   })
 
@@ -224,6 +224,7 @@ describe('validateTag: plugin tags', () => {
     '0.3.20-opencode-plugin',
     'opencode-plugin-0.3.20',
     'opencode-plugin-v0.3',
+    'opencode-plugin-v0.4.0-rc.1',
     'xopencode-plugin-v0.3.20',
   ])('rejects %s', tag => {
     expect(validateTag(tag).ok).toBe(false)

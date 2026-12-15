@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version to publish (for example 0.1.0 or 0.2.0-rc.1)
+        description: Version to publish, stable MAJOR.MINOR.PATCH only (for example 0.3.20; prereleases are rejected)
         required: true
         type: string
       dry_run:
@@ -57,8 +57,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "::error::'${VERSION}' is not a plain semver version"
+          # Stable versions only: the plugin publishes no prereleases. Leading zeros are rejected by check-version below.
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::'${VERSION}' is not a stable MAJOR.MINOR.PATCH version (prereleases are not supported)"
             exit 1
           fi
 
@@ -274,20 +275,19 @@ jobs:
 
           # Re-running only this job reuses verify's npm floor check. A newer stable version may have shipped since, and
           # publishing an older one would move `latest` backwards. Plain bash: this job holds id-token and runs no repo code.
-          case "${VERSION}" in
-            *-*) DIST_TAG="next" ;;
-            *)
-              DIST_TAG="latest"
-              LATEST="$(npm view @fro.bot/opencode-plugin dist-tags.latest 2>/dev/null || true)"
-              if [ -n "${LATEST}" ] && [ "${LATEST}" != "${VERSION}" ] && [ "$(printf '%s\n%s\n' "${LATEST}" "${VERSION}" | sort -V | tail -1)" != "${VERSION}" ]; then
-                echo "::error::npm latest is ${LATEST}, which is newer than ${VERSION}; publishing ${VERSION} would move latest backwards"
-                exit 1
-              fi
-              ;;
-          esac
+          # Fails closed: an unreadable or empty latest stops the job. The package already has a latest, so empty is an error.
+          LATEST="$(npm view @fro.bot/opencode-plugin dist-tags.latest 2>/dev/null)" || LATEST=""
+          if [ -z "${LATEST}" ]; then
+            echo "::error::could not read the latest dist-tag of @fro.bot/opencode-plugin from npm; not publishing ${VERSION}"
+            exit 1
+          fi
+          if [ "${LATEST}" != "${VERSION}" ] && [ "$(printf '%s\n%s\n' "${LATEST}" "${VERSION}" | sort -V | tail -1)" != "${VERSION}" ]; then
+            echo "::error::npm latest is ${LATEST}, which is newer than ${VERSION}; publishing ${VERSION} would move latest backwards"
+            exit 1
+          fi
 
-          echo "Publishing @fro.bot/opencode-plugin@${VERSION} (dist-tag ${DIST_TAG})..."
-          npm publish "./dist-tarball/${TARBALL}" --tag "${DIST_TAG}"
+          echo "Publishing @fro.bot/opencode-plugin@${VERSION} (dist-tag latest)..."
+          npm publish "./dist-tarball/${TARBALL}" --tag latest
 
   # contents: write goes here only, on a job that runs none of the repository's code. It tags the commit verify built
   # and attaches the tarball verify packed. --latest=false: the plugin must never take GitHub's "latest" pointer from the
@@ -331,14 +331,10 @@ jobs:
             exit 0
           fi
 
-          PRERELEASE=()
-          case "${VERSION}" in *-*) PRERELEASE=(--prerelease) ;; esac
-
           gh release create "${TAG}" "dist-tarball/${TARBALL}" \
             --repo "${REPO}" \
             --target "${SHA}" \
             --latest=false \
-            "${PRERELEASE[@]}" \
             --title "@fro.bot/opencode-plugin ${VERSION}" \
             --notes-file dist-tarball/release-notes.md
 

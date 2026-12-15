@@ -29,62 +29,32 @@ export const PLUGIN_BOOTSTRAP_SHA = '81eebcbc576eaf2739d9d0b0874c514793c62768'
 // Versions
 // ---------------------------------------------------------------------------
 
-interface Semver {
-  readonly core: readonly [number, number, number]
-  readonly prerelease: readonly string[]
+type Version = readonly [number, number, number]
+
+// Stable SemVer only: MAJOR.MINOR.PATCH, no leading zeros, no prerelease, no build metadata: the plugin ships no prereleases.
+const VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+
+function parseSemver(version: string): Version | null {
+  const match = VERSION_PATTERN.exec(version)
+  return match == null ? null : [Number(match[1]), Number(match[2]), Number(match[3])]
 }
 
-// SemVer 2.0.0 without build metadata: no leading zeros, no empty prerelease identifier.
-const SEMVER_PATTERN =
-  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-z-][0-9a-z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-z-][0-9a-z-]*))*))?$/i
-
-function parseSemver(version: string): Semver | null {
-  const match = SEMVER_PATTERN.exec(version)
-  if (match == null) return null
-  return {
-    core: [Number(match[1]), Number(match[2]), Number(match[3])],
-    prerelease: match[4] === undefined ? [] : match[4].split('.'),
-  }
-}
-
-function compareIdentifiers(a: string, b: string): number {
-  const aNumeric = /^\d+$/.test(a)
-  const bNumeric = /^\d+$/.test(b)
-  if (aNumeric && bNumeric) return Math.sign(Number(a) - Number(b))
-  if (aNumeric) return -1
-  if (bNumeric) return 1
-  return a === b ? 0 : a < b ? -1 : 1
-}
-
-/** SemVer 2.0.0 precedence. Returns a negative, zero or positive number; null when either side is not a version. */
+/** Numeric precedence of two stable versions: negative, zero or positive; null when either side is not a stable version. */
 export function compareVersions(a: string, b: string): number | null {
   const left = parseSemver(a)
   const right = parseSemver(b)
   if (left == null || right == null) return null
-
-  for (let index = 0; index < 3; index += 1) {
-    const diff = (left.core[index] ?? 0) - (right.core[index] ?? 0)
-    if (diff !== 0) return Math.sign(diff)
-  }
-  // A version without a prerelease outranks the same core with one.
-  if (left.prerelease.length === 0 || right.prerelease.length === 0) {
-    return Math.sign(right.prerelease.length - left.prerelease.length)
-  }
-  const shared = Math.min(left.prerelease.length, right.prerelease.length)
-  for (let index = 0; index < shared; index += 1) {
-    const diff = compareIdentifiers(left.prerelease[index] ?? '', right.prerelease[index] ?? '')
-    if (diff !== 0) return diff
-  }
-  return Math.sign(left.prerelease.length - right.prerelease.length)
+  const index = [0, 1, 2].find(position => left[position] !== right[position])
+  return index === undefined ? 0 : Math.sign((left[index] ?? 0) - (right[index] ?? 0))
 }
 
-/** The version in an `opencode-plugin-v<semver>` tag name, or undefined for any other tag. */
+/** The version in an `opencode-plugin-v<version>` tag name, or undefined for any other tag. */
 function pluginTagVersion(tag: string): string | undefined {
   const version = tag.startsWith(PLUGIN_TAG_PREFIX) ? tag.slice(PLUGIN_TAG_PREFIX.length) : ''
   return parseSemver(version) === null ? undefined : version
 }
 
-/** The highest `opencode-plugin-v<semver>` tag in `tags`, or null when there is none. Other tags are ignored. */
+/** The highest `opencode-plugin-v<version>` tag in `tags`, or null when there is none. Other tags are ignored. */
 export function highestPluginTag(tags: readonly string[]): string | null {
   let highest: {readonly tag: string; readonly version: string} | null = null
   for (const tag of tags) {
@@ -114,7 +84,7 @@ export interface BuiltCommit {
  */
 export function checkVersionIsNewer(version: string, tags: readonly string[], built?: BuiltCommit): VersionCheckResult {
   if (parseSemver(version) == null) {
-    return {ok: false, error: `'${version}' is not a plain semver version`}
+    return {ok: false, error: `'${version}' is not a stable MAJOR.MINOR.PATCH version (prereleases are not supported)`}
   }
   const highest = highestPluginTag(tags)
   if (highest === null) return {ok: true}
@@ -155,7 +125,8 @@ export function parsePublishedVersions(output: string): readonly string[] | null
  * the shasum and skips. `published` null (the lookup failed or was unreadable) fails closed.
  */
 export function checkNpmFloor(version: string, published: readonly string[] | null): VersionCheckResult {
-  if (parseSemver(version) === null) return {ok: false, error: `'${version}' is not a plain semver version`}
+  if (parseSemver(version) === null)
+    return {ok: false, error: `'${version}' is not a stable MAJOR.MINOR.PATCH version (prereleases are not supported)`}
   if (published === null) return {ok: false, error: 'could not read the published versions from npm'}
   if (published.includes(version)) return {ok: true}
   const highest = published.reduce<string | null>(

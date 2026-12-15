@@ -55,11 +55,6 @@ describe('compareVersions', () => {
     ['0.3.19', '0.3.20', -1],
     ['0.10.0', '0.9.9', 1],
     ['0.3.19', '0.3.19', 0],
-    ['0.3.20', '0.3.20-rc.1', 1],
-    ['0.3.20-rc.2', '0.3.20-rc.1', 1],
-    ['0.3.20-rc.10', '0.3.20-rc.9', 1],
-    ['0.3.20-rc', '0.3.20-rc.1', -1],
-    ['0.3.20-alpha', '0.3.20-beta', -1],
   ])('orders %s against %s as %i', (a, b, expected) => {
     // #when
     const result = compareVersions(a, b)
@@ -68,8 +63,9 @@ describe('compareVersions', () => {
     expect(result).toBe(expected)
   })
 
-  it('returns null for a non-version', () => {
+  it('returns null for a non-version and for a prerelease', () => {
     expect(compareVersions('latest', '0.3.19')).toBeNull()
+    expect(compareVersions('0.3.20-rc.1', '0.3.19')).toBeNull()
   })
 })
 
@@ -121,8 +117,11 @@ describe('checkVersionIsNewer', () => {
     expect(checkVersionIsNewer('0.3.18', tags).ok).toBe(false)
   })
 
-  it('fails a prerelease of the released version', () => {
-    expect(checkVersionIsNewer('0.3.20-rc.1', tags).ok).toBe(false)
+  it('rejects a prerelease with a message that says so', () => {
+    expect(checkVersionIsNewer('0.3.21-rc.1', tags)).toEqual({
+      ok: false,
+      error: "'0.3.21-rc.1' is not a stable MAJOR.MINOR.PATCH version (prereleases are not supported)",
+    })
   })
 
   it('fails a value that is not a version', () => {
@@ -154,13 +153,13 @@ describe('strict SemVer', () => {
   const tags = ['opencode-plugin-v0.3.19']
 
   it.each([
+    '0.3.20-rc.1',
+    '0.3.20-0',
     '0.3.20-rc..1',
     '0.3.20-',
-    '0.3.20-rc.',
     '00.3.20',
     '0.03.20',
     '0.3.020',
-    '0.3.20-01',
     '0.3',
     '0.3.20+build',
   ])('rejects %s before any tag comparison', version => {
@@ -169,13 +168,18 @@ describe('strict SemVer', () => {
     expect(checkNpmFloor(version, []).ok).toBe(false)
   })
 
-  it.each(['0.3.20-rc.1', '0.3.20-0', '0.3.20-x-y.1a', '10.0.0'])('accepts %s', version => {
+  it.each(['0.3.20', '0.4.0', '10.0.0'])('accepts %s', version => {
     expect(checkVersionIsNewer(version, tags)).toEqual({ok: true})
   })
 
-  it('ignores tags whose version is not strict SemVer', () => {
+  it('ignores tags whose version is not a stable strict version', () => {
     expect(
-      highestPluginTag(['opencode-plugin-v00.9.9', 'opencode-plugin-v0.9.9-rc..1', 'opencode-plugin-v0.3.1']),
+      highestPluginTag([
+        'opencode-plugin-v00.9.9',
+        'opencode-plugin-v0.9.9-rc..1',
+        'opencode-plugin-v0.9.9-rc.1',
+        'opencode-plugin-v0.3.1',
+      ]),
     ).toBe('opencode-plugin-v0.3.1')
   })
 
@@ -186,7 +190,7 @@ describe('strict SemVer', () => {
     // #then only opencode-plugin-v<version> itself counts as the same release
     expect(checkVersionIsNewer('0.3.20', ['opencode-plugin-v0.3.20'], built)).toEqual({ok: true})
     expect(checkVersionIsNewer('0.3.20', ['opencode-plugin-v0.3.21'], built).ok).toBe(false)
-    expect(checkVersionIsNewer('0.3.20-0', ['opencode-plugin-v0.3.20'], built).ok).toBe(false)
+    expect(checkVersionIsNewer('0.3.21', ['opencode-plugin-v0.3.20'], built)).toEqual({ok: true})
   })
 })
 
@@ -200,7 +204,7 @@ describe('checkNpmFloor', () => {
 
   it('compares by SemVer precedence, not string order', () => {
     expect(checkNpmFloor('0.3.9', ['0.3.10']).ok).toBe(false)
-    expect(checkNpmFloor('0.3.20-rc.1', ['0.3.20']).ok).toBe(false)
+    expect(checkNpmFloor('0.3.20', ['0.3.20-rc.1', 'not a version'])).toEqual({ok: true})
   })
 
   it('passes an already-published version so the shasum-verified retry path runs', () => {
@@ -598,15 +602,27 @@ describe('opencode-plugin-release workflow shape', () => {
     expect(script).toContain('gh release view')
   })
 
-  it('marks a prerelease version as a GitHub prerelease and never as latest', () => {
+  it('accepts stable versions only and publishes only to latest', () => {
+    // #given
+    const text = readFileSync('.github/workflows/opencode-plugin-release.yaml', 'utf8')
+    const resolve = job('verify').steps.find(step => step.name === 'Resolve version')?.run ?? ''
+    const publish = job('publish').steps.find(step => step.name === 'Publish to npm (trusted publishing)')?.run ?? ''
+
+    // #then a prerelease is rejected up front, with no `next` tag and no GitHub prerelease flag anywhere
+    expect(resolve).toContain(String.raw`grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'`)
+    expect(resolve).toContain('prereleases are not supported')
+    expect(publish).toContain('--tag latest')
+    expect(text).not.toContain('DIST_TAG')
+    expect(text).not.toMatch(/--tag "?\$?\{?next|"next"|--prerelease|PRERELEASE/)
+  })
+
+  it('never marks the release as latest', () => {
     // #given
     const script = job('github-release')
       .steps.map(step => step.run ?? '')
       .join('\n')
 
     // #then
-    expect(script).toMatch(/case "\$\{VERSION\}" in \*-\*\) PRERELEASE=\(--prerelease\)/)
-    expect(script).toContain('"${PRERELEASE[@]}"')
     expect(script).toContain('--latest=false')
   })
 
@@ -708,8 +724,10 @@ describe('opencode-plugin-release workflow shape', () => {
     expect(script).toContain('would move latest backwards')
     expect(script.indexOf('Already published')).toBeLessThan(script.indexOf('dist-tags.latest'))
     expect(script.indexOf('dist-tags.latest')).toBeLessThan(script.indexOf('npm publish'))
-    // the prerelease arm does not run the check
-    expect(script.indexOf('DIST_TAG="next"')).toBeLessThan(script.indexOf('dist-tags.latest'))
+    // #and it fails closed: no `|| true`, and an empty result is an error
+    expect(script).not.toContain('|| true')
+    expect(script).toMatch(/LATEST="\$\(npm view [^\n]*dist-tags\.latest[^\n]*\)" \|\| LATEST=""/)
+    expect(script).toMatch(/if \[ -z "\$\{LATEST\}" \]; then[\s\S]*?::error::[\s\S]*?exit 1/)
     // #and the publish job runs no repo code
     expect(job('publish').steps.some(step => (step.run ?? '').includes('scripts/release/'))).toBe(false)
   })

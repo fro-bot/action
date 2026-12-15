@@ -1,5 +1,5 @@
 // Two tag families are narrated. The Action's `v<semver>` line (semantic-release) and the plugin's
-// `opencode-plugin-v<semver>`. The plugin tag must never start with `v`: semantic-release, the `git tag --list 'v*'`
+// `opencode-plugin-v<MAJOR.MINOR.PATCH>`. The plugin tag must never start with `v`: semantic-release, the `git tag --list 'v*'`
 // filters and preview-next-release.ts would all read a `v...` plugin tag as an Action release. For the same reason a
 // `v<semver>` tag whose prerelease names the plugin (`v0.3.20-opencode-plugin`) is rejected, not narrated.
 export const PLUGIN_TAG_PREFIX = 'opencode-plugin-v'
@@ -7,7 +7,7 @@ export const PLUGIN_PATH_SCOPE = 'packages/opencode-plugin/'
 
 const SEMVER_BODY = String.raw`\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?`
 const TAG_PATTERN = new RegExp(
-  String.raw`^(?:v(?!\d+\.\d+\.\d+-[a-zA-Z0-9.-]*opencode-plugin)|${PLUGIN_TAG_PREFIX})${SEMVER_BODY}$`,
+  String.raw`^(?:v(?!\d+\.\d+\.\d+-[a-zA-Z0-9.-]*opencode-plugin)${SEMVER_BODY}|${PLUGIN_TAG_PREFIX}\d+\.\d+\.\d+)$`,
 )
 
 // eslint-disable-next-line no-control-regex -- ANSI escape stripping requires the ESC control character
