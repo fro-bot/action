@@ -27,6 +27,10 @@ function formatCacheSaveResult(value: CacheSaveStateValue): string {
   return CACHE_SAVE_RESULT_LABELS[value]
 }
 
+const S3_BACKUP_ADVICE = '; enable `s3-backup` to persist state independent of the Actions cache'
+const CACHE_WRITE_REJECTED_SENTENCE =
+  'Session state did not persist this run \u2014 the cache service did not accept the write, which on a comment-triggered run usually means a read-only cache token, but can also be a key collision or a transient cache-service failure'
+
 /**
  * One-sentence remediation text per `CacheSaveOutcome`, pinned by
  * `satisfies Record<CacheSaveOutcome, ...>` so a new outcome without a case here fails
@@ -83,16 +87,15 @@ const OUTCOME_TO_REMEDIATION = {
   },
   'ownership-declined':
     'Session state did not persist this run \u2014 persistence safety could not be confirmed; the post-action step will not retry it.',
-  'cache-rejected':
-    'Session state did not persist this run \u2014 the cache service did not accept the write, which on a comment-triggered run usually means a read-only cache token, but can also be a key collision or a transient cache-service failure; enable `s3-backup` to persist state independent of the Actions cache.',
-  'cache-error':
-    'Session state did not persist this run \u2014 the cache service did not accept the write, which on a comment-triggered run usually means a read-only cache token, but can also be a key collision or a transient cache-service failure; enable `s3-backup` to persist state independent of the Actions cache.',
+  'cache-rejected': `${CACHE_WRITE_REJECTED_SENTENCE}${S3_BACKUP_ADVICE}.`,
+  'cache-error': `${CACHE_WRITE_REJECTED_SENTENCE}${S3_BACKUP_ADVICE}.`,
   persisted: undefined,
 } as const satisfies Record<CacheSaveOutcome, string | undefined | {sentence: string; retryDetail: string | undefined}>
 
 function cacheSaveResultRemediation(
   result: CacheSaveResult,
   phase: 'main' | 'post-retry' | 'post-skip-safety',
+  storePublishWithheld?: StorePublishWithheldReason,
 ): string | undefined {
   // store-only is a state-value distinction, not a separate CacheSaveOutcome (it only
   // arises from cache-rejected/cache-error plus storePersisted -- see
@@ -109,7 +112,8 @@ function cacheSaveResultRemediation(
     return undefined
   }
   if (typeof entry === 'string') {
-    return entry
+    // `s3-backup` is already on and the publish was withheld on purpose, so advising it would be wrong.
+    return storePublishWithheld === 'store-read-failed' ? entry.replace(S3_BACKUP_ADVICE, '') : entry
   }
 
   // Only the main-phase write is followed by an actual post-action retry -- this call
@@ -146,7 +150,7 @@ const STORE_PUBLISH_WITHHELD_NOTES = {
   'lease-not-acquired':
     'The object store was not written: this run never acquired the coordination lease, and publishing the session without it could overwrite a newer session from a concurrent run. Only the Actions cache was written.',
   'store-read-failed':
-    'The object store was not written: it could not be read at restore, so the session this run held came from the Actions cache and may be older than the one in the store. Only the Actions cache was written.',
+    'The object store was not written: it could not be read at restore, so the session this run held may be older than the one in the store, and publishing it could overwrite the newer one.',
 } as const satisfies Record<StorePublishWithheldReason, string>
 
 /**
@@ -193,7 +197,7 @@ export async function writeCacheSaveResultSummary(
         : [['Object Store Publish', `withheld (${STORE_PUBLISH_WITHHELD_LABELS[storePublishWithheld]})`]]),
     ])
 
-    const remediation = cacheSaveResultRemediation(result, phase)
+    const remediation = cacheSaveResultRemediation(result, phase, storePublishWithheld)
     if (remediation != null) {
       core.summary.addRaw(`${htmlParagraph(htmlCodeSpans(remediation))}\n`)
     }
