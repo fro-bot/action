@@ -19,7 +19,7 @@ opencode plugin add @fro.bot/opencode-plugin@<version>
 {"plugins": ["@fro.bot/opencode-plugin@<version>"]}
 ```
 
-**List this plugin last in `plugins`.** OpenCode runs hooks in plugin-list order, and the tracing recorder takes its snapshot of each request when its own `context` hook fires, so a plugin listed after this one can still drop tools or trim system text, and the trace would then show content the model never received. With tracing on, the plugin checks this once per activation, on the first model request, and logs one warning to stderr naming any package or local plugin listed after it (built-ins always follow and are ignored). It reads the host's plugin list only, never a config file, and stays silent if the list is unavailable.
+**List this plugin last in `plugins`.** OpenCode runs hooks in plugin-list order, and the tracing recorder takes its snapshot of each request when its own `context` hook fires, so a plugin listed after this one can still drop tools or trim system text, and the trace would then show content the model never received. With tracing on, the plugin checks this on every model request and logs a warning to stderr naming any package or local plugin with a server part listed after it (built-ins always follow, and GUI-only packages cannot change a request, so both are ignored). It warns again only when that set changes, so a plugin added after a reload is still caught. It reads the host's plugin list only, never a config file, and stays silent if the list is unavailable.
 
 `effect` and `@opencode/plugin` are peer dependencies. OpenCode supplies both at load time, so the bundle never carries its own copy.
 

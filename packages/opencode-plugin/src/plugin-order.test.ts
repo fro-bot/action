@@ -7,10 +7,18 @@ import {createPluginOrderCheck, laterUserPlugins} from './plugin-order.js'
 import {TRACING_LAUNCHER_ENV} from './tracing/settings.js'
 
 const active = {status: 'active'} as const
-const SELF = {id: FRO_BOT_PLUGIN_ID, source: {type: 'package', target: '@fro.bot/opencode-plugin@1.0.0'}, state: active}
-const builtin = (id: string) => ({id, source: {type: 'builtin'}, state: active})
-const pkg = (id: string) => ({id, source: {type: 'package', target: `${id}@1`}, state: active})
-const local = (id: string) => ({id, source: {type: 'local', path: `/work/${id}`}, state: active})
+const server = {server: true}
+const SELF = {
+  id: FRO_BOT_PLUGIN_ID,
+  source: {type: 'package', target: '@fro.bot/opencode-plugin@1.0.0'},
+  features: server,
+  state: active,
+}
+const builtin = (id: string) => ({id, source: {type: 'builtin'}, features: server, state: active})
+const pkg = (id: string) => ({id, source: {type: 'package', target: `${id}@1`}, features: server, state: active})
+const local = (id: string) => ({id, source: {type: 'local', path: `/work/${id}`}, features: server, state: active})
+/** A package with only a GUI or TUI part: the host gives it a no-op server setup and no `features.server`. */
+const guiOnly = (id: string) => ({...pkg(id), features: {gui: true}})
 
 /** Lets a fire-and-forget lookup settle. */
 const settle = async () => new Promise<void>(resolve => setTimeout(resolve, 0))
@@ -28,7 +36,7 @@ describe('laterUserPlugins', () => {
     const reply = {location: {}, data: [pkg('before'), SELF, pkg('after.pkg'), local('after.local'), builtin('core')]}
 
     // #when / #then
-    expect(laterUserPlugins(reply)).toEqual(['after.pkg', 'after.local'])
+    expect(laterUserPlugins(reply)).toEqual(['after.local', 'after.pkg'])
   })
 
   it.each([
@@ -36,6 +44,7 @@ describe('laterUserPlugins', () => {
     ['only built-ins follow', [SELF, builtin('a'), builtin('b')]],
     ['a failed plugin follows', [SELF, {...pkg('broken'), state: {status: 'failed', error: 'x'}}]],
     ['this plugin is not listed', [pkg('a'), pkg('b')]],
+    ['a GUI-only package follows', [SELF, guiOnly('@acme/panel')]],
   ])('finds nothing when %s', (_label, entries) => {
     expect(laterUserPlugins(entries)).toEqual([])
   })
@@ -49,21 +58,85 @@ describe('laterUserPlugins', () => {
 })
 
 describe('createPluginOrderCheck', () => {
-  it('warns exactly once across repeated calls when a package plugin follows', async () => {
+  it('warns once for an unchanged trailing set across repeated requests', async () => {
     // #given a list with a user package after this plugin
     const {check, list, lines} = checked(() => ({data: [SELF, pkg('@acme/trim-tools')]}))
 
-    // #when the first and second context hooks run the check
+    // #when two requests run the check, each settling before the next
     check()
+    await settle()
     check()
     await settle()
 
-    // #then one lookup and one line, naming the plugin and the consequence
-    expect(list).toHaveBeenCalledOnce()
+    // #then every request looked, but the same set warned once, naming the plugin and the consequence
+    expect(list).toHaveBeenCalledTimes(2)
     expect(lines).toHaveLength(1)
     expect(lines[0]).toContain('@acme/trim-tools')
     expect(lines[0]).toContain('differ from what the model receives')
     expect(lines[0]).toContain('last')
+  })
+
+  it('warns when a trailing server plugin appears on a later request, with no setup in between', async () => {
+    // #given a safe order on the first request
+    let entries: unknown[] = [pkg('a'), SELF, builtin('core')]
+    const {check, lines} = checked(() => ({data: entries}))
+    check()
+    await settle()
+    expect(lines).toEqual([])
+
+    // #when a server plugin is appended after this one (a reload keeps this plugin active, so setup does not run again)
+    entries = [pkg('a'), SELF, pkg('@acme/late'), builtin('core')]
+    check()
+    await settle()
+    check()
+    await settle()
+
+    // #then it warns once, and the repeated request with the same set stays quiet
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('@acme/late')
+  })
+
+  it('warns again when the trailing set changes, and again after a clean order is followed by an unsafe one', async () => {
+    // #given a warned set
+    let entries: unknown[] = [SELF, pkg('b')]
+    const {check, lines} = checked(() => ({data: entries}))
+    check()
+    await settle()
+
+    // #when the set grows, then the order is fixed, then the same plugin trails again
+    entries = [SELF, pkg('b'), pkg('a')]
+    check()
+    await settle()
+    entries = [pkg('b'), pkg('a'), SELF]
+    check()
+    await settle()
+    entries = [SELF, pkg('a'), pkg('b')]
+    check()
+    await settle()
+
+    // #then three warnings; the third is the same set (sorted) as the second, warned about again after the clean result
+    expect(lines).toHaveLength(3)
+  })
+
+  it('stays silent for a trailing GUI-only package', async () => {
+    const {check, lines} = checked(() => ({data: [SELF, guiOnly('@acme/panel'), builtin('core')]}))
+    check()
+    await settle()
+    expect(lines).toEqual([])
+  })
+
+  it('starts no second lookup while one is in flight', async () => {
+    // #given a list that has not answered
+    const list = vi.fn(async () => new Promise(() => {}))
+    const check = createPluginOrderCheck({list, log: () => {}})
+
+    // #when three requests arrive
+    check()
+    check()
+    check()
+
+    // #then only one lookup is pending
+    expect(list).toHaveBeenCalledOnce()
   })
 
   it('stays silent when this plugin is last', async () => {
@@ -134,9 +207,11 @@ const ON = JSON.stringify({
 
 async function setupWith(options: {
   readonly env: Record<string, string>
-  readonly entries: unknown
+  readonly entries: unknown[]
   readonly list?: () => Promise<unknown>
 }) {
+  /** The host's list, replaceable between requests: a reload that keeps this plugin active runs no setup. */
+  const hostList = {entries: options.entries}
   vi.resetModules()
   vi.doMock('./tracing/index.js', () => ({startTracing: async () => ({stop: async () => {}})}))
   const {setupFroBotPlugin} = await import('./setup.js')
@@ -155,10 +230,10 @@ async function setupWith(options: {
     },
     tool: {transform: async () => ({}), hook: async () => ({})},
     event: {subscribe: () => (async function* () {})()},
-    plugin: {list: options.list ?? (async () => ({data: options.entries}))},
+    plugin: {list: options.list ?? (async () => ({data: hostList.entries}))},
   } as unknown as HostSurface
   await setupFroBotPlugin(host, {env: options.env, log: line => lines.push(line)})
-  return {contextHooks, lines}
+  return {contextHooks, lines, replaceList: (entries: unknown[]) => (hostList.entries = entries)}
 }
 
 describe('the order check, wired at setup', () => {
@@ -167,20 +242,25 @@ describe('the order check, wired at setup', () => {
     vi.resetModules()
   })
 
-  it('warns once across two context hooks when a package plugin follows', async () => {
-    // #given tracing on and a user package listed after this plugin
-    const {contextHooks, lines} = await setupWith({
+  it('warns once when a server plugin is appended after setup, and not again for the same set', async () => {
+    // #given tracing on and a safe order at setup
+    const {contextHooks, lines, replaceList} = await setupWith({
       env: {[TRACING_LAUNCHER_ENV]: ON},
-      entries: [SELF, pkg('@acme/trim-tools'), builtin('core')],
+      entries: [SELF, builtin('core')],
     })
-
-    // #when two context hooks fire
     expect(contextHooks).toHaveLength(1)
     contextHooks[0]?.({})
-    contextHooks[0]?.({})
     await settle()
+    expect(lines).toEqual([])
 
-    // #then
+    // #when a plugin is appended after this one without setup running again, and three more requests follow
+    replaceList([SELF, pkg('@acme/trim-tools'), builtin('core')])
+    for (let request = 0; request < 3; request++) {
+      contextHooks[0]?.({})
+      await settle()
+    }
+
+    // #then one warning
     expect(lines.filter(line => line.startsWith('plugin order:'))).toHaveLength(1)
   })
 
