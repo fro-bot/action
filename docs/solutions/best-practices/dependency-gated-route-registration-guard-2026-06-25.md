@@ -202,18 +202,12 @@ startOperatorServer(operatorDeps, config)
 // Including every gated route is load-bearing: a route omitted here is silently
 // never asserted (the same bug class this guard exists to catch).
 export const EXPECTED_OPERATOR_ROUTES: readonly {readonly method: string; readonly path: string}[] = [
+  // Excerpt: three entries showing the shape (ungated, dependency-gated, parameterised).
+  // The full inventory lives in the source file; do not copy it here.
   {method: 'GET',  path: '/operator/health'},
-  {method: 'GET',  path: '/operator/auth/github/start'},
-  {method: 'GET',  path: '/operator/auth/github/callback'},
-  {method: 'POST', path: '/operator/auth/logout'},
-  {method: 'GET',  path: '/operator/session/csrf'},
-  {method: 'GET',  path: '/operator/session'},
-  {method: 'GET',  path: '/operator/repos'},
   {method: 'POST', path: '/operator/runs'},
-  {method: 'GET',  path: '/operator/runs'},
-  {method: 'GET',  path: '/operator/runs/:runId/stream'},
-  {method: 'POST', path: '/operator/runs/:runId/approvals/:requestId/decision'},
   {method: 'GET',  path: '/operator/runs/:runId/approvals'},
+  // ...
 ]
 
 export async function runOperatorRouteSmoke(options?: OperatorRouteSmokeOptions): Promise<number> {
@@ -233,6 +227,8 @@ export async function runOperatorRouteSmoke(options?: OperatorRouteSmokeOptions)
   return missing.length > 0 ? 1 : 0
 }
 ```
+
+The array above is an excerpt. See `EXPECTED_OPERATOR_ROUTES` in `packages/gateway/src/web/operator-route-smoke.ts` for the current inventory.
 
 **C. The non-vacuous regression test — drop a dep, assert the route goes absent.**
 
