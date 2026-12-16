@@ -1,4 +1,4 @@
-import type {ObjectStoreAdapter, ObjectStoreConfig} from '@fro-bot/runtime'
+import type {ObjectStoreAdapter, ObjectStoreConfig, SessionStoreBase} from '@fro-bot/runtime'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
 import type {CacheKeyComponents} from './cache-key.js'
@@ -38,7 +38,7 @@ export interface RestoreCacheOptions {
  *
  * - `publish` (the default): upload `sessions/opencode.db` when the object store is enabled. Only a
  *   caller that holds the coordination lease may choose this: the object is shared by every run of the
- *   repo, and the upload is an unconditional last-writer-wins `PutObject`.
+ *   repo. With an `objectStoreBase` the upload is conditional on it; without one it is last-writer-wins.
  * - `withhold`: write only to the Actions cache. For a caller that does not hold the lease, such as the
  *   post hook, which runs after the main step has released it.
  *
@@ -60,6 +60,8 @@ export interface SaveCacheOptions {
   readonly storeConfig?: ObjectStoreConfig
   readonly storeAdapter?: ObjectStoreAdapter
   readonly objectStorePublish?: ObjectStorePublish
+  /** What the restore found in the store; the session database upload is conditional on it. Absent: unconditional upload. */
+  readonly objectStoreBase?: SessionStoreBase
   readonly cacheAdapter?: CacheAdapter
   /** The `skip-cache` input. Skips the save entirely, like the `SKIP_CACHE=true` environment variable. */
   readonly skipCache?: boolean

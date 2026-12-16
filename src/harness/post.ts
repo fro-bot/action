@@ -367,7 +367,7 @@ async function persistRunState(logger: Logger, span: LifecycleSpan, outcome: Pos
           ...(storeConfig == null ? {} : {storeConfig}),
           // The main step releases the coordination lease before this step runs (and a run that never held
           // one has none), so this retry holds no lease. The object store keeps ONE shared session object per
-          // repo, written with an unconditional upload, so publishing from here could roll back a newer
+          // repo, written conditionally on the ETag a restoring run holds (the post hook holds none), so publishing from here could roll back a newer
           // session a successor run already published. Only the Actions cache is retried.
           objectStorePublish: 'withhold',
         } as const

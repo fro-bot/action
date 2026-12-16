@@ -8,6 +8,7 @@ import {Readable} from 'node:stream'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
 import {createS3Adapter} from './s3-adapter.js'
+import {isPreconditionFailedError} from './types.js'
 
 const clientConfigs: unknown[] = []
 const sentCommands: unknown[] = []
@@ -185,6 +186,68 @@ describe('createS3Adapter', () => {
     expect(input.Body).toBeInstanceOf(Readable)
     expect(input.ContentLength).toBe(Buffer.byteLength('db-bytes-0123456789'))
     expect(Buffer.concat(received).toString('utf8')).toBe('db-bytes-0123456789')
+  })
+
+  it('sends IfMatch / IfNoneMatch on a conditional upload, and neither on a plain one', async () => {
+    // #given
+    sendMock.mockResolvedValue({})
+    const adapter = createS3Adapter(baseConfig, createLogger())
+    const localPath = path.join(tempDir, 'opencode.db')
+    await fs.writeFile(localPath, 'db')
+
+    // #when uploaded plainly, with a match, and create-only
+    await adapter.upload('k', localPath)
+    await adapter.upload('k', localPath, {ifMatch: '"etag-1"'})
+    await adapter.upload('k', localPath, {ifNoneMatch: '*'})
+
+    // #then each command carries only its own condition
+    expect(getCommandInput(0)).toMatchObject({IfMatch: undefined, IfNoneMatch: undefined})
+    expect(getCommandInput(1)).toMatchObject({IfMatch: '"etag-1"', IfNoneMatch: undefined})
+    expect(getCommandInput(2)).toMatchObject({IfMatch: undefined, IfNoneMatch: '*'})
+  })
+
+  it.each([
+    ['412 PreconditionFailed', {Code: 'PreconditionFailed', httpStatusCode: 412}],
+    ['409 ConditionalRequestConflict', {Code: 'ConditionalRequestConflict', httpStatusCode: 409}],
+  ])('maps a %s on a conditional upload to a distinguishable error without a warning', async (_label, failure) => {
+    // #given S3 refuses the write
+    sendMock.mockRejectedValue(
+      Object.assign(new Error('The condition did not hold'), {
+        Code: failure.Code,
+        $metadata: {httpStatusCode: failure.httpStatusCode},
+        name: failure.Code,
+      }),
+    )
+    const logger = createLogger()
+    const adapter = createS3Adapter(baseConfig, logger)
+    const localPath = path.join(tempDir, 'opencode.db')
+    await fs.writeFile(localPath, 'db')
+
+    // #when
+    const result = await adapter.upload('k', localPath, {ifMatch: '"etag-1"'})
+
+    // #then the caller can tell it from a transport failure, and the adapter did not log it as one
+    expect(result.success).toBe(false)
+    expect(result.success === false && isPreconditionFailedError(result.error)).toBe(true)
+    expect(logger.warning).not.toHaveBeenCalled()
+  })
+
+  it('does not treat other failures of a conditional upload as a precondition failure, and still warns', async () => {
+    // #given
+    sendMock.mockRejectedValue(
+      Object.assign(new Error('slow down'), {Code: 'SlowDown', $metadata: {httpStatusCode: 503}, name: 'SlowDown'}),
+    )
+    const logger = createLogger()
+    const adapter = createS3Adapter(baseConfig, logger)
+    const localPath = path.join(tempDir, 'opencode.db')
+    await fs.writeFile(localPath, 'db')
+
+    // #when
+    const result = await adapter.upload('k', localPath, {ifMatch: '"etag-1"'})
+
+    // #then
+    expect(result.success === false && isPreconditionFailedError(result.error)).toBe(false)
+    expect(logger.warning).toHaveBeenCalledTimes(1)
   })
 
   it('has no size cap: a file larger than 1 GiB (sparse) is streamed, not refused', async () => {
@@ -396,6 +459,15 @@ describe('createS3Adapter', () => {
 
     expect(result.success).toBe(true)
     await expect(fs.readFile(localPath, 'utf8')).resolves.toBe('downloaded bytes')
+  })
+
+  it('returns the ETag of the downloaded object', async () => {
+    sendMock.mockResolvedValue({Body: Readable.from(['bytes']), ETag: '"etag-7"'})
+    const adapter = createS3Adapter(baseConfig, createLogger())
+
+    const result = await adapter.download('k', path.join(tempDir, 'download', 'opencode.db'))
+
+    expect(result.success && result.data?.etag).toBe('"etag-7"')
   })
 
   it('removes the partial file left by a mid-transfer download failure, rather than leaving a truncated file on disk', async () => {

@@ -8,7 +8,7 @@
  * Drives the REAL `runCleanup` and the REAL `saveCache` against a stub object-store adapter and a real
  * session database on disk, counting calls at the adapter's `upload` boundary.
  */
-import type {ObjectStoreAdapter, ObjectStoreConfig} from '@fro-bot/runtime'
+import type {ObjectStoreAdapter, ObjectStoreConfig, SessionStoreBase} from '@fro-bot/runtime'
 import type {LeaseController} from './acquire-lock.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
@@ -16,7 +16,7 @@ import * as path from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createMetricsCollector} from '../../features/observability/index.js'
 import {createMockLogger} from '../../shared/test-helpers.js'
-import {ok} from '../../shared/types.js'
+import {err, ok} from '../../shared/types.js'
 
 const mocks = vi.hoisted(() => ({
   stateStore: new Map<string, string>(),
@@ -80,6 +80,7 @@ async function cleanup(overrides: {
   readonly lockEtag?: string | null
   readonly leaseRenewal?: LeaseController
   readonly objectStoreReadFailed?: boolean
+  readonly objectStoreBase?: SessionStoreBase
 }) {
   const {runCleanup} = await import('./cleanup.js')
   const logger = createMockLogger()
@@ -95,6 +96,7 @@ async function cleanup(overrides: {
     runId: overrides.runId ?? '',
     lockEtag: overrides.lockEtag ?? null,
     ...(overrides.objectStoreReadFailed === undefined ? {} : {objectStoreReadFailed: overrides.objectStoreReadFailed}),
+    ...(overrides.objectStoreBase === undefined ? {} : {objectStoreBase: overrides.objectStoreBase}),
     ...(overrides.leaseRenewal === undefined ? {} : {leaseRenewal: overrides.leaseRenewal}),
   })
   return logger
@@ -230,6 +232,29 @@ describe('runCleanup publishes to the object store only when the run acquired th
     const text = await summaryText()
     expect(text).toContain('Object Store Publish')
     expect(text).toContain('object store read failed')
+  })
+
+  it('a lease holder whose restored database changed in the store keeps the stored object, saves the cache, and says so', async () => {
+    // #given the store refuses the conditional upload, as it does once another run published
+    vi.mocked(storeAdapter.upload).mockResolvedValue(
+      err(Object.assign(new Error('precondition failed'), {httpStatusCode: 412})),
+    )
+
+    // #when the run saves with the ETag it restored
+    await cleanup({
+      repo: 'owner/repo',
+      runId: '99999',
+      lockEtag: 'etag-1',
+      objectStoreBase: {kind: 'restored', etag: '"etag-1"'},
+    })
+
+    // #then the upload was conditional, the cache is still written, and the summary names the reason
+    expect(storeAdapter.upload).toHaveBeenCalledWith(expect.any(String), expect.any(String), {ifMatch: '"etag-1"'})
+    const {saveCache} = await import('@actions/cache')
+    expect(saveCache).toHaveBeenCalledTimes(1)
+    const text = await summaryText()
+    expect(text).toContain('Object Store Publish')
+    expect(text).toContain('stored database changed')
   })
 
   it('a run whose lease renewal is running still publishes, even without the original ETag', async () => {
