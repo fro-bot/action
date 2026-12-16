@@ -58,6 +58,6 @@ gh workflow run opencode-plugin-release.yaml --repo fro-bot/agent --field versio
 
 Only stable `MAJOR.MINOR.PATCH` versions are accepted; the workflow rejects a prerelease, and every publish uses the `latest` dist-tag.
 
-If a run fails before npm accepts the version, delete any draft GitHub release the interrupted run left behind, then dispatch the release again: a re-run refuses to publish. If npm already has the version, re-run the failed jobs to finish the GitHub release and narration.
+If a run fails before npm accepts the version, dispatch the release again: a re-run refuses to publish. If npm already has the version, delete any draft GitHub release an interrupted run left behind, then re-run the failed jobs to finish the GitHub release and narration.
 
 After the first real publish, pin that exact version in `packages/runtime/src/shared/constants.ts` (next to `DEFAULT_SYSTEMATIC_VERSION`) so the surfaces install it.
