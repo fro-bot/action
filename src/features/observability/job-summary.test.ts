@@ -571,6 +571,39 @@ describe('writeCacheSaveResultSummary', () => {
     expect(core.summary.addRaw).not.toHaveBeenCalledWith(expect.stringContaining('s3-backup'))
   })
 
+  it('a withheld publish after a failed store read claims neither backend persisted and gives no s3-backup advice', async () => {
+    // #given the store could not be read at restore and the Actions cache write was rejected too
+    // #when
+    await writeCacheSaveResultSummary(cacheRejectedResult, 'main', logger, undefined, 'store-read-failed')
+
+    // #then the row says nothing persisted, and the publish is reported as withheld
+    expect(core.summary.addTable).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        ['Cache Save Result', expect.stringContaining('not persisted')],
+        ['Object Store Publish', 'withheld (object store read failed)'],
+      ]),
+    )
+    const text = vi.mocked(core.summary).addRaw.mock.calls.flat().join(' ')
+    expect(text).toContain('did not accept the write')
+    expect(text).toContain('could not be read at restore')
+
+    // #then no claim that the Actions cache was written, and no advice to enable what is already enabled
+    expect(text).not.toContain('s3-backup')
+    expect(text).not.toContain('Only the Actions cache was written')
+    expect(text).not.toContain('came from the Actions cache')
+  })
+
+  it('gives no s3-backup advice when the post-action retry is rejected with the publish withheld', async () => {
+    // #given the post hook's cache-only retry is rejected; the store is enabled but the lease was released
+    // #when
+    await writeCacheSaveResultSummary(cacheRejectedResult, 'post-retry', logger, undefined, 'lease-released')
+
+    // #then the rejected write is reported, but not with advice to enable a backup that is already on
+    const text = vi.mocked(core.summary).addRaw.mock.calls.flat().join(' ')
+    expect(text).toContain('did not accept the write')
+    expect(text).not.toContain('s3-backup')
+  })
+
   it('does not mention s3-backup for a deliberate skip', async () => {
     // #given SKIP_CACHE
     // #when

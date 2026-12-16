@@ -1,7 +1,7 @@
 ---
 type: architecture
-last-updated: "2026-12-07"
-updated-by: "293b21ed"
+last-updated: "2026-12-14"
+updated-by: "ses_d8c408677ffekiO93fWuKRfBxH"
 sources:
   - docs/wiki/Architecture Overview.md
   - docs/wiki/Background Subagents and Ownership.md

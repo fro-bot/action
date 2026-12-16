@@ -80,11 +80,11 @@ const entries = await readdir(dir, {recursive: true, withFileTypes: true})
 
 ### 5. One source of truth for the shared regex/binary-set
 
-The regex and binary-extension set were duplicated in the bundler plugin and the script, and had already drifted — the script wrongly listed `'map'`, but `.map` files are JSON text that should be checked, not skipped. Extract them into one module the plugin imports:
+The regex and binary-extension set were duplicated in the bundler plugin and the script, and had already drifted — the script wrongly listed `'map'`, but `.map` files are JSON text that should be checked, not skipped. Extract them into one module that every consumer imports. Today that module is `scripts/dist-hidden-unicode.ts`; `scripts/build-action-dist.ts`, `scripts/escape-dist-hidden-unicode.ts` and `scripts/check-dist-hidden-unicode.ts` import `escapeDistHiddenUnicode` and `checkDistHiddenUnicode` from it, and the root `package.json` scripts call the two thin entry points:
 
-```ts
-// tsdown.config.ts — plugin imports, no longer redefines
-import {BINARY_EXTENSIONS, HIDDEN_UNICODE_REPLACE_RE, HIDDEN_UNICODE_TEST_RE} from './scripts/dist-hidden-unicode.ts'
+```json
+"dist:escape-hidden-unicode": "node --experimental-strip-types scripts/escape-dist-hidden-unicode.ts",
+"dist:check-hidden-unicode": "node --experimental-strip-types scripts/check-dist-hidden-unicode.ts"
 ```
 
 If the same regex/set/constant lives in two places, it will drift. The drift here was caught by extraction, not by a test.

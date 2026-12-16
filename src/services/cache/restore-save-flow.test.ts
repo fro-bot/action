@@ -9,6 +9,7 @@ import * as path from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {fileURLToPath} from 'node:url'
 import * as core from '@actions/core'
+import {createObjectStoreOperationError, isSessionStoreReadFailed, toSessionStoreBase} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createRecordingTracer} from '../../shared/lifecycle-tracer.testing.js'
 import {err, ok} from '../../shared/types.js'
@@ -80,26 +81,61 @@ function createMockCacheAdapter(restoreResult: string | undefined): {
 function createInMemoryStoreAdapter(options?: {
   readonly initialObjects?: ReadonlyMap<string, Buffer>
   readonly uploadError?: Error
+  readonly listError?: Error
+  readonly downloadError?: Error
+  /** Downloads of these keys fail; every other key downloads normally. */
+  readonly failDownloadKeys?: ReadonlySet<string>
+  /** A listing that had to be cut short: `list` fails when the caller requires a complete one, as the S3 adapter does. */
+  readonly incompleteList?: boolean
+  /** A backend that reports no ETag on download. */
+  readonly omitEtag?: boolean
 }): {
   adapter: ObjectStoreAdapter
   objects: Map<string, Buffer>
+  /** Another writer replaces the object: new contents, new ETag. */
+  overwrite: (key: string, contents: Buffer) => void
   upload: ReturnType<typeof vi.fn<ObjectStoreAdapter['upload']>>
   download: ReturnType<typeof vi.fn<ObjectStoreAdapter['download']>>
   list: ReturnType<typeof vi.fn<ObjectStoreAdapter['list']>>
 } {
   const objects = new Map(options?.initialObjects ?? [])
+  // Every write mints a new ETag, as S3 does for a changed object.
+  const etags = new Map<string, string>()
+  let writes = 0
+  const put = (key: string, contents: Buffer): void => {
+    objects.set(key, contents)
+    etags.set(key, `"etag-${++writes}"`)
+  }
+  for (const [key, contents] of objects) put(key, contents)
 
-  const upload = vi.fn<ObjectStoreAdapter['upload']>(async (key, localPath) => {
+  const upload = vi.fn<ObjectStoreAdapter['upload']>(async (key, localPath, condition) => {
     if (options?.uploadError != null) {
       return err(options.uploadError)
     }
 
-    const contents = await fs.readFile(localPath)
-    objects.set(key, contents)
+    // The S3 rule: `If-None-Match: *` needs the key absent, `If-Match` needs the stored ETag to be the given one.
+    const unmet =
+      (condition?.ifNoneMatch === '*' && objects.has(key)) ||
+      (condition?.ifMatch !== undefined && etags.get(key) !== condition.ifMatch)
+    if (unmet) {
+      return err(
+        createObjectStoreOperationError('precondition failed', {errorCode: 'PreconditionFailed', httpStatusCode: 412}),
+      )
+    }
+
+    put(key, await fs.readFile(localPath))
     return ok(undefined)
   })
 
   const download = vi.fn<ObjectStoreAdapter['download']>(async (key, localPath) => {
+    if (options?.downloadError != null) {
+      return err(options.downloadError)
+    }
+
+    if (options?.failDownloadKeys?.has(key) === true) {
+      return err(new Error(`Download failed for key: ${key}`))
+    }
+
     const contents = objects.get(key)
     if (contents == null) {
       return err(new Error(`Missing object for key: ${key}`))
@@ -107,10 +143,18 @@ function createInMemoryStoreAdapter(options?: {
 
     await fs.mkdir(path.dirname(localPath), {recursive: true})
     await fs.writeFile(localPath, contents)
-    return ok(undefined)
+    return ok(options?.omitEtag === true ? undefined : {etag: etags.get(key)})
   })
 
-  const list = vi.fn<ObjectStoreAdapter['list']>(async prefix => {
+  const list = vi.fn<ObjectStoreAdapter['list']>(async (prefix, listOptions) => {
+    if (options?.listError != null) {
+      return err(options.listError)
+    }
+
+    if (options?.incompleteList === true && listOptions?.requireComplete === true) {
+      return err(new Error('Object store list failed: the listing was incomplete'))
+    }
+
     const keys = [...objects.keys()]
       .filter(key => key.startsWith(prefix))
       .sort((left, right) => left.localeCompare(right))
@@ -125,6 +169,7 @@ function createInMemoryStoreAdapter(options?: {
       list,
     },
     objects,
+    overwrite: put,
     upload,
     download,
     list,
@@ -500,22 +545,19 @@ describe('restore/save object-store integration flow', () => {
     holder.close()
   })
 
-  it('deletes the downloaded write-ahead log even when the object-store download loop throws partway through (regression: deletion previously lived inside the try it could never reach)', async () => {
-    // #given a healthy-looking object-store restore where opencode.db and opencode.db-wal
-    // both download successfully, but a later key in the same listing throws mid-loop --
-    // mirroring content-sync.ts's real throw site (fs.mkdir per key) under ENOSPC/EACCES.
-    // Keys download in the store's listed order (lexicographic, matching real S3), so
-    // 'opencode.db' and 'opencode.db-wal' both land on disk before the trigger key is ever
-    // reached, proving the wal was genuinely downloaded and not merely absent.
+  it('never downloads the write-ahead log, and none survives, when the canonical object-store download throws (regression: deletion previously lived inside the try it could never reach)', async () => {
+    // #given an object-store restore where the canonical opencode.db download throws
+    // (content-sync.ts's real throw site, fs.mkdir/download per key, under ENOSPC/EACCES) while
+    // opencode.db-wal is listed after it. Only the canonical key is ever fetched, so the wal is
+    // never downloaded; the throw sends the run to the Actions cache.
     const store = createInMemoryStoreAdapter({
       initialObjects: new Map([
         ['fro-bot-state/github/owner/repo/sessions-v2/opencode.db', Buffer.from('object-store-db')],
         ['fro-bot-state/github/owner/repo/sessions-v2/opencode.db-wal', Buffer.from('stale-generation-wal')],
-        ['fro-bot-state/github/owner/repo/sessions-v2/zzz-throw-trigger', Buffer.from('irrelevant')],
       ]),
     })
     store.download.mockImplementation(async (key, localPath) => {
-      if (key.endsWith('zzz-throw-trigger')) {
+      if (key.endsWith('/opencode.db')) {
         throw new Error('ENOSPC: no space left on device, mkdir')
       }
       await fs.mkdir(path.dirname(localPath), {recursive: true})
@@ -549,6 +591,9 @@ describe('restore/save object-store integration flow', () => {
     // #then the object-store throw is treated as a miss and the Actions cache wins, but --
     // the property this test exists to pin -- the write-ahead log downloaded moments
     // earlier from the object store does not survive to be paired with it
+    expect(store.download.mock.calls.map(([key]) => key)).toEqual([
+      'fro-bot-state/github/owner/repo/sessions-v2/opencode.db',
+    ])
     expect(restoreResult).toMatchObject({hit: true, source: 'cache', key: 'actions-cache-key'})
     expect(actionsCacheRestore).toHaveBeenCalledTimes(1)
     await expect(fs.readFile(dbPath, 'utf8')).resolves.toBe('actions-cache-db')
@@ -1016,5 +1061,379 @@ describe('restore tiers in the lifecycle trace', () => {
     // #then
     expect(skipped.tiers).toEqual([])
     expect(untraced).toMatchObject({hit: false})
+  })
+})
+
+describe('a failed object-store read is not a confirmed-empty store', () => {
+  const dbKey = 'fro-bot-state/github/owner/repo/sessions-v2/opencode.db'
+  let tempDir: string
+  let storagePath: string
+  let authPath: string
+  let dbPath: string
+
+  beforeEach(async () => {
+    vi.stubEnv('GITHUB_RUN_ATTEMPT', '1')
+    vi.stubEnv('GITHUB_JOB', '')
+    vi.stubEnv('INPUT_MATRIX-CONTEXT', '')
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'restore-read-failed-'))
+    storagePath = path.join(tempDir, 'workspace', 'storage')
+    authPath = path.join(tempDir, 'auth.json')
+    dbPath = path.join(path.dirname(storagePath), 'opencode.db')
+  })
+
+  afterEach(async () => {
+    vi.unstubAllEnvs()
+    await fs.rm(tempDir, {recursive: true, force: true})
+  })
+
+  /** An Actions cache that holds an older generation and lays it down on restore. */
+  function createOlderGenerationCache() {
+    const cache = createMockCacheAdapter('opencode-v2-storage-github-owner-repo-main-Linux-1-1')
+    cache.restoreCache.mockImplementation(async () => {
+      await fs.mkdir(storagePath, {recursive: true})
+      await fs.writeFile(dbPath, 'OLDER-generation-2', 'utf8')
+      return 'opencode-v2-storage-github-owner-repo-main-Linux-1-1'
+    })
+    return cache
+  }
+
+  async function restoreThenSave(options: {
+    readonly store: ReturnType<typeof createInMemoryStoreAdapter>
+    readonly cache: ReturnType<typeof createMockCacheAdapter>
+    /** Runs between the restore and the save: another run touching the store meanwhile. */
+    readonly between?: () => Promise<void> | void
+    /** Runs before the restore: state the restore finds on disk. */
+    readonly before?: () => Promise<void> | void
+  }) {
+    const warning = vi.fn<Logger['warning']>()
+    const logger: Logger = {...createTestLogger(), warning}
+    await options.before?.()
+    const restoreResult = await restoreCache({
+      components: testComponents,
+      logger,
+      storagePath,
+      authPath,
+      cacheAdapter: options.cache.adapter,
+      storeConfig: testStoreConfig,
+      storeAdapter: options.store.adapter,
+    })
+    await options.between?.()
+    // The harness derives these from the restore result for a run that holds the lease (run.ts, cleanup.ts).
+    const saveResult = await saveCache({
+      components: testComponents,
+      runId: 707,
+      logger,
+      storagePath,
+      authPath,
+      cacheAdapter: options.cache.adapter,
+      storeConfig: testStoreConfig,
+      storeAdapter: options.store.adapter,
+      objectStorePublish: isSessionStoreReadFailed(restoreResult) ? 'withhold-read-failed' : 'publish',
+      objectStoreBase: toSessionStoreBase(restoreResult),
+    })
+    return {restoreResult, saveResult, warning}
+  }
+
+  const newerObjects = () => new Map([[dbKey, Buffer.from('NEWER-generation-5')]])
+
+  it('withholds the S3 publish after a list failure, keeps the newer object, and warns', async () => {
+    // #given a newer generation in S3, an unreadable listing, and an older one in the Actions cache
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects(), listError: new Error('SlowDown')})
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult, warning} = await restoreThenSave({store, cache})
+
+    // #then the run proceeds on the cached database, but S3 is not written
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'failed'})
+    expect(await fs.readFile(dbPath, 'utf8')).toBe('OLDER-generation-2')
+    expect(store.upload).not.toHaveBeenCalled()
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('NEWER-generation-5')
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: false, outcome: 'persisted'})
+    expect(cache.saveCache).toHaveBeenCalledTimes(1)
+    const withheld = warning.mock.calls.filter(call =>
+      String(call[0]).includes('Object store session publish withheld'),
+    )
+    expect(withheld).toHaveLength(1)
+  })
+
+  it('withholds the S3 publish after a main-database download failure', async () => {
+    // #given a listing that succeeds and a download that fails
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects(), downloadError: new Error('Throttled')})
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult, warning} = await restoreThenSave({store, cache})
+
+    // #then the newer object is untouched
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'failed'})
+    expect(store.upload).not.toHaveBeenCalled()
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('NEWER-generation-5')
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: false})
+    expect(
+      warning.mock.calls.filter(call => String(call[0]).includes('Object store session publish withheld')),
+    ).toHaveLength(1)
+  })
+
+  it('withholds the S3 publish when the canonical download fails but a nested copy downloads', async () => {
+    // #given the canonical key holds the newer generation, a nested copy also exists, and only the canonical download fails
+    const nestedKey = 'fro-bot-state/github/owner/repo/sessions-v2/archive/opencode.db'
+    const store = createInMemoryStoreAdapter({
+      initialObjects: new Map([
+        [dbKey, Buffer.from('NEWER-generation-5')],
+        [nestedKey, Buffer.from('nested-copy')],
+      ]),
+      failDownloadKeys: new Set([dbKey]),
+    })
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult} = await restoreThenSave({store, cache})
+
+    // #then the nested copy does not count as the database, and the newer object is untouched
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'failed'})
+    expect(await fs.readFile(dbPath, 'utf8')).toBe('OLDER-generation-2')
+    expect(store.upload).not.toHaveBeenCalled()
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('NEWER-generation-5')
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: false})
+  })
+
+  it('still publishes when the listing holds only a sidecar whose download fails', async () => {
+    // #given a listing with a stale write-ahead log and no main database, and that download fails
+    const walKey = 'fro-bot-state/github/owner/repo/sessions-v2/opencode.db-wal'
+    const store = createInMemoryStoreAdapter({
+      initialObjects: new Map([[walKey, Buffer.from('stale-wal')]]),
+      failDownloadKeys: new Set([walKey]),
+    })
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult} = await restoreThenSave({store, cache})
+
+    // #then there is no main database in the store, so this is empty and the run seeds it
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'empty'})
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OLDER-generation-2')
+  })
+
+  it('withholds the S3 publish when the listing is incomplete and omits the canonical key', async () => {
+    // #given a listing cut short that shows only a sidecar, while the newer database sits past the cut
+    const store = createInMemoryStoreAdapter({
+      initialObjects: new Map([
+        [dbKey, Buffer.from('NEWER-generation-5')],
+        ['fro-bot-state/github/owner/repo/sessions-v2/opencode.db-wal', Buffer.from('wal')],
+      ]),
+      incompleteList: true,
+    })
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult} = await restoreThenSave({store, cache})
+
+    // #then an incomplete listing is not an empty store
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'failed'})
+    expect(store.upload).not.toHaveBeenCalled()
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('NEWER-generation-5')
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: false})
+  })
+
+  it('still publishes when a nested copy cannot be set up locally, since the canonical key is absent', async () => {
+    // #given a complete listing with only a nested copy, and `archive` already exists locally as a file
+    const nestedKey = 'fro-bot-state/github/owner/repo/sessions-v2/archive/opencode.db'
+    const store = createInMemoryStoreAdapter({initialObjects: new Map([[nestedKey, Buffer.from('nested-copy')]])})
+    await fs.mkdir(path.dirname(storagePath), {recursive: true})
+    await fs.writeFile(path.join(path.dirname(storagePath), 'archive'), 'not a directory', 'utf8')
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult} = await restoreThenSave({store, cache})
+
+    // #then the throw is the nested key's own failure: the store is empty of the canonical database, so the run seeds it
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'empty'})
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OLDER-generation-2')
+  })
+
+  it('still publishes after a confirmed-empty store, so a first run seeds S3', async () => {
+    // #given an empty bucket and an Actions cache that holds a database
+    const store = createInMemoryStoreAdapter()
+    const cache = createOlderGenerationCache()
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult} = await restoreThenSave({store, cache})
+
+    // #then the empty listing is a miss, not a failure
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'empty'})
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OLDER-generation-2')
+  })
+
+  it('still publishes after a normal S3 restore', async () => {
+    // #given a readable store holding the current generation
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects()})
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when the run restores and then saves
+    const {restoreResult, saveResult} = await restoreThenSave({store, cache})
+
+    // #then the restore is a storage hit and the save publishes
+    expect(restoreResult).toMatchObject({hit: true, source: 'storage', objectStoreRead: 'restored'})
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true})
+    expect(store.upload).toHaveBeenCalledTimes(1)
+  })
+
+  it('publishes over the restored generation with a conditional upload on its ETag', async () => {
+    // #given a stored generation
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects()})
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when the run restores, writes a newer database, and saves
+    const {restoreResult, saveResult} = await restoreThenSave({
+      store,
+      cache,
+      between: async () => fs.writeFile(dbPath, 'THIS-run-generation-6', 'utf8'),
+    })
+
+    // #then the restore recorded the ETag, the upload was conditional on it, and the object is replaced
+    expect(restoreResult.objectStoreEtag).toBeDefined()
+    expect(store.upload).toHaveBeenCalledWith(dbKey, dbPath, {ifMatch: restoreResult.objectStoreEtag})
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true, outcome: 'persisted'})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('THIS-run-generation-6')
+  })
+
+  it('skips the publish with one warning when the stored database changed after the restore, and still saves the cache', async () => {
+    // #given a restored generation that another run replaces before this run saves
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects()})
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when the run saves
+    const {saveResult, warning} = await restoreThenSave({
+      store,
+      cache,
+      between: async () => {
+        store.overwrite(dbKey, Buffer.from('OTHER-run-generation-9'))
+        await fs.writeFile(dbPath, 'THIS-run-generation-6', 'utf8')
+      },
+    })
+
+    // #then the other run's object is untouched, exactly one warning says why, and the Actions cache is still saved
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OTHER-run-generation-9')
+    expect(warning).toHaveBeenCalledTimes(1)
+    expect(String(warning.mock.calls[0]?.[0])).toContain('stored session database changed')
+    expect(saveResult).toMatchObject({
+      cachePersisted: true,
+      storePersisted: false,
+      storePublishConflicted: true,
+      outcome: 'persisted',
+    })
+    expect(cache.saveCache).toHaveBeenCalledTimes(1)
+  })
+
+  it('seeds an empty store with a create-only upload', async () => {
+    // #given a store with no session database
+    const store = createInMemoryStoreAdapter()
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when the first run restores, creates a database, and saves
+    const {restoreResult, saveResult} = await restoreThenSave({
+      store,
+      cache,
+      between: async () => fs.writeFile(dbPath, 'FIRST-run-generation-1', 'utf8'),
+    })
+
+    // #then the store was seeded, and only if the key was still absent
+    expect(restoreResult.objectStoreRead).toBe('empty')
+    expect(store.upload).toHaveBeenCalledWith(dbKey, dbPath, {ifNoneMatch: '*'})
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('FIRST-run-generation-1')
+  })
+
+  it('skips the seed when another run seeded the store first', async () => {
+    // #given an empty store that another run seeds before this run saves
+    const store = createInMemoryStoreAdapter()
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when the run saves
+    const {saveResult, warning} = await restoreThenSave({
+      store,
+      cache,
+      between: async () => {
+        store.overwrite(dbKey, Buffer.from('OTHER-run-seed'))
+        await fs.writeFile(dbPath, 'THIS-run-generation-1', 'utf8')
+      },
+    })
+
+    // #then the other run's seed stands, with one warning, and the cache is still saved
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OTHER-run-seed')
+    expect(warning).toHaveBeenCalledTimes(1)
+    expect(saveResult).toMatchObject({storePersisted: false, storePublishConflicted: true, cachePersisted: true})
+  })
+
+  it('withholds the publish when the canonical download reports no ETag, though the object is replaced before cleanup', async () => {
+    // #given a backend that restores the database but reports no ETag, so there is no generation to condition on
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects(), omitEtag: true})
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when another run replaces the object before this run saves
+    const {restoreResult, saveResult} = await restoreThenSave({
+      store,
+      cache,
+      between: async () => {
+        store.overwrite(dbKey, Buffer.from('OTHER-run-generation-9'))
+        await fs.writeFile(dbPath, 'THIS-run-generation-6', 'utf8')
+      },
+    })
+
+    // #then the restore counts as an unreadable store: no object-store upload is attempted, the cache is saved
+    expect(restoreResult).toMatchObject({hit: true, objectStoreRead: 'restored'})
+    expect(isSessionStoreReadFailed(restoreResult)).toBe(true)
+    expect(store.upload).not.toHaveBeenCalled()
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OTHER-run-generation-9')
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: false, outcome: 'persisted'})
+    expect(cache.saveCache).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the restored ETag when the stored database fails validation and the Actions cache supplies the local one', async () => {
+    // #given a stored database that downloads but is rejected (a storage version mismatch), and an Actions cache copy
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects()})
+    const cache = createOlderGenerationCache()
+
+    // #when another run replaces the stored object before this run saves
+    const {restoreResult, saveResult, warning} = await restoreThenSave({
+      store,
+      cache,
+      before: async () => {
+        await fs.mkdir(storagePath, {recursive: true})
+        await fs.writeFile(path.join(storagePath, '.version'), '999', 'utf8')
+      },
+      between: async () => {
+        store.overwrite(dbKey, Buffer.from('OTHER-run-generation-9'))
+        await fs.writeFile(dbPath, 'THIS-run-generation-6', 'utf8')
+      },
+    })
+
+    // #then the Actions cache supplied the database, the restored ETag still conditions the upload, and it loses
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'restored'})
+    expect(restoreResult.objectStoreEtag).toBeDefined()
+    expect(store.upload).toHaveBeenCalledWith(dbKey, dbPath, {ifMatch: restoreResult.objectStoreEtag})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OTHER-run-generation-9')
+    expect(
+      warning.mock.calls.filter(([message]) => String(message).includes('stored session database changed')),
+    ).toHaveLength(1)
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: false, storePublishConflicted: true})
+  })
+
+  it('reports no object-store read when the object store is disabled', async () => {
+    // #when
+    const result = await restoreCache({
+      components: testComponents,
+      logger: createTestLogger(),
+      storagePath,
+      authPath,
+      cacheAdapter: createMockCacheAdapter(undefined).adapter,
+    })
+
+    // #then
+    expect(result.objectStoreRead).toBeUndefined()
   })
 })

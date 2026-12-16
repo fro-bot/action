@@ -1380,3 +1380,88 @@ describe('reviewDeliveryReceiptOps construction and threading (src/harness/run.t
     )
   })
 })
+
+describe('object-store read outcome reaches cleanup', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  async function cleanupOptionsAfterRestore(
+    objectStoreRead: 'restored' | 'empty' | 'failed' | undefined,
+    objectStoreEtag?: string,
+  ) {
+    await mockHappyPathThrough()
+    const {runCacheRestore} = await import('./phases/cache-restore.js')
+    const {runCleanup} = await import('./phases/cleanup.js')
+    vi.mocked(runCacheRestore).mockResolvedValue({
+      cacheResult: {
+        hit: true,
+        key: 'cache-key',
+        restoredPath: '/storage',
+        corrupted: false,
+        source: 'cache',
+        ...(objectStoreRead === undefined ? {} : {objectStoreRead}),
+        ...(objectStoreEtag === undefined ? {} : {objectStoreEtag}),
+      },
+      cacheStatus: 'hit',
+      serverHandle: {url: 'http://127.0.0.1:4096', shutdown: vi.fn()} as unknown as OpenCodeV2ServerHandle,
+    })
+
+    await run()
+
+    return vi.mocked(runCleanup).mock.calls[0]?.[0]
+  }
+
+  it('tells cleanup the object-store read failed when the restore reports a failed read', async () => {
+    // #given a restore that fell back to the Actions cache after the store could not be read
+    // #when the run reaches cleanup
+    const options = await cleanupOptionsAfterRestore('failed')
+
+    // #then cleanup is told to withhold the publish
+    expect(options?.objectStoreReadFailed).toBe(true)
+  })
+
+  it.each([
+    ['restored', '"etag-1"'],
+    ['empty', undefined],
+    [undefined, undefined],
+  ] as const)(
+    'tells cleanup the read did not fail when the restore reports %s',
+    async (objectStoreRead, objectStoreEtag) => {
+      // #given a restore whose object-store read did not fail
+      // #when the run reaches cleanup
+      const options = await cleanupOptionsAfterRestore(objectStoreRead, objectStoreEtag)
+
+      // #then publishing is not withheld
+      expect(options?.objectStoreReadFailed).toBe(false)
+    },
+  )
+
+  it('tells cleanup the read failed when the restore got the database but no ETag to condition the upload on', async () => {
+    // #given a restored database with no ETag, so the upload could only be unconditional
+    // #when the run reaches cleanup
+    const options = await cleanupOptionsAfterRestore('restored')
+
+    // #then the publish is withheld like a failed read, and nothing is conditioned on a missing generation
+    expect(options?.objectStoreReadFailed).toBe(true)
+    expect(options?.objectStoreBase).toBeUndefined()
+  })
+
+  it('hands cleanup the restored ETag as the base the session upload is conditional on', async () => {
+    // #given a restore that read the database at one ETag
+    // #when the run reaches cleanup
+    const options = await cleanupOptionsAfterRestore('restored', '"etag-1"')
+
+    // #then cleanup carries it, so the save's upload is `ifMatch` that ETag
+    expect(options?.objectStoreBase).toEqual({kind: 'restored', etag: '"etag-1"'})
+  })
+
+  it('hands cleanup a create-only base after a confirmed-empty restore', async () => {
+    // #given a restore that found the store empty
+    // #when the run reaches cleanup
+    const options = await cleanupOptionsAfterRestore('empty')
+
+    // #then the save's upload is `ifNoneMatch: '*'`
+    expect(options?.objectStoreBase).toEqual({kind: 'empty'})
+  })
+})

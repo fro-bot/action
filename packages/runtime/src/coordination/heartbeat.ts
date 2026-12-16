@@ -3,13 +3,12 @@ import type {Result} from '../shared/types.js'
 import type {LockOwnership} from './lock-adoption.js'
 import type {CoordinationConfig, LockRecord, RunState} from './types.js'
 
-import {buildObjectStoreKey} from '../object-store/key-builder.js'
 import {err, ok} from '../shared/types.js'
 import {requireConditionalPut, requireGetObject, resolveGetObject} from './adapter-guards.js'
 import {createLeaseLoop} from './lease-loop.js'
 import {createLockAdopter} from './lock-adoption.js'
 import {renewLease} from './lock.js'
-import {parseRunState, RUN_STATE_TAG} from './run-state.js'
+import {getRunKey, parseRunState, RUN_STATE_TAG} from './run-state.js'
 
 /**
  * The total time `stop()` spends waiting on an in-flight tick and then reading the final snapshot before it gives up.
@@ -100,15 +99,6 @@ export interface HeartbeatController {
    */
   readonly stop: () => Promise<Result<HeartbeatStopResult, HeartbeatStopError>>
   readonly isRunning: boolean
-}
-
-function getRunKey(config: CoordinationConfig, identity: string, repo: string, runId: string): Result<string, Error> {
-  const key = buildObjectStoreKey(config.storeConfig, identity, repo, 'runs', `${runId}.json`)
-  if (key.success === false) {
-    return err(key.error)
-  }
-
-  return ok(key.data)
 }
 
 /**

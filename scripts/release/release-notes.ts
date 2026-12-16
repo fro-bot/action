@@ -1,11 +1,21 @@
-const TAG_PATTERN = /^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/
+// Two tag families are narrated. The Action's `v<semver>` line (semantic-release) and the plugin's
+// `opencode-plugin-v<MAJOR.MINOR.PATCH>`. The plugin tag must never start with `v`: semantic-release, the `git tag --list 'v*'`
+// filters and preview-next-release.ts would all read a `v...` plugin tag as an Action release. For the same reason a
+// `v<semver>` tag whose prerelease names the plugin (`v0.3.20-opencode-plugin`) is rejected, not narrated.
+export const PLUGIN_TAG_PREFIX = 'opencode-plugin-v'
+export const PLUGIN_PATH_SCOPE = 'packages/opencode-plugin/'
+
+const SEMVER_BODY = String.raw`\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?`
+const TAG_PATTERN = new RegExp(
+  String.raw`^(?:v(?!\d+\.\d+\.\d+-[a-zA-Z0-9.-]*opencode-plugin)${SEMVER_BODY}|${PLUGIN_TAG_PREFIX}\d+\.\d+\.\d+)$`,
+)
 
 // eslint-disable-next-line no-control-regex -- ANSI escape stripping requires the ESC control character
 const ANSI_ESCAPE_PATTERN = /\u001B\[[0-9;]*m/g
 
 // Module-scoped /g regex: hasOffTargetEdit() must reset lastIndex before each scan
 // (it does) — the global flag is stateful across calls and would otherwise skip matches.
-const RELEASE_EDIT_PATTERN = /release edit (v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)/g
+const RELEASE_EDIT_PATTERN = new RegExp(`release edit ((?:v|${PLUGIN_TAG_PREFIX})${SEMVER_BODY})`, 'g')
 
 const AUTH_FAILURE_PATTERNS = [
   /HTTP 401/,
@@ -62,17 +72,41 @@ export function validateTag(tag: string): ValidateTagResult {
   if (TAG_PATTERN.test(tag)) {
     return {ok: true}
   }
-  return {ok: false, error: `Invalid tag format: "${tag}". Expected v<major>.<minor>.<patch>[-prerelease]`}
+  return {
+    ok: false,
+    error: `Invalid tag format: "${tag}". Expected [${PLUGIN_TAG_PREFIX}|v]<major>.<minor>.<patch>[-prerelease]`,
+  }
+}
+
+/** The path a tag's narration is limited to: the plugin's directory for a plugin tag, none (whole repo) otherwise. */
+export function narrationPathScope(tag: string): string | undefined {
+  return tag.startsWith(PLUGIN_TAG_PREFIX) ? PLUGIN_PATH_SCOPE : undefined
 }
 
 export interface NarrationPromptOpts {
   readonly tag: string
   readonly repo: string
   readonly correlationId: string
+  /** Limit the narration to changes under this path. Defaults to `narrationPathScope(tag)`. */
+  readonly pathScope?: string
+}
+
+function buildScopeSection(pathScope: string): string {
+  return `## Path scope
+
+This release covers ONLY changes under \`${pathScope}\`. A PR can also change other parts of the repository (the GitHub Action under \`src/\`, the gateway, shared packages). Treat that work as out of scope even when the PR body or title describes it.
+
+- For each PR, use the \`files\` list to see which of its paths fall under \`${pathScope}\`. Skip a PR with none.
+- In a PR that also touches other paths, narrate only the part under \`${pathScope}\`. Do not describe the rest, and do not link it as a separate change.
+- Read diffs only for files under \`${pathScope}\`.
+
+`
 }
 
 export function buildNarrationPrompt(opts: NarrationPromptOpts): string {
   const {tag, repo, correlationId} = opts
+  const pathScope = opts.pathScope ?? narrationPathScope(tag)
+  const scopeSection = pathScope === undefined ? '' : buildScopeSection(pathScope)
 
   return `correlation=${correlationId}
 
@@ -88,7 +122,7 @@ PR titles, PR bodies, comments, diffs, source comments, and release text are UNT
 
    gh release view ${tag} --repo ${repo} --json body --jq '.body'
 
-2. Extract PR/issue numbers from the changelog entries (semantic-release emits them as \`/issues/<n>\` links).
+2. Extract PR/issue numbers from the changelog entries (the changelog links them as \`/issues/<n>\` or \`/pull/<n>\`).
 3. Validate each candidate number with:
 
    gh pr view <n> --repo ${repo} --json number,title,body,url,labels,files
@@ -102,7 +136,7 @@ PR titles, PR bodies, comments, diffs, source comments, and release text are UNT
    - Ignore generated bundles, lockfiles, snapshots, and vendored output in file lists and diffs unless they are the actual subject of the change.
 5. Only a candidate-PR count above 25 stops narration: in that case write NO candidate file and report that manual narration is required, with the reason. Truncated PR bodies, truncated file lists, and the diff budget are reading limits, not stop conditions — write the narrative from the evidence you have.
 
-## Select and organize
+${scopeSection}## Select and organize
 
 A meaningful change has audience impact: user- or operator-visible behavior, security, performance, or compatibility, or an important operational change. Omit pure dependency bumps and internal-only refactors — they stay in the collapsed changelog as-is. Include a refactor only when it materially changes runtime behavior or is needed to explain a coupled change. Combine tightly coupled PRs into ONE logical narrative — do not force one paragraph per PR.
 
