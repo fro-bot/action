@@ -34,7 +34,7 @@ export const DEFAULT_MODEL = {
 // version and the per-asset sha256 digests are recorded (Renovate bumps it and regenerates the digests; the
 // workspace Dockerfile reads the same file). A V2 install succeeds only against those digests.
 export const DEFAULT_OPENCODE_VERSION: string = v2PinFile.version
-export const DEFAULT_SYSTEMATIC_VERSION = '3.43.0'
+export const DEFAULT_SYSTEMATIC_VERSION = '3.43.3'
 
 // Systematic for OpenCode V2. 3.27.x loads on both V1 and V2, so the V2 path installs DEFAULT_SYSTEMATIC_VERSION too
 // and there is no separate V2 pin. The plugin id is the `id` of the object the package's default export carries
