@@ -377,7 +377,7 @@ describe('restoreCache', () => {
     await expect(fs.access(path.join(path.dirname(storagePath), 'opencode.db'))).rejects.toThrow()
   })
 
-  it('falls through to cache when object store restores only sidecars, deleting the untrusted downloaded wal first', async () => {
+  it('falls through to cache when the object store lists only sidecars, never downloading the untrusted wal', async () => {
     // #given an object store with a sidecar but no main session database
     await fs.mkdir(storagePath, {recursive: true})
     await fs.writeFile(path.join(storagePath, 'session.db'), 'cached-state')
@@ -408,20 +408,19 @@ describe('restoreCache', () => {
       storeAdapter,
     })
 
-    // #then sidecars are not authoritative and the Actions cache is used. The downloaded
-    // write-ahead log is untrusted (no main db arrived beside it to pair it with) and is
-    // deleted immediately after the object-store sync returns, not left on disk for
-    // whatever the Actions cache restores next to be paired with.
+    // #then sidecars are not authoritative and the Actions cache is used. The write-ahead
+    // log is untrusted (no main db arrived beside it to pair it with), so it is never
+    // downloaded and cannot be left on disk for whatever the Actions cache restores next.
     expect(result).toMatchObject({hit: true, source: 'cache', key: 'cache-key'})
     // the V2 listing only
     expect(storeList).toHaveBeenCalledTimes(1)
-    expect(storeDownload).toHaveBeenCalledTimes(1)
+    expect(storeDownload).not.toHaveBeenCalled()
     await expect(fs.access(path.join(path.dirname(storagePath), 'opencode.db-wal'))).rejects.toThrow()
     expect(cacheRestore).toHaveBeenCalledTimes(1)
     expect(storeList.mock.invocationCallOrder[0]).toBeLessThan(cacheRestore.mock.invocationCallOrder[0] ?? 0)
   })
 
-  it('deletes a sidecar-only object-store wal even when the Actions cache also misses (fresh db never pairs with a stale log)', async () => {
+  it('never downloads a sidecar-only object-store wal, even when the Actions cache also misses (fresh db never pairs with a stale log)', async () => {
     // #given an object store with only a stale write-ahead log sidecar, and an Actions
     // cache that also misses — the harder ordering case: restoreCache's own miss branch
     // (restoredKey == null) never touches storagePath's sibling directory, so a wal left
@@ -450,9 +449,10 @@ describe('restoreCache', () => {
       storeAdapter,
     })
 
-    // #then the restore is a genuine miss, and no stale write-ahead log survives to be
+    // #then the restore is a genuine miss, and no stale write-ahead log is fetched to be
     // paired with a database OpenCode has not created yet
     expect(result).toMatchObject({hit: false, source: null})
+    expect(storeDownload).not.toHaveBeenCalled()
     await expect(fs.access(path.join(path.dirname(storagePath), 'opencode.db-wal'))).rejects.toThrow()
   })
 

@@ -22,10 +22,9 @@ import {validateDownloadPath} from './validation.js'
 // transport) could overwrite a fresh opencode.db while an older opencode.db-wal object
 // from a prior generation sat untouched at the same key -- see DB_V2_TRANSPORTABLE_BASENAMES
 // in ../session/version.js for the full reasoning and the failure modes that motivated it.
-// Download stays tolerant of both sidecars (syncSessionsFromStore below downloads whatever
-// the store lists, unfiltered) so objects uploaded before this change still restore; the
-// restore path (src/services/cache/restore.ts) is what deletes a downloaded write-ahead
-// log locally before anything opens the database.
+// Download fetches the canonical database key only (syncSessionsFromStore below): a legacy sidecar
+// object is deleted unread by the restore path (src/services/cache/restore.ts), and a second key
+// that normalizes to the database's local path would swap its bytes under the canonical ETag.
 //
 // Sessions live under the `sessions-v2/` content type. Objects an older (V1) run left under `sessions/` are neither
 // listed nor downloaded, and are not deleted.
@@ -214,9 +213,17 @@ export async function syncSessionsFromStore(
   let mainDbFailed = false
   let mainDbEtag: string | undefined
   const canonicalMainDbKey = `${prefix}${DB_V2_MAIN_BASENAME}`
-  const mainDbLocalPath = path.resolve(dbDirectory, DB_V2_MAIN_BASENAME)
+  let skipped = 0
 
   for (const key of listedKeys.data) {
+    // Only the canonical database is fetched, by its exact key. Any other key that normalizes to the same local file
+    // (`./opencode.db`, `x/../opencode.db`, a case alias on a case-insensitive disk) would replace the bytes under the
+    // canonical key's ETag, which the upload is conditional on. The sidecars restore deletes unread are not fetched either.
+    if (key !== canonicalMainDbKey) {
+      skipped++
+      continue
+    }
+
     const relativePath = key.startsWith(prefix) ? key.slice(prefix.length) : key
     const localPathResult = validateDownloadPath(dbDirectory, relativePath)
 
@@ -227,13 +234,6 @@ export async function syncSessionsFromStore(
         key,
         error: toErrorMessage(localPathResult.error),
       })
-      continue
-    }
-
-    // The local database path belongs to the canonical key alone: another key that normalizes to it (`<prefix>/opencode.db`,
-    // `<prefix>x/../opencode.db`) would replace the bytes under the canonical key's ETag, which the upload is conditional on.
-    if (key !== canonicalMainDbKey && path.resolve(localPathResult.data) === mainDbLocalPath) {
-      logger.warning('Skipped object store session key that resolves to the canonical database path', {key})
       continue
     }
 
@@ -259,6 +259,10 @@ export async function syncSessionsFromStore(
       localPath: localPathResult.data,
       error: toErrorMessage(downloadResult.error),
     })
+  }
+
+  if (skipped > 0) {
+    logger.warning('Skipped object store session keys other than the canonical database', {prefix, skipped})
   }
 
   return {downloaded, failed, mainDbRestored, mainDbFailed, ...(mainDbEtag === undefined ? {} : {mainDbEtag})}

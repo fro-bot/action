@@ -54,10 +54,9 @@ export const DB_V2_FAMILY_BASENAMES: readonly string[] = [DB_V2_MAIN_BASENAME, D
  * (`packages/runtime/src/object-store/content-sync.ts`), so it does not need to
  * distinguish the two transports itself.
  *
- * Download stays unfiltered (`syncSessionsFromStore` downloads whatever `list` returns),
- * so an object store still holding a write-ahead log object from before this change
- * continues to restore; the restore path is what deletes it locally before anything opens
- * the database (see `deleteDownloadedObjectStoreWal` in `src/services/cache/restore.ts`).
+ * Download fetches only the canonical database key (`syncSessionsFromStore`), so a write-ahead
+ * log object left from before this change is never restored; `deleteDownloadedObjectStoreWal`
+ * in `src/services/cache/restore.ts` still clears any log already on disk.
  */
 export const DB_V2_TRANSPORTABLE_BASENAMES: readonly string[] = [DB_V2_MAIN_BASENAME]
 

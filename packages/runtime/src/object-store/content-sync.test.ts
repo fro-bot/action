@@ -303,15 +303,16 @@ describe('content sync', () => {
     expect(logger.warning).toHaveBeenCalledWith('Failed to upload run metadata to object store', expect.any(Object))
   })
 
-  it('reports the ETag of the canonical database only, not a sidecar', async () => {
+  it('fetches the canonical database only: a legacy sidecar is not downloaded and reports no ETag', async () => {
     const list = vi.fn<ObjectStoreAdapter['list']>(async () =>
-      ok([`${prefixV2}opencode.db`, `${prefixV2}opencode.db-wal`]),
+      ok([`${prefixV2}opencode.db`, `${prefixV2}opencode.db-wal`, `${prefixV2}opencode.db-shm`]),
     )
     const download = vi.fn<ObjectStoreAdapter['download']>(async (key: string, localPath: string) => {
       await fs.mkdir(path.dirname(localPath), {recursive: true})
       await fs.writeFile(localPath, key)
       return ok({etag: key.endsWith('-wal') ? '"wal-etag"' : '"db-etag"'})
     })
+    const logger = createLogger()
 
     const result = await syncSessionsFromStore(
       createAdapter({list, download}),
@@ -319,58 +320,67 @@ describe('content sync', () => {
       'github',
       'owner/repo',
       storagePath,
-      createLogger(),
+      logger,
     )
 
     expect(result).toEqual({
-      downloaded: 2,
+      downloaded: 1,
       failed: 0,
       mainDbRestored: true,
       mainDbFailed: false,
       mainDbEtag: '"db-etag"',
     })
+    expect(download.mock.calls.map(([key]) => key)).toEqual([`${prefixV2}opencode.db`])
+    await expect(fs.access(path.join(path.dirname(storagePath), 'opencode.db-wal'))).rejects.toThrow()
+    expect(logger.warning).toHaveBeenCalledWith(expect.stringContaining('Skipped object store session keys'), {
+      prefix: prefixV2,
+      skipped: 2,
+    })
   })
 
-  it.each([`${prefixV2}./opencode.db`, `${prefixV2}x/../opencode.db`])(
-    'never downloads a non-canonical key that resolves to the canonical database path (%s)',
-    async collidingKey => {
-      // #given the canonical key listed first and a colliding key second
-      const list = vi.fn<ObjectStoreAdapter['list']>(async () => ok([`${prefixV2}opencode.db`, collidingKey]))
-      const download = vi.fn<ObjectStoreAdapter['download']>(async (key: string, localPath: string) => {
-        await fs.mkdir(path.dirname(localPath), {recursive: true})
-        await fs.writeFile(localPath, key)
-        return ok({etag: key === `${prefixV2}opencode.db` ? '"db-etag"' : '"impostor-etag"'})
-      })
-      const logger = createLogger()
+  it.each([
+    ['a mixed-case alias', [`${prefixV2}z/../OpenCode.db`]],
+    ['the round-1 aliases', [`${prefixV2}./opencode.db`, `${prefixV2}x/../opencode.db`]],
+    ['a nested copy', [`${prefixV2}backup/opencode.db`]],
+  ])('downloads only the exact canonical key, never %s', async (_label, aliases) => {
+    // #given the canonical key listed first and the colliding keys after it
+    const canonicalKey = `${prefixV2}opencode.db`
+    const list = vi.fn<ObjectStoreAdapter['list']>(async () => ok([canonicalKey, ...aliases]))
+    const download = vi.fn<ObjectStoreAdapter['download']>(async (key: string, localPath: string) => {
+      await fs.mkdir(path.dirname(localPath), {recursive: true})
+      await fs.writeFile(localPath, key)
+      return ok({etag: key === canonicalKey ? '"db-etag"' : '"impostor-etag"'})
+    })
+    const logger = createLogger()
 
-      // #when
-      const result = await syncSessionsFromStore(
-        createAdapter({list, download}),
-        config,
-        'github',
-        'owner/repo',
-        storagePath,
-        logger,
-      )
+    // #when
+    const result = await syncSessionsFromStore(
+      createAdapter({list, download}),
+      config,
+      'github',
+      'owner/repo',
+      storagePath,
+      logger,
+    )
 
-      // #then only the canonical object was fetched: the local bytes and the reported ETag are its
-      expect(download).toHaveBeenCalledTimes(1)
-      expect(download.mock.calls[0]?.[0]).toBe(`${prefixV2}opencode.db`)
-      await expect(fs.readFile(path.join(path.dirname(storagePath), 'opencode.db'), 'utf8')).resolves.toBe(
-        `${prefixV2}opencode.db`,
-      )
-      expect(result).toEqual({
-        downloaded: 1,
-        failed: 0,
-        mainDbRestored: true,
-        mainDbFailed: false,
-        mainDbEtag: '"db-etag"',
-      })
-      expect(logger.warning).toHaveBeenCalledTimes(1)
-    },
-  )
+    // #then only the canonical object was fetched: the local bytes and the reported ETag are its
+    expect(download.mock.calls.map(([key]) => key)).toEqual([canonicalKey])
+    await expect(fs.readFile(path.join(path.dirname(storagePath), 'opencode.db'), 'utf8')).resolves.toBe(canonicalKey)
+    expect(result).toEqual({
+      downloaded: 1,
+      failed: 0,
+      mainDbRestored: true,
+      mainDbFailed: false,
+      mainDbEtag: '"db-etag"',
+    })
+    expect(logger.warning).toHaveBeenCalledTimes(1)
+    expect(logger.warning).toHaveBeenCalledWith(expect.stringContaining('Skipped object store session keys'), {
+      prefix: prefixV2,
+      skipped: aliases.length,
+    })
+  })
 
-  it('downloads all keys returned by list', async () => {
+  it('downloads only the canonical key from a listing that also holds sidecars', async () => {
     const list = vi.fn<ObjectStoreAdapter['list']>(async () =>
       ok([
         'fro-bot-state/github/owner/repo/sessions-v2/opencode.db',
@@ -387,16 +397,16 @@ describe('content sync', () => {
 
     const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
-    expect(result).toEqual({downloaded: 3, failed: 0, mainDbRestored: true, mainDbFailed: false})
+    expect(result).toEqual({downloaded: 1, failed: 0, mainDbRestored: true, mainDbFailed: false})
     expect(list).toHaveBeenCalledWith('fro-bot-state/github/owner/repo/sessions-v2/', {requireComplete: true})
-    expect(download).toHaveBeenCalledTimes(3)
+    expect(download).toHaveBeenCalledTimes(1)
     const currentDbDir = path.dirname(storagePath)
     await expect(fs.readFile(path.join(currentDbDir, 'opencode.db'), 'utf8')).resolves.toContain('opencode.db')
-    await expect(fs.readFile(path.join(currentDbDir, 'opencode.db-wal'), 'utf8')).resolves.toContain('opencode.db-wal')
-    await expect(fs.readFile(path.join(currentDbDir, 'opencode.db-shm'), 'utf8')).resolves.toContain('opencode.db-shm')
+    await expect(fs.access(path.join(currentDbDir, 'opencode.db-wal'))).rejects.toThrow()
+    await expect(fs.access(path.join(currentDbDir, 'opencode.db-shm'))).rejects.toThrow()
   })
 
-  it('rejects keys that fail path traversal validation', async () => {
+  it('skips a key that escapes the storage root, without downloading it', async () => {
     const logger = createLogger()
     const download = vi.fn(async () => ok(undefined))
     const adapter = createAdapter({
@@ -406,9 +416,12 @@ describe('content sync', () => {
 
     const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, logger)
 
-    expect(result).toEqual({downloaded: 0, failed: 1, mainDbRestored: false, mainDbFailed: false})
+    expect(result).toEqual({downloaded: 0, failed: 0, mainDbRestored: false, mainDbFailed: false})
     expect(download).not.toHaveBeenCalled()
-    expect(logger.warning).toHaveBeenCalledWith('Rejected object store session key during download', expect.any(Object))
+    expect(logger.warning).toHaveBeenCalledWith(expect.stringContaining('Skipped object store session keys'), {
+      prefix: 'fro-bot-state/github/owner/repo/sessions-v2/',
+      skipped: 1,
+    })
   })
 
   it('returns downloaded 0 on empty list', async () => {
@@ -427,7 +440,7 @@ describe('content sync', () => {
     expect(result).toEqual({downloaded: 0, failed: 1, mainDbRestored: false, mainDbFailed: true})
   })
 
-  it('reports the main database failed when the canonical download fails, even if a nested copy downloads', async () => {
+  it('reports the main database failed when the canonical download fails, and does not fall back to a nested copy', async () => {
     const prefix = 'fro-bot-state/github/owner/repo/sessions-v2/'
     const download = vi.fn<ObjectStoreAdapter['download']>(async (key: string, localPath: string) => {
       if (key === `${prefix}opencode.db`) return err(new Error('Throttled'))
@@ -442,19 +455,22 @@ describe('content sync', () => {
 
     const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
-    expect(result).toEqual({downloaded: 1, failed: 1, mainDbRestored: false, mainDbFailed: true})
+    expect(result).toEqual({downloaded: 0, failed: 1, mainDbRestored: false, mainDbFailed: true})
+    expect(download.mock.calls.map(([key]) => key)).toEqual([`${prefix}opencode.db`])
   })
 
-  it('does not count a sidecar download failure against the main database', async () => {
+  it('treats a sidecar-only listing as no main database, without downloading the sidecar', async () => {
     const prefix = 'fro-bot-state/github/owner/repo/sessions-v2/'
+    const download = vi.fn<ObjectStoreAdapter['download']>(async () => err(new Error('Throttled')))
     const adapter = createAdapter({
       list: async () => ok([`${prefix}opencode.db-wal`]),
-      download: async () => err(new Error('Throttled')),
+      download,
     })
 
     const result = await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
-    expect(result).toEqual({downloaded: 0, failed: 1, mainDbRestored: false, mainDbFailed: false})
+    expect(result).toEqual({downloaded: 0, failed: 0, mainDbRestored: false, mainDbFailed: false})
+    expect(download).not.toHaveBeenCalled()
   })
 })
 

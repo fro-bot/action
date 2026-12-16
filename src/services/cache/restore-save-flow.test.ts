@@ -545,12 +545,11 @@ describe('restore/save object-store integration flow', () => {
     holder.close()
   })
 
-  it('deletes the downloaded write-ahead log even when the object-store download loop throws partway through (regression: deletion previously lived inside the try it could never reach)', async () => {
+  it('never downloads the write-ahead log, and none survives, when the canonical object-store download throws (regression: deletion previously lived inside the try it could never reach)', async () => {
     // #given an object-store restore where the canonical opencode.db download throws
     // (content-sync.ts's real throw site, fs.mkdir/download per key, under ENOSPC/EACCES) while
-    // opencode.db-wal, listed after it, downloads successfully. A throw on a non-canonical key no
-    // longer aborts the restore, so the canonical key is the one whose throw sends the run to the
-    // Actions cache; the wal still lands on disk, proving it was downloaded and not merely absent.
+    // opencode.db-wal is listed after it. Only the canonical key is ever fetched, so the wal is
+    // never downloaded; the throw sends the run to the Actions cache.
     const store = createInMemoryStoreAdapter({
       initialObjects: new Map([
         ['fro-bot-state/github/owner/repo/sessions-v2/opencode.db', Buffer.from('object-store-db')],
@@ -592,6 +591,9 @@ describe('restore/save object-store integration flow', () => {
     // #then the object-store throw is treated as a miss and the Actions cache wins, but --
     // the property this test exists to pin -- the write-ahead log downloaded moments
     // earlier from the object store does not survive to be paired with it
+    expect(store.download.mock.calls.map(([key]) => key)).toEqual([
+      'fro-bot-state/github/owner/repo/sessions-v2/opencode.db',
+    ])
     expect(restoreResult).toMatchObject({hit: true, source: 'cache', key: 'actions-cache-key'})
     expect(actionsCacheRestore).toHaveBeenCalledTimes(1)
     await expect(fs.readFile(dbPath, 'utf8')).resolves.toBe('actions-cache-db')
