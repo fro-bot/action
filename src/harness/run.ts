@@ -5,6 +5,7 @@ import type {
   OutputModeRequestState,
   OwnershipLedger,
   ResponseMode,
+  SessionStoreBase,
 } from '@fro-bot/runtime'
 import type {ReactionContext} from '../features/agent/types.js'
 import type {AttachmentResult} from '../features/attachments/index.js'
@@ -22,7 +23,7 @@ import type {InvocationOutcome, InvocationVerificationFacts} from './outcome.js'
 import type {SandboxLifecycle, SandboxReleaseResult, SandboxSignalTrace} from './phases/sandbox-lifecycle.js'
 import process from 'node:process'
 import * as core from '@actions/core'
-import {buildLogicalKey} from '@fro-bot/runtime'
+import {buildLogicalKey, toSessionStoreBase} from '@fro-bot/runtime'
 import {createScrubber} from '@fro-bot/runtime/tracing/scrub'
 import {exportableSessionId} from '@fro-bot/runtime/tracing/session-id'
 import {applyTerminalReaction} from '../features/agent/index.js'
@@ -314,6 +315,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
   let persistenceDeclineReason: string | undefined
   // The restore could not read the object store, so the cleanup save must not publish over it (see CleanupPhaseOptions).
   let objectStoreReadFailed = false
+  let objectStoreBase: SessionStoreBase | undefined
   // Positive evidence that this invocation restored the cache and started the V2 server. Until then the OpenCode data on
   // the runner is whatever it already held (a persistent runner keeps its own), not this run's history, so no phase
   // before this point may persist it: the cleanup save and the post hook's retry both key off this.
@@ -691,6 +693,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     }
     serverHandleV2 = cacheRestore.serverHandle
     objectStoreReadFailed = cacheRestore.cacheResult.objectStoreRead === 'failed'
+    objectStoreBase = toSessionStoreBase(cacheRestore.cacheResult)
     sandboxLifecycle = cacheRestore.sandbox ?? sandboxLifecycle
     sessionStateVouched = true
     // Armed here and nowhere earlier: the post hook retries a save only for a run that got this far.
@@ -1051,6 +1054,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
       leaseRenewal,
       skipSessionPersistence,
       objectStoreReadFailed,
+      ...(objectStoreBase === undefined ? {} : {objectStoreBase}),
       sandboxOutputUntrusted,
       isolatedRun: isolationRequested || sandboxLifecycle !== null,
       logSnapshotPath,

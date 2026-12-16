@@ -133,15 +133,18 @@ function cacheSaveResultRemediation(
  *   or routing skip).
  * - `store-read-failed`: the main step's cleanup, for a lease holder whose object-store read failed at restore, so the
  *   session it holds may be older than the one in the store.
- * In all, the shared session object is written with an unconditional upload, so publishing without the
- * lease could overwrite a newer session from a later or concurrent run.
+ * - `store-changed`: the main step's save, whose conditional upload was refused because the stored session database changed
+ *   after this run restored it (another run published in between).
+ * The first three publish without the guarantee that the stored session is the one this run restored, so they could
+ * overwrite a newer session from a later or concurrent run.
  */
-export type StorePublishWithheldReason = 'lease-released' | 'lease-not-acquired' | 'store-read-failed'
+export type StorePublishWithheldReason = 'lease-released' | 'lease-not-acquired' | 'store-read-failed' | 'store-changed'
 
 const STORE_PUBLISH_WITHHELD_LABELS = {
   'lease-released': 'lease released',
   'lease-not-acquired': 'no lease acquired',
   'store-read-failed': 'object store read failed',
+  'store-changed': 'stored database changed',
 } as const satisfies Record<StorePublishWithheldReason, string>
 
 const STORE_PUBLISH_WITHHELD_NOTES = {
@@ -149,6 +152,8 @@ const STORE_PUBLISH_WITHHELD_NOTES = {
     'The object store was not written by the post-action retry: the main step already released the coordination lease, and publishing the session without it could overwrite a newer session from a later run. Only the Actions cache was retried.',
   'lease-not-acquired':
     'The object store was not written: this run never acquired the coordination lease, and publishing the session without it could overwrite a newer session from a concurrent run. Only the Actions cache was written.',
+  'store-changed':
+    'The object store was not written: the stored session database changed after this run restored it, so publishing the copy this run holds would have overwritten a newer session. Only the Actions cache was written.',
   'store-read-failed':
     'The object store was not written: it could not be read at restore, so the session this run held may be older than the one in the store, and publishing it could overwrite the newer one.',
 } as const satisfies Record<StorePublishWithheldReason, string>

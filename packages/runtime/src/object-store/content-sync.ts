@@ -1,5 +1,4 @@
 import type {Logger} from '../shared/logger.js'
-import type {ContentType, ObjectStoreAdapter, ObjectStoreConfig} from './types.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -7,6 +6,13 @@ import {DB_V2_MAIN_BASENAME, DB_V2_TRANSPORTABLE_BASENAMES} from '../session/ver
 import {toErrorMessage} from '../shared/errors.js'
 import {err} from '../shared/types.js'
 import {buildObjectStoreKey} from './key-builder.js'
+import {
+  isPreconditionFailedError,
+  type ContentType,
+  type ObjectStoreAdapter,
+  type ObjectStoreConfig,
+  type UploadCondition,
+} from './types.js'
 import {validateDownloadPath} from './validation.js'
 
 // The transportable subset is the main database file only. It excludes opencode.db-shm, a
@@ -61,6 +67,37 @@ function toArtifactKey(prefix: string, runId: string, relativePath: string): str
   return `${prefix}${runId}/${normalizedRelativePath}`
 }
 
+/**
+ * The canonical session database the store held when this run read it: the object with that ETag, or none at all. The
+ * upload of `opencode.db` is conditional on it, so a store that changed since cannot be overwritten.
+ */
+export type SessionStoreBase = {readonly kind: 'restored'; readonly etag: string} | {readonly kind: 'empty'}
+
+/**
+ * The base a restore's result gives the save. A restored database with no reported ETag has no generation to condition
+ * on (S3 always reports one), and an unreadable store is withheld by the caller, so both yield no base.
+ */
+export function toSessionStoreBase(read: {
+  readonly objectStoreRead?: 'restored' | 'empty' | 'failed'
+  readonly objectStoreEtag?: string | undefined
+}): SessionStoreBase | undefined {
+  if (read.objectStoreRead === 'empty') return {kind: 'empty'}
+  if (read.objectStoreRead === 'restored' && read.objectStoreEtag !== undefined) {
+    return {kind: 'restored', etag: read.objectStoreEtag}
+  }
+  return undefined
+}
+
+function toUploadCondition(base: SessionStoreBase | undefined): UploadCondition | undefined {
+  if (base === undefined) return undefined
+  return base.kind === 'restored' ? {ifMatch: base.etag} : {ifNoneMatch: '*'}
+}
+
+/**
+ * Uploads the session database. With a `base`, the canonical database upload is conditional on it and a precondition
+ * failure counts as `conflicted` (one warning, the stored object untouched), not `failed`. Without one the upload is
+ * unconditional.
+ */
 export async function syncSessionsToStore(
   adapter: ObjectStoreAdapter,
   config: ObjectStoreConfig,
@@ -68,15 +105,17 @@ export async function syncSessionsToStore(
   repo: string,
   sessionStoragePath: string,
   logger: Logger,
-): Promise<{uploaded: number; failed: number}> {
+  base?: SessionStoreBase,
+): Promise<{uploaded: number; failed: number; conflicted: number}> {
   const prefix = buildSessionsPrefix(config, identity, repo)
   if (prefix == null) {
     logger.warning('Failed to build object store sessions prefix for upload', {identity, repo})
-    return {uploaded: 0, failed: 0}
+    return {uploaded: 0, failed: 0, conflicted: 0}
   }
 
   let uploaded = 0
   let failed = 0
+  let conflicted = 0
 
   for (const fileName of DB_V2_TRANSPORTABLE_BASENAMES) {
     const localPath = getSessionDbPath(sessionStoragePath, fileName)
@@ -86,9 +125,19 @@ export async function syncSessionsToStore(
       continue
     }
 
-    const result = await adapter.upload(`${prefix}${fileName}`, localPath)
+    const condition = fileName === DB_V2_MAIN_BASENAME ? toUploadCondition(base) : undefined
+    const result = await adapter.upload(`${prefix}${fileName}`, localPath, condition)
     if (result.success) {
       uploaded++
+      continue
+    }
+
+    if (condition !== undefined && isPreconditionFailedError(result.error)) {
+      conflicted++
+      logger.warning(
+        'Skipped the object store session publish: the stored session database changed since this run restored it',
+        {key: `${prefix}${fileName}`, condition},
+      )
       continue
     }
 
@@ -100,7 +149,7 @@ export async function syncSessionsToStore(
     })
   }
 
-  return {uploaded, failed}
+  return {uploaded, failed, conflicted}
 }
 
 /**
@@ -114,6 +163,8 @@ export interface SessionsFromStoreResult {
   readonly failed: number
   readonly mainDbRestored: boolean
   readonly mainDbFailed: boolean
+  /** The ETag of the canonical database as downloaded, for the upload's condition; absent unless `mainDbRestored` and the store reported one. */
+  readonly mainDbEtag?: string
 }
 
 export async function syncSessionsFromStore(
@@ -149,6 +200,7 @@ export async function syncSessionsFromStore(
   let failed = 0
   let mainDbRestored = false
   let mainDbFailed = false
+  let mainDbEtag: string | undefined
   const canonicalMainDbKey = `${prefix}${DB_V2_MAIN_BASENAME}`
 
   for (const key of listedKeys.data) {
@@ -175,6 +227,7 @@ export async function syncSessionsFromStore(
       downloaded++
       if (key === canonicalMainDbKey) {
         mainDbRestored = true
+        mainDbEtag = downloadResult.data?.etag
       }
       continue
     }
@@ -188,7 +241,7 @@ export async function syncSessionsFromStore(
     })
   }
 
-  return {downloaded, failed, mainDbRestored, mainDbFailed}
+  return {downloaded, failed, mainDbRestored, mainDbFailed, ...(mainDbEtag === undefined ? {} : {mainDbEtag})}
 }
 
 export async function syncArtifactsToStore(

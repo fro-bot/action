@@ -9,6 +9,7 @@ import * as path from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {fileURLToPath} from 'node:url'
 import * as core from '@actions/core'
+import {createObjectStoreOperationError, toSessionStoreBase} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createRecordingTracer} from '../../shared/lifecycle-tracer.testing.js'
 import {err, ok} from '../../shared/types.js'
@@ -89,19 +90,38 @@ function createInMemoryStoreAdapter(options?: {
 }): {
   adapter: ObjectStoreAdapter
   objects: Map<string, Buffer>
+  /** Another writer replaces the object: new contents, new ETag. */
+  overwrite: (key: string, contents: Buffer) => void
   upload: ReturnType<typeof vi.fn<ObjectStoreAdapter['upload']>>
   download: ReturnType<typeof vi.fn<ObjectStoreAdapter['download']>>
   list: ReturnType<typeof vi.fn<ObjectStoreAdapter['list']>>
 } {
   const objects = new Map(options?.initialObjects ?? [])
+  // Every write mints a new ETag, as S3 does for a changed object.
+  const etags = new Map<string, string>()
+  let writes = 0
+  const put = (key: string, contents: Buffer): void => {
+    objects.set(key, contents)
+    etags.set(key, `"etag-${++writes}"`)
+  }
+  for (const [key, contents] of objects) put(key, contents)
 
-  const upload = vi.fn<ObjectStoreAdapter['upload']>(async (key, localPath) => {
+  const upload = vi.fn<ObjectStoreAdapter['upload']>(async (key, localPath, condition) => {
     if (options?.uploadError != null) {
       return err(options.uploadError)
     }
 
-    const contents = await fs.readFile(localPath)
-    objects.set(key, contents)
+    // The S3 rule: `If-None-Match: *` needs the key absent, `If-Match` needs the stored ETag to be the given one.
+    const unmet =
+      (condition?.ifNoneMatch === '*' && objects.has(key)) ||
+      (condition?.ifMatch !== undefined && etags.get(key) !== condition.ifMatch)
+    if (unmet) {
+      return err(
+        createObjectStoreOperationError('precondition failed', {errorCode: 'PreconditionFailed', httpStatusCode: 412}),
+      )
+    }
+
+    put(key, await fs.readFile(localPath))
     return ok(undefined)
   })
 
@@ -121,7 +141,7 @@ function createInMemoryStoreAdapter(options?: {
 
     await fs.mkdir(path.dirname(localPath), {recursive: true})
     await fs.writeFile(localPath, contents)
-    return ok(undefined)
+    return ok({etag: etags.get(key)})
   })
 
   const list = vi.fn<ObjectStoreAdapter['list']>(async (prefix, listOptions) => {
@@ -147,6 +167,7 @@ function createInMemoryStoreAdapter(options?: {
       list,
     },
     objects,
+    overwrite: put,
     upload,
     download,
     list,
@@ -1075,6 +1096,8 @@ describe('a failed object-store read is not a confirmed-empty store', () => {
   async function restoreThenSave(options: {
     readonly store: ReturnType<typeof createInMemoryStoreAdapter>
     readonly cache: ReturnType<typeof createMockCacheAdapter>
+    /** Runs between the restore and the save: another run touching the store meanwhile. */
+    readonly between?: () => Promise<void> | void
   }) {
     const warning = vi.fn<Logger['warning']>()
     const logger: Logger = {...createTestLogger(), warning}
@@ -1087,7 +1110,8 @@ describe('a failed object-store read is not a confirmed-empty store', () => {
       storeConfig: testStoreConfig,
       storeAdapter: options.store.adapter,
     })
-    // The harness derives this from the restore result for a run that holds the lease (cleanup.ts).
+    await options.between?.()
+    // The harness derives these from the restore result for a run that holds the lease (run.ts, cleanup.ts).
     const saveResult = await saveCache({
       components: testComponents,
       runId: 707,
@@ -1098,6 +1122,7 @@ describe('a failed object-store read is not a confirmed-empty store', () => {
       storeConfig: testStoreConfig,
       storeAdapter: options.store.adapter,
       objectStorePublish: restoreResult.objectStoreRead === 'failed' ? 'withhold-read-failed' : 'publish',
+      objectStoreBase: toSessionStoreBase(restoreResult),
     })
     return {restoreResult, saveResult, warning}
   }
@@ -1248,6 +1273,93 @@ describe('a failed object-store read is not a confirmed-empty store', () => {
     expect(restoreResult).toMatchObject({hit: true, source: 'storage', objectStoreRead: 'restored'})
     expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true})
     expect(store.upload).toHaveBeenCalledTimes(1)
+  })
+
+  it('publishes over the restored generation with a conditional upload on its ETag', async () => {
+    // #given a stored generation
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects()})
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when the run restores, writes a newer database, and saves
+    const {restoreResult, saveResult} = await restoreThenSave({
+      store,
+      cache,
+      between: async () => fs.writeFile(dbPath, 'THIS-run-generation-6', 'utf8'),
+    })
+
+    // #then the restore recorded the ETag, the upload was conditional on it, and the object is replaced
+    expect(restoreResult.objectStoreEtag).toBeDefined()
+    expect(store.upload).toHaveBeenCalledWith(dbKey, dbPath, {ifMatch: restoreResult.objectStoreEtag})
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true, outcome: 'persisted'})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('THIS-run-generation-6')
+  })
+
+  it('skips the publish with one warning when the stored database changed after the restore, and still saves the cache', async () => {
+    // #given a restored generation that another run replaces before this run saves
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects()})
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when the run saves
+    const {saveResult, warning} = await restoreThenSave({
+      store,
+      cache,
+      between: async () => {
+        store.overwrite(dbKey, Buffer.from('OTHER-run-generation-9'))
+        await fs.writeFile(dbPath, 'THIS-run-generation-6', 'utf8')
+      },
+    })
+
+    // #then the other run's object is untouched, exactly one warning says why, and the Actions cache is still saved
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OTHER-run-generation-9')
+    expect(warning).toHaveBeenCalledTimes(1)
+    expect(String(warning.mock.calls[0]?.[0])).toContain('stored session database changed')
+    expect(saveResult).toMatchObject({
+      cachePersisted: true,
+      storePersisted: false,
+      storePublishConflicted: true,
+      outcome: 'persisted',
+    })
+    expect(cache.saveCache).toHaveBeenCalledTimes(1)
+  })
+
+  it('seeds an empty store with a create-only upload', async () => {
+    // #given a store with no session database
+    const store = createInMemoryStoreAdapter()
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when the first run restores, creates a database, and saves
+    const {restoreResult, saveResult} = await restoreThenSave({
+      store,
+      cache,
+      between: async () => fs.writeFile(dbPath, 'FIRST-run-generation-1', 'utf8'),
+    })
+
+    // #then the store was seeded, and only if the key was still absent
+    expect(restoreResult.objectStoreRead).toBe('empty')
+    expect(store.upload).toHaveBeenCalledWith(dbKey, dbPath, {ifNoneMatch: '*'})
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: true})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('FIRST-run-generation-1')
+  })
+
+  it('skips the seed when another run seeded the store first', async () => {
+    // #given an empty store that another run seeds before this run saves
+    const store = createInMemoryStoreAdapter()
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when the run saves
+    const {saveResult, warning} = await restoreThenSave({
+      store,
+      cache,
+      between: async () => {
+        store.overwrite(dbKey, Buffer.from('OTHER-run-seed'))
+        await fs.writeFile(dbPath, 'THIS-run-generation-1', 'utf8')
+      },
+    })
+
+    // #then the other run's seed stands, with one warning, and the cache is still saved
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OTHER-run-seed')
+    expect(warning).toHaveBeenCalledTimes(1)
+    expect(saveResult).toMatchObject({storePersisted: false, storePublishConflicted: true, cachePersisted: true})
   })
 
   it('reports no object-store read when the object store is disabled', async () => {

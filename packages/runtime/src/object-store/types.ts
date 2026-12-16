@@ -4,9 +4,17 @@ export type {ObjectStoreConfig} from '../shared/types.js'
 
 export type ContentType = 'artifacts' | 'bindings' | 'locks' | 'metadata' | 'runs' | 'sessions-v2'
 
+/** The precondition a file upload must meet to land: `ifMatch` an ETag the stored object still has, or `ifNoneMatch: '*'` that no object exists. */
+export interface UploadCondition {
+  readonly ifMatch?: string
+  readonly ifNoneMatch?: '*'
+}
+
 export interface ObjectStoreAdapter {
-  readonly upload: (key: string, localPath: string) => Promise<Result<void, Error>>
-  readonly download: (key: string, localPath: string) => Promise<Result<void, Error>>
+  /** With a `condition`, a failed precondition resolves to an `err` that `isPreconditionFailedError` recognizes, and the stored object is untouched. */
+  readonly upload: (key: string, localPath: string, condition?: UploadCondition) => Promise<Result<void, Error>>
+  /** Resolves to the ETag of the downloaded object; `undefined` from a backend that does not report one. */
+  readonly download: (key: string, localPath: string) => Promise<Result<{readonly etag?: string} | undefined, Error>>
   /** `requireComplete` turns a listing that had to be cut short (page cap, or a truncated page with no continuation token) into `err`. */
   readonly list: (prefix: string, options?: {requireComplete?: boolean}) => Promise<Result<string[], Error>>
   /**
@@ -55,6 +63,16 @@ export interface ObjectStoreOperationError extends Error {
   // Both are threaded through logS3Error in s3-adapter.ts so isNotFound can use either.
   readonly errorName?: string
   readonly httpStatusCode?: number
+}
+
+/**
+ * Whether a conditional write was refused because the stored object no longer matches: S3 answers 412 `PreconditionFailed`,
+ * or 409 `ConditionalRequestConflict` when another write to the key was in flight. Either way nothing was written.
+ */
+export function isPreconditionFailedError(error: Error): boolean {
+  const {httpStatusCode, errorCode, errorName} = error as Partial<ObjectStoreOperationError>
+  const code = errorCode ?? errorName
+  return httpStatusCode === 412 || code === 'PreconditionFailed' || code === 'ConditionalRequestConflict'
 }
 
 export function createValidationError(message: string): ValidationError {

@@ -5,7 +5,14 @@ import * as path from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {DB_V2_MAIN_BASENAME} from '../session/version.js'
 import {err, ok} from '../shared/types.js'
-import {syncArtifactsToStore, syncMetadataToStore, syncSessionsFromStore, syncSessionsToStore} from './index.js'
+import {
+  createObjectStoreOperationError,
+  syncArtifactsToStore,
+  syncMetadataToStore,
+  syncSessionsFromStore,
+  syncSessionsToStore,
+  toSessionStoreBase,
+} from './index.js'
 
 function createLogger() {
   return {
@@ -34,6 +41,8 @@ const config: ObjectStoreConfig = {
   region: 'us-east-1',
   prefix: 'fro-bot-state',
 }
+
+const prefixV2 = 'fro-bot-state/github/owner/repo/sessions-v2/'
 
 describe('content sync', () => {
   let tempDir: string
@@ -66,7 +75,7 @@ describe('content sync', () => {
     // #then only db is uploaded; neither the write-ahead log nor shm ever cross the
     // boundary (see DB_V2_TRANSPORTABLE_BASENAMES in ../session/version.js for why the log
     // was removed: per-key upload/overwrite here is not atomic across two files)
-    expect(result).toEqual({uploaded: 1, failed: 0})
+    expect(result).toEqual({uploaded: 1, failed: 0, conflicted: 0})
     expect(upload).toHaveBeenCalledTimes(1)
     expect(upload.mock.calls.map(([key]) => key)).toEqual(['fro-bot-state/github/owner/repo/sessions-v2/opencode.db'])
   })
@@ -79,12 +88,76 @@ describe('content sync', () => {
 
     const result = await syncSessionsToStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
-    expect(result).toEqual({uploaded: 1, failed: 0})
+    expect(result).toEqual({uploaded: 1, failed: 0, conflicted: 0})
     expect(upload).toHaveBeenCalledTimes(1)
     expect(upload).toHaveBeenCalledWith(
       'fro-bot-state/github/owner/repo/sessions-v2/opencode.db',
       path.join(dbDir, 'opencode.db'),
+      undefined,
     )
+  })
+
+  it('uploads the main db with no condition when the caller gives no base', async () => {
+    await fs.writeFile(path.join(dbDir, 'opencode.db'), 'db')
+    const upload = vi.fn<ObjectStoreAdapter['upload']>(async () => ok(undefined))
+
+    await syncSessionsToStore(createAdapter({upload}), config, 'github', 'owner/repo', storagePath, createLogger())
+
+    expect(upload.mock.calls[0]?.[2]).toBeUndefined()
+  })
+
+  it.each([
+    ['a restored database', {kind: 'restored', etag: '"etag-1"'} as const, {ifMatch: '"etag-1"'}],
+    ['an empty store', {kind: 'empty'} as const, {ifNoneMatch: '*'}],
+  ])('conditions the main db upload on %s', async (_label, base, condition) => {
+    await fs.writeFile(path.join(dbDir, 'opencode.db'), 'db')
+    const upload = vi.fn<ObjectStoreAdapter['upload']>(async () => ok(undefined))
+
+    const result = await syncSessionsToStore(
+      createAdapter({upload}),
+      config,
+      'github',
+      'owner/repo',
+      storagePath,
+      createLogger(),
+      base,
+    )
+
+    expect(upload).toHaveBeenCalledWith(`${prefixV2}opencode.db`, path.join(dbDir, 'opencode.db'), condition)
+    expect(result).toEqual({uploaded: 1, failed: 0, conflicted: 0})
+  })
+
+  it('counts a failed precondition as conflicted with one warning, not as a failed upload', async () => {
+    await fs.writeFile(path.join(dbDir, 'opencode.db'), 'db')
+    const logger = createLogger()
+    const adapter = createAdapter({
+      upload: async () =>
+        err(
+          createObjectStoreOperationError('precondition failed', {
+            errorCode: 'PreconditionFailed',
+            httpStatusCode: 412,
+          }),
+        ),
+    })
+
+    const result = await syncSessionsToStore(adapter, config, 'github', 'owner/repo', storagePath, logger, {
+      kind: 'restored',
+      etag: '"etag-1"',
+    })
+
+    expect(result).toEqual({uploaded: 0, failed: 0, conflicted: 1})
+    expect(logger.warning).toHaveBeenCalledTimes(1)
+  })
+
+  it('still counts a transport failure of a conditional upload as failed', async () => {
+    await fs.writeFile(path.join(dbDir, 'opencode.db'), 'db')
+    const adapter = createAdapter({upload: async () => err(new Error('upload failed'))})
+
+    const result = await syncSessionsToStore(adapter, config, 'github', 'owner/repo', storagePath, createLogger(), {
+      kind: 'empty',
+    })
+
+    expect(result).toEqual({uploaded: 0, failed: 1, conflicted: 0})
   })
 
   it('logs but does not throw on upload failure', async () => {
@@ -98,6 +171,7 @@ describe('content sync', () => {
     await expect(syncSessionsToStore(adapter, config, 'github', 'owner/repo', storagePath, logger)).resolves.toEqual({
       uploaded: 0,
       failed: 1,
+      conflicted: 0,
     })
     expect(logger.warning).toHaveBeenCalledWith(
       'Failed to upload session database file to object store',
@@ -226,6 +300,34 @@ describe('content sync', () => {
 
     expect(result).toEqual({success: false})
     expect(logger.warning).toHaveBeenCalledWith('Failed to upload run metadata to object store', expect.any(Object))
+  })
+
+  it('reports the ETag of the canonical database only, not a sidecar', async () => {
+    const list = vi.fn<ObjectStoreAdapter['list']>(async () =>
+      ok([`${prefixV2}opencode.db`, `${prefixV2}opencode.db-wal`]),
+    )
+    const download = vi.fn<ObjectStoreAdapter['download']>(async (key: string, localPath: string) => {
+      await fs.mkdir(path.dirname(localPath), {recursive: true})
+      await fs.writeFile(localPath, key)
+      return ok({etag: key.endsWith('-wal') ? '"wal-etag"' : '"db-etag"'})
+    })
+
+    const result = await syncSessionsFromStore(
+      createAdapter({list, download}),
+      config,
+      'github',
+      'owner/repo',
+      storagePath,
+      createLogger(),
+    )
+
+    expect(result).toEqual({
+      downloaded: 2,
+      failed: 0,
+      mainDbRestored: true,
+      mainDbFailed: false,
+      mainDbEtag: '"db-etag"',
+    })
   })
 
   it('downloads all keys returned by list', async () => {
@@ -365,7 +467,7 @@ describe('content sync, sessions-v2 store', () => {
     const result = await syncSessionsToStore(store.adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
     // #then exactly one object is written, at the V2 key, and nothing lands under the V1 prefix
-    expect(result).toEqual({uploaded: 1, failed: 0})
+    expect(result).toEqual({uploaded: 1, failed: 0, conflicted: 0})
     expect(store.upload.mock.calls.map(([key]) => key)).toEqual([`${v2Prefix}${DB_V2_MAIN_BASENAME}`])
     expect([...store.objects.keys()].some(key => key.startsWith(v1Prefix))).toBe(false)
   })
@@ -449,5 +551,21 @@ describe('content sync, sessions-v2 store', () => {
     await syncSessionsToStore(store.adapter, config, 'github', 'owner/repo', storagePath, createLogger())
 
     expect([...store.objects.keys()]).toEqual([`${v2Prefix}opencode.db`])
+  })
+})
+
+describe('toSessionStoreBase', () => {
+  it('derives what the upload is conditional on from what the restore found', () => {
+    expect(toSessionStoreBase({objectStoreRead: 'restored', objectStoreEtag: '"e1"'})).toEqual({
+      kind: 'restored',
+      etag: '"e1"',
+    })
+    expect(toSessionStoreBase({objectStoreRead: 'empty'})).toEqual({kind: 'empty'})
+  })
+
+  it('gives no base when there is nothing to condition on', () => {
+    expect(toSessionStoreBase({objectStoreRead: 'restored'})).toBeUndefined()
+    expect(toSessionStoreBase({objectStoreRead: 'failed'})).toBeUndefined()
+    expect(toSessionStoreBase({})).toBeUndefined()
   })
 })

@@ -57,6 +57,8 @@ export interface CacheSaveResult {
   readonly cachePersisted: boolean
   /** True only when the object-store sync fully landed: at least one file uploaded and none failed. */
   readonly storePersisted: boolean
+  /** Present (`true`) when the publish was skipped because the stored session database changed after this run restored it. */
+  readonly storePublishConflicted?: boolean
   readonly outcome: CacheSaveOutcome
 }
 

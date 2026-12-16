@@ -42,6 +42,8 @@ export interface CacheResult {
    * store may hold a newer session than whatever the Actions cache restored, so the run must not publish over it.
    */
   readonly objectStoreRead?: 'restored' | 'empty' | 'failed'
+  /** The ETag of the main session database the object-store read restored; the save's upload is conditional on it. Only with `restored`. */
+  readonly objectStoreEtag?: string | undefined
 }
 
 // Run context from GitHub Actions

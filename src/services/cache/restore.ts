@@ -159,6 +159,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
   // A read error must stay distinguishable from an empty store: the Actions-cache fallback below can restore an older
   // database than the one the unreadable store holds, and the save must not publish that over it.
   let objectStoreRead: NonNullable<CacheResult['objectStoreRead']> = 'empty'
+  let objectStoreEtag: string | undefined
 
   if (storeConfig?.enabled !== true) {
     return {
@@ -183,6 +184,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
 
     if (syncResult.mainDbRestored === true) {
       objectStoreRead = 'restored'
+      objectStoreEtag = syncResult.mainDbEtag
       // The object store sync writes opencode.db beside storagePath; ensure this cache directory exists before returning.
       await fs.mkdir(storagePath, {recursive: true})
       await deleteRestoredShm(storagePath, logger)
@@ -201,6 +203,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
           corrupted: true,
           source: null,
           objectStoreRead,
+          objectStoreEtag,
         }
       }
 
@@ -215,6 +218,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
           corrupted: true,
           source: null,
           objectStoreRead,
+          objectStoreEtag,
         }
       }
 
@@ -225,6 +229,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
         corrupted: false,
         source: 'storage',
         objectStoreRead,
+        objectStoreEtag,
       }
     }
 
@@ -257,6 +262,7 @@ async function restoreFromObjectStore(options: RestoreCacheOptions): Promise<Cac
     corrupted: false,
     source: null,
     objectStoreRead,
+    objectStoreEtag,
   }
 }
 
@@ -360,7 +366,11 @@ export async function restoreCache(options: RestoreCacheOptions): Promise<CacheR
   // What the object store reported outlives the fallback: the save needs it whichever tier supplied the database.
   return objectStoreResult.objectStoreRead === undefined
     ? cacheResult
-    : {...cacheResult, objectStoreRead: objectStoreResult.objectStoreRead}
+    : {
+        ...cacheResult,
+        objectStoreRead: objectStoreResult.objectStoreRead,
+        objectStoreEtag: objectStoreResult.objectStoreEtag,
+      }
 }
 
 /** The Actions-cache half of a restore, after the object store missed. Never throws: a failure is the object store's result. */

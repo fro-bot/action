@@ -188,6 +188,9 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
   // (including the caught "already exists" collision) must not erase whatever the object
   // store already durably persisted earlier in the same attempt.
   let storePersisted = false
+  let storePublishConflicted = false
+  const conflictField = (): {storePublishConflicted?: true} =>
+    storePublishConflicted ? {storePublishConflicted: true} : {}
 
   try {
     // Before anything reads or writes the session files: a link or special file where they belong is never followed.
@@ -236,7 +239,7 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
     await writeStorageVersion(storagePath)
 
     // `withhold` is for a caller that holds no coordination lease (the post hook): the session object is
-    // shared by every run of the repo and the upload is an unconditional last-writer-wins PutObject, so
+    // shared by every run of the repo and the post hook has no restored ETag to condition the upload on, so
     // publishing without the lease can roll back a newer session a successor run already published.
     if (options.storeConfig?.enabled === true && options.objectStorePublish === 'withhold') {
       logger.info('Object store session publish withheld: this caller does not hold the lease')
@@ -254,9 +257,11 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
           components.repo,
           storagePath,
           logger,
+          options.objectStoreBase,
         )
         logger.info('Object store session sync completed', syncResult)
         storePersisted = syncResult.uploaded > 0 && syncResult.failed === 0
+        storePublishConflicted = syncResult.conflicted > 0
       } catch (error) {
         logger.warning('Object store session sync failed (non-fatal)', {
           error: toErrorMessage(error),
@@ -271,11 +276,11 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
     // outcome rather than two.
     if (cacheId === -1) {
       logger.warning('Cache save did not persist', {saveKey})
-      return {cachePersisted: false, storePersisted, outcome: 'cache-rejected'}
+      return {cachePersisted: false, storePersisted, ...conflictField(), outcome: 'cache-rejected'}
     }
 
     logger.info('Cache saved', {saveKey})
-    return {cachePersisted: true, storePersisted, outcome: 'persisted'}
+    return {cachePersisted: true, storePersisted, ...conflictField(), outcome: 'persisted'}
   } catch (error) {
     if (error instanceof Error && error.message.includes('already exists')) {
       // Not a success: the key is identity-qualified (run, attempt, job), so an "already exists"
@@ -284,12 +289,12 @@ export async function saveCache(options: SaveCacheOptions): Promise<CacheSaveRes
       // would suppress the post-hook retry and hide lost session state (the false success this
       // used to mask). Same outcome as the `-1` sentinel for the identical reservation collision.
       logger.warning("Cache key already exists; this invocation's state was not saved under it", {saveKey})
-      return {cachePersisted: false, storePersisted, outcome: 'cache-rejected'}
+      return {cachePersisted: false, storePersisted, ...conflictField(), outcome: 'cache-rejected'}
     }
 
     logger.warning('Cache save failed', {
       error: toErrorMessage(error),
     })
-    return {cachePersisted: false, storePersisted, outcome: 'cache-error'}
+    return {cachePersisted: false, storePersisted, ...conflictField(), outcome: 'cache-error'}
   }
 }

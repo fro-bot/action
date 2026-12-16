@@ -17,9 +17,15 @@ import {openVerifiedReadStream} from '../shared/safe-read.js'
 import {err, ok} from '../shared/types.js'
 import {getEffectiveEncryption} from './encryption.js'
 import {sanitizeS3ErrorMessage} from './sanitize-s3-error.js'
-import {createObjectStoreOperationError, type ObjectStoreAdapter, type ObjectStoreConfig} from './types.js'
+import {
+  createObjectStoreOperationError,
+  isPreconditionFailedError,
+  type ObjectStoreAdapter,
+  type ObjectStoreConfig,
+} from './types.js'
 
-function logS3Error(logger: Logger, operation: string, error: unknown): Error {
+/** `conditional` marks a write whose precondition failing is an expected outcome the caller reports, so it is not logged as a failure. */
+function logS3Error(logger: Logger, operation: string, error: unknown, conditional = false): Error {
   const errorCode = typeof error === 'object' && error != null && 'Code' in error ? String(error.Code) : undefined
   const errorName = error instanceof Error ? error.name : 'UnknownError'
   const httpStatusCode =
@@ -33,18 +39,24 @@ function logS3Error(logger: Logger, operation: string, error: unknown): Error {
       : undefined
   const message = sanitizeS3ErrorMessage(toErrorMessage(error))
 
-  logger.warning(`Object store ${operation} failed`, {
+  const operationError = createObjectStoreOperationError(`Object store ${operation} failed: ${message}`, {
     errorCode,
     errorName,
     httpStatusCode,
-    message,
   })
 
-  return createObjectStoreOperationError(`Object store ${operation} failed: ${message}`, {
-    errorCode,
-    errorName,
-    httpStatusCode,
-  })
+  if (conditional && isPreconditionFailedError(operationError)) {
+    logger.info(`Object store ${operation} precondition not met`, {errorCode, errorName, httpStatusCode})
+  } else {
+    logger.warning(`Object store ${operation} failed`, {
+      errorCode,
+      errorName,
+      httpStatusCode,
+      message,
+    })
+  }
+
+  return operationError
 }
 
 /** Extra `client.send` arguments carrying the abort signal; empty without one so unrelated calls are unchanged. */
@@ -137,7 +149,7 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
   const effectiveEncryption = getEffectiveEncryption(config)
 
   return {
-    upload: async (key, localPath) => {
+    upload: async (key, localPath, condition) => {
       logger.debug('Uploading object store file', {key, localPath})
 
       let stream: Readable | undefined
@@ -152,6 +164,8 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
           Bucket: string
           ContentLength: number
           ExpectedBucketOwner?: string
+          IfMatch?: string
+          IfNoneMatch?: string
           Key: string
           ServerSideEncryption: 'AES256' | 'aws:kms'
           SSEKMSKeyId?: string
@@ -160,6 +174,8 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
           Bucket: config.bucket,
           ContentLength: verified.size,
           ExpectedBucketOwner: config.expectedBucketOwner,
+          IfMatch: condition?.ifMatch,
+          IfNoneMatch: condition?.ifNoneMatch,
           Key: key,
           ServerSideEncryption: effectiveEncryption,
         }
@@ -176,7 +192,7 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
         logger.info('Uploaded object store file', {key})
         return ok(undefined)
       } catch (error) {
-        return err(logS3Error(logger, 'upload', error))
+        return err(logS3Error(logger, 'upload', error, condition !== undefined))
       } finally {
         // Closes the handle when the request never consumed the stream (and is a no-op after it ended).
         stream?.destroy()
@@ -221,7 +237,7 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
         }
 
         logger.info('Downloaded object store file', {key, localPath})
-        return ok(undefined)
+        return ok({etag: response.ETag})
       } catch (error) {
         return err(logS3Error(logger, 'download', error))
       }
