@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-12-07"
-updated-by: "293b21ed"
+last-updated: "2026-12-14"
+updated-by: "ses_d8c408677ffekiO93fWuKRfBxH"
 sources:
   - src/harness/phases/brokered-push-plan.ts
   - packages/runtime/src/agent/system-policy.ts
@@ -120,7 +120,7 @@ For issue and PR events, the prompt builder can include rich context fetched via
 
 Every prompt includes a response protocol section requiring the agent to produce exactly one response per run, include a run summary block with the `<!-- fro-bot-agent -->` marker, and never post the run summary as a separate comment. This protocol is enforced at the prompt level — the agent is instructed to self-enforce it — but its _content_ varies with the delivery mode (below). The marker comment allows the system to identify bot-generated comments for potential future editing or deduplication.
 
-For model-posted comments and reviews, `packages/runtime/src/agent/prompt.ts` describes stdin delivery through `--body-file -` and a quoted heredoc. Markdown backticks, dollar signs, and quotes then reach `gh` unchanged instead of being expanded by the shell. The examples and review directive use the same delivery form; this changes body transport, not the single-response or verdict contract.
+For model-posted comments and reviews, the system policy (`packages/runtime/src/agent/system-policy.ts`) describes stdin delivery through `--body-file -` and a quoted heredoc. Markdown backticks, dollar signs, and quotes then reach `gh` unchanged instead of being expanded by the shell. The examples and review directive use the same delivery form; this changes body transport, not the single-response or verdict contract. Since #2572 the same rule covers the bodies of pull requests and issues the agent creates with `gh pr create` or `gh issue create`, both on provisioned-credential mention runs and on `model-gh` runs, because an inline body had its quotes and backticks escaped by the shell argument and they landed in the PR literally. Every variant also tells the agent to pick a heredoc delimiter that does not appear in the body, since a body line equal to the delimiter would end the heredoc early.
 
 ## Response Delivery Modes
 

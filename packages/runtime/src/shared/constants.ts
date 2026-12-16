@@ -34,7 +34,7 @@ export const DEFAULT_MODEL = {
 // version and the per-asset sha256 digests are recorded (Renovate bumps it and regenerates the digests; the
 // workspace Dockerfile reads the same file). A V2 install succeeds only against those digests.
 export const DEFAULT_OPENCODE_VERSION: string = v2PinFile.version
-export const DEFAULT_SYSTEMATIC_VERSION = '3.43.0'
+export const DEFAULT_SYSTEMATIC_VERSION = '3.44.0'
 
 // Systematic for OpenCode V2. 3.27.x loads on both V1 and V2, so the V2 path installs DEFAULT_SYSTEMATIC_VERSION too
 // and there is no separate V2 pin. The plugin id is the `id` of the object the package's default export carries
@@ -49,7 +49,7 @@ export const SYSTEMATIC_V2_PLUGIN_ID = 'systematic'
 // equal it.
 export const FRO_BOT_PLUGIN_PACKAGE = '@fro.bot/opencode-plugin'
 export const FRO_BOT_PLUGIN_ID = 'fro-bot.opencode-plugin'
-export const FRO_BOT_PLUGIN_VERSION = '0.3.19'
+export const FRO_BOT_PLUGIN_VERSION = '0.3.20'
 
 // The variable a launcher (the Action, the workspace) uses to tell the plugin its host and whether tracing is on. The
 // plugin duplicates the name (`TRACING_LAUNCHER_ENV`) and a test keeps them equal. `OPENCODE_`-prefixed so `filterAgentEnv`

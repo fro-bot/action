@@ -1,7 +1,7 @@
 ---
 type: convention
-last-updated: "2026-12-07"
-updated-by: "293b21ed"
+last-updated: "2026-12-14"
+updated-by: "ses_d8c408677ffekiO93fWuKRfBxH"
 sources:
   - src/harness/phases/delivery-check.ts
   - src/features/agent/delivery-receipt.ts
@@ -69,6 +69,7 @@ sources:
   - src/harness/phases/agent-tmp-dir.ts
   - src/shared/cache-save-span.ts
   - src/harness/run.ts
+  - src/services/setup/gh-auth.ts
 summary: "Common failure symptoms and their causes across action execution, persistence, setup, and gateway runs"
 ---
 
@@ -200,7 +201,11 @@ A cancelled isolated run can still show its turn, with outcome `unknown` and the
 
 ### `github-auth-unavailable`
 
-A `schedule` or `workflow_dispatch` run with a prompt delivers its result through the agent's own `gh` (`model-gh` delivery), and a run on an event listed in `credential-events` pushes and opens PRs through the agent's own `gh` and `git`, so the Action must provision the supplied `github-token` for this run. If it cannot (the `gh auth login` step fails, for example because the token expired), the run exits 1 before the agent starts, with `github-auth-unavailable` on the failure annotation and the trace root. The failure means the Action was unable to provision the supplied credential. On a non-isolated runner, an earlier step's `gh` login is no longer a fallback for `model-gh` delivery, even if it still works. Check that the `github-token` input holds a valid token. A run with no effective prompt skips with exit 0 and does not hit this check.
+A `schedule` or `workflow_dispatch` run with a prompt delivers its result through the agent's own `gh` (`model-gh` delivery), and a run on an event listed in `credential-events` pushes and opens PRs through the agent's own `gh` and `git`, so the Action must provision the supplied `github-token` for this run. If it cannot (the `gh auth login` step fails, for example because the token expired), the run exits 1 before the agent starts, with `github-auth-unavailable` on the failure annotation and the trace root. The failure means the Action was unable to provision the supplied credential. On a non-isolated runner, an earlier step's `gh` login is no longer a fallback for `model-gh` delivery, even if it still works. Check that the `github-token` input holds a valid token.
+
+The setup warning `gh auth login failed; the supplied GitHub token could not be provisioned for the agent` carries `gh`'s exit code and, since #2657, a `reason` field with `gh`'s own explanation (`src/services/setup/gh-auth.ts`). The reason is `gh`'s stderr collapsed to one line and cut to its last 300 characters, with any occurrence of the token replaced by `[REDACTED]` before it is logged. The field is absent when `gh` printed nothing, or when its stderr passed the 16 KiB collection cap: redaction needs the whole text, since a token split at the cap would no longer match. A timed-out login reports `timed-out` as the exit code.
+
+A run with no effective prompt skips with exit 0 and does not hit this check.
 
 ### `fro_bot.delivery.activity_seen`
 

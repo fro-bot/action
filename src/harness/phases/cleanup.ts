@@ -1,4 +1,4 @@
-import type {ObjectStoreConfig, OpenCodeV2ServerHandle, OwnershipLedger} from '@fro-bot/runtime'
+import type {ObjectStoreConfig, OpenCodeV2ServerHandle, OwnershipLedger, SessionStoreBase} from '@fro-bot/runtime'
 import type {ReactionContext} from '../../features/agent/types.js'
 import type {AttachmentResult} from '../../features/attachments/index.js'
 import type {MetricsCollector} from '../../features/observability/metrics.js'
@@ -97,6 +97,13 @@ export interface CleanupPhaseOptions {
    */
   readonly persistenceDeclineReason?: string
   /**
+   * `true` when the restore could not read the object store (a listing or main-database download error). The Actions
+   * cache may then have supplied an older database than the store holds, so the save writes the Actions cache only.
+   */
+  readonly objectStoreReadFailed?: boolean
+  /** What the restore found in the object store; the save's session database upload is conditional on it. Absent: unconditional. */
+  readonly objectStoreBase?: SessionStoreBase
+  /**
    * `true` when an `isolate-agent` sandbox was not confirmed stopped and restored. The log directory is then
    * sandbox-writable, so cleanup reads and publishes nothing from it (no object-store artifact sync, no log artifact
    * upload). Runner-generated metadata is unaffected.
@@ -161,6 +168,8 @@ export async function runCleanup(options: CleanupPhaseOptions): Promise<CleanupS
     leaseRenewal,
     skipSessionPersistence = false,
     persistenceDeclineReason,
+    objectStoreReadFailed = false,
+    objectStoreBase,
     sandboxOutputUntrusted = false,
     isolatedRun = false,
     logSnapshotPath = null,
@@ -401,7 +410,8 @@ export async function runCleanup(options: CleanupPhaseOptions): Promise<CleanupS
             ? 'the coordination lease could not verify uninterrupted coverage, so this run can no longer be certain another Action run has not taken over and is writing the same session state'
             : null
 
-    // The object store keeps ONE shared session object per repo, written with an unconditional upload, and
+    // The object store keeps ONE shared session object per repo, written with an upload that is conditional on
+    // the ETag this run restored (so a run holding the lease cannot overwrite a newer object), and
     // every gate above reads "safe" for a run that never took the lock (no ledger, no server handle, no lease
     // to lose) -- the dedup skip and the routing skip both return before `runAcquireLock` and still reach this
     // phase. So the publish needs POSITIVE evidence that this run acquired the Action lock: only
@@ -409,6 +419,12 @@ export async function runCleanup(options: CleanupPhaseOptions): Promise<CleanupS
     // Actions cache only.
     const holdsLease = lockEtag != null || leaseRenewal != null
     const storePublishWithheld = storeConfig.enabled === true && holdsLease === false
+    const storeReadFailed = storeConfig.enabled === true && holdsLease && objectStoreReadFailed
+    const storePublishWithheldReason = storePublishWithheld
+      ? 'lease-not-acquired'
+      : storeReadFailed
+        ? 'store-read-failed'
+        : undefined
 
     let cacheSaveResult: CacheSaveResult
     if (declineReason == null) {
@@ -423,7 +439,8 @@ export async function runCleanup(options: CleanupPhaseOptions): Promise<CleanupS
             authPath: getOpenCodeAuthPath(),
             projectIdPath: finalProjectIdPath,
             storeConfig,
-            objectStorePublish: holdsLease ? 'publish' : 'withhold',
+            objectStorePublish: holdsLease ? (storeReadFailed ? 'withhold-read-failed' : 'publish') : 'withhold',
+            ...(objectStoreBase === undefined ? {} : {objectStoreBase}),
             skipCache,
           }),
         saved => cacheSaveSpanResult(saved),
@@ -462,7 +479,10 @@ export async function runCleanup(options: CleanupPhaseOptions): Promise<CleanupS
       'main',
       cacheLogger,
       declineReason ?? undefined,
-      declineReason == null && storePublishWithheld ? 'lease-not-acquired' : undefined,
+      declineReason == null
+        ? (storePublishWithheldReason ??
+            (cacheSaveResult.storePublishConflicted === true ? 'store-changed' : undefined))
+        : undefined,
     )
 
     if (isOpenCodePromptArtifactEnabled() && logPath !== null) {

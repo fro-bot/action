@@ -31,7 +31,7 @@ import {STATE_KEYS} from '../config/state-keys.js'
 /**
  * The Action's lock object (`.../locks/action.json`), distinct from the gateway's `repo.json`.
  * Action runs exclude each other because they share one S3 session object (`sessions-v2/opencode.db`,
- * uploaded unconditionally, last writer wins). The Action and the gateway share no disk or session
+ * uploaded conditionally on the ETag the run restored; the lease keeps the writers serialized). The Action and the gateway share no disk or session
  * database, so they do not exclude each other. Cleanup's release must use this same scope.
  */
 export const ACTION_LOCK_SCOPE = 'action' as const satisfies LockScope

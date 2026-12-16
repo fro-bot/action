@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-12-07"
-updated-by: "293b21ed"
+last-updated: "2026-12-14"
+updated-by: "ses_d8c408677ffekiO93fWuKRfBxH"
 sources:
   - packages/gateway/src/operator-contract/dispatch.ts
   - packages/gateway/src/execute/format-part.ts
