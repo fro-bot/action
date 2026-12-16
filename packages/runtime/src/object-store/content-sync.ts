@@ -73,16 +73,28 @@ function toArtifactKey(prefix: string, runId: string, relativePath: string): str
  */
 export type SessionStoreBase = {readonly kind: 'restored'; readonly etag: string} | {readonly kind: 'empty'}
 
-/**
- * The base a restore's result gives the save. A restored database with no reported ETag has no generation to condition
- * on (S3 always reports one), and an unreadable store is withheld by the caller, so both yield no base.
- */
-export function toSessionStoreBase(read: {
+interface SessionStoreRead {
   readonly objectStoreRead?: 'restored' | 'empty' | 'failed'
   readonly objectStoreEtag?: string | undefined
-}): SessionStoreBase | undefined {
+}
+
+/**
+ * Whether the restore left the run without a trustworthy view of the store: the read failed, or it restored a database
+ * but reported no ETag, so there is no generation to condition the upload on. Either way the save must not publish
+ * (S3 always reports an ETag, so the second case is a backend that cannot support the conditional write).
+ */
+export function isSessionStoreReadFailed(read: SessionStoreRead): boolean {
+  return read.objectStoreRead === 'failed' || (read.objectStoreRead === 'restored' && !hasEtag(read.objectStoreEtag))
+}
+
+function hasEtag(etag: string | undefined): etag is string {
+  return etag !== undefined && etag !== ''
+}
+
+/** The base a restore's result gives the save; none for an unreadable store, which the caller withholds (see `isSessionStoreReadFailed`). */
+export function toSessionStoreBase(read: SessionStoreRead): SessionStoreBase | undefined {
   if (read.objectStoreRead === 'empty') return {kind: 'empty'}
-  if (read.objectStoreRead === 'restored' && read.objectStoreEtag !== undefined) {
+  if (read.objectStoreRead === 'restored' && hasEtag(read.objectStoreEtag)) {
     return {kind: 'restored', etag: read.objectStoreEtag}
   }
   return undefined

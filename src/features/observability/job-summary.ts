@@ -153,7 +153,7 @@ const STORE_PUBLISH_WITHHELD_NOTES = {
   'lease-not-acquired':
     'The object store was not written: this run never acquired the coordination lease, and publishing the session without it could overwrite a newer session from a concurrent run. Only the Actions cache was written.',
   'store-changed':
-    'The object store was not written: the stored session database changed after this run restored it, so publishing the copy this run holds would have overwritten a newer session. Only the Actions cache was written.',
+    'The object store was not written: the stored session database changed after this run restored it, so publishing the copy this run holds would have overwritten a newer session.',
   'store-read-failed':
     'The object store was not written: it could not be read at restore, so the session this run held may be older than the one in the store, and publishing it could overwrite the newer one.',
 } as const satisfies Record<StorePublishWithheldReason, string>

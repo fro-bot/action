@@ -23,7 +23,7 @@ import type {InvocationOutcome, InvocationVerificationFacts} from './outcome.js'
 import type {SandboxLifecycle, SandboxReleaseResult, SandboxSignalTrace} from './phases/sandbox-lifecycle.js'
 import process from 'node:process'
 import * as core from '@actions/core'
-import {buildLogicalKey, toSessionStoreBase} from '@fro-bot/runtime'
+import {buildLogicalKey, isSessionStoreReadFailed, toSessionStoreBase} from '@fro-bot/runtime'
 import {createScrubber} from '@fro-bot/runtime/tracing/scrub'
 import {exportableSessionId} from '@fro-bot/runtime/tracing/session-id'
 import {applyTerminalReaction} from '../features/agent/index.js'
@@ -692,7 +692,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
       return 1
     }
     serverHandleV2 = cacheRestore.serverHandle
-    objectStoreReadFailed = cacheRestore.cacheResult.objectStoreRead === 'failed'
+    objectStoreReadFailed = isSessionStoreReadFailed(cacheRestore.cacheResult)
     objectStoreBase = toSessionStoreBase(cacheRestore.cacheResult)
     sandboxLifecycle = cacheRestore.sandbox ?? sandboxLifecycle
     sessionStateVouched = true

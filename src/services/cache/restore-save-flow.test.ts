@@ -9,7 +9,7 @@ import * as path from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {fileURLToPath} from 'node:url'
 import * as core from '@actions/core'
-import {createObjectStoreOperationError, toSessionStoreBase} from '@fro-bot/runtime'
+import {createObjectStoreOperationError, isSessionStoreReadFailed, toSessionStoreBase} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createRecordingTracer} from '../../shared/lifecycle-tracer.testing.js'
 import {err, ok} from '../../shared/types.js'
@@ -87,6 +87,8 @@ function createInMemoryStoreAdapter(options?: {
   readonly failDownloadKeys?: ReadonlySet<string>
   /** A listing that had to be cut short: `list` fails when the caller requires a complete one, as the S3 adapter does. */
   readonly incompleteList?: boolean
+  /** A backend that reports no ETag on download. */
+  readonly omitEtag?: boolean
 }): {
   adapter: ObjectStoreAdapter
   objects: Map<string, Buffer>
@@ -141,7 +143,7 @@ function createInMemoryStoreAdapter(options?: {
 
     await fs.mkdir(path.dirname(localPath), {recursive: true})
     await fs.writeFile(localPath, contents)
-    return ok({etag: etags.get(key)})
+    return ok(options?.omitEtag === true ? undefined : {etag: etags.get(key)})
   })
 
   const list = vi.fn<ObjectStoreAdapter['list']>(async (prefix, listOptions) => {
@@ -1098,9 +1100,12 @@ describe('a failed object-store read is not a confirmed-empty store', () => {
     readonly cache: ReturnType<typeof createMockCacheAdapter>
     /** Runs between the restore and the save: another run touching the store meanwhile. */
     readonly between?: () => Promise<void> | void
+    /** Runs before the restore: state the restore finds on disk. */
+    readonly before?: () => Promise<void> | void
   }) {
     const warning = vi.fn<Logger['warning']>()
     const logger: Logger = {...createTestLogger(), warning}
+    await options.before?.()
     const restoreResult = await restoreCache({
       components: testComponents,
       logger,
@@ -1121,7 +1126,7 @@ describe('a failed object-store read is not a confirmed-empty store', () => {
       cacheAdapter: options.cache.adapter,
       storeConfig: testStoreConfig,
       storeAdapter: options.store.adapter,
-      objectStorePublish: restoreResult.objectStoreRead === 'failed' ? 'withhold-read-failed' : 'publish',
+      objectStorePublish: isSessionStoreReadFailed(restoreResult) ? 'withhold-read-failed' : 'publish',
       objectStoreBase: toSessionStoreBase(restoreResult),
     })
     return {restoreResult, saveResult, warning}
@@ -1360,6 +1365,60 @@ describe('a failed object-store read is not a confirmed-empty store', () => {
     expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OTHER-run-seed')
     expect(warning).toHaveBeenCalledTimes(1)
     expect(saveResult).toMatchObject({storePersisted: false, storePublishConflicted: true, cachePersisted: true})
+  })
+
+  it('withholds the publish when the canonical download reports no ETag, though the object is replaced before cleanup', async () => {
+    // #given a backend that restores the database but reports no ETag, so there is no generation to condition on
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects(), omitEtag: true})
+    const cache = createMockCacheAdapter(undefined)
+
+    // #when another run replaces the object before this run saves
+    const {restoreResult, saveResult} = await restoreThenSave({
+      store,
+      cache,
+      between: async () => {
+        store.overwrite(dbKey, Buffer.from('OTHER-run-generation-9'))
+        await fs.writeFile(dbPath, 'THIS-run-generation-6', 'utf8')
+      },
+    })
+
+    // #then the restore counts as an unreadable store: no object-store upload is attempted, the cache is saved
+    expect(restoreResult).toMatchObject({hit: true, objectStoreRead: 'restored'})
+    expect(isSessionStoreReadFailed(restoreResult)).toBe(true)
+    expect(store.upload).not.toHaveBeenCalled()
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OTHER-run-generation-9')
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: false, outcome: 'persisted'})
+    expect(cache.saveCache).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the restored ETag when the stored database fails validation and the Actions cache supplies the local one', async () => {
+    // #given a stored database that downloads but is rejected (a storage version mismatch), and an Actions cache copy
+    const store = createInMemoryStoreAdapter({initialObjects: newerObjects()})
+    const cache = createOlderGenerationCache()
+
+    // #when another run replaces the stored object before this run saves
+    const {restoreResult, saveResult, warning} = await restoreThenSave({
+      store,
+      cache,
+      before: async () => {
+        await fs.mkdir(storagePath, {recursive: true})
+        await fs.writeFile(path.join(storagePath, '.version'), '999', 'utf8')
+      },
+      between: async () => {
+        store.overwrite(dbKey, Buffer.from('OTHER-run-generation-9'))
+        await fs.writeFile(dbPath, 'THIS-run-generation-6', 'utf8')
+      },
+    })
+
+    // #then the Actions cache supplied the database, the restored ETag still conditions the upload, and it loses
+    expect(restoreResult).toMatchObject({hit: true, source: 'cache', objectStoreRead: 'restored'})
+    expect(restoreResult.objectStoreEtag).toBeDefined()
+    expect(store.upload).toHaveBeenCalledWith(dbKey, dbPath, {ifMatch: restoreResult.objectStoreEtag})
+    expect(store.objects.get(dbKey)?.toString('utf8')).toBe('OTHER-run-generation-9')
+    expect(
+      warning.mock.calls.filter(([message]) => String(message).includes('stored session database changed')),
+    ).toHaveLength(1)
+    expect(saveResult).toMatchObject({cachePersisted: true, storePersisted: false, storePublishConflicted: true})
   })
 
   it('reports no object-store read when the object store is disabled', async () => {

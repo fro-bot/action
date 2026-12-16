@@ -7,6 +7,7 @@ import {DB_V2_MAIN_BASENAME} from '../session/version.js'
 import {err, ok} from '../shared/types.js'
 import {
   createObjectStoreOperationError,
+  isSessionStoreReadFailed,
   syncArtifactsToStore,
   syncMetadataToStore,
   syncSessionsFromStore,
@@ -565,7 +566,22 @@ describe('toSessionStoreBase', () => {
 
   it('gives no base when there is nothing to condition on', () => {
     expect(toSessionStoreBase({objectStoreRead: 'restored'})).toBeUndefined()
+    expect(toSessionStoreBase({objectStoreRead: 'restored', objectStoreEtag: ''})).toBeUndefined()
     expect(toSessionStoreBase({objectStoreRead: 'failed'})).toBeUndefined()
     expect(toSessionStoreBase({})).toBeUndefined()
+  })
+})
+
+describe('isSessionStoreReadFailed', () => {
+  it('is true for a failed read, and for a restored database that reported no ETag', () => {
+    expect(isSessionStoreReadFailed({objectStoreRead: 'failed'})).toBe(true)
+    expect(isSessionStoreReadFailed({objectStoreRead: 'restored'})).toBe(true)
+    expect(isSessionStoreReadFailed({objectStoreRead: 'restored', objectStoreEtag: ''})).toBe(true)
+  })
+
+  it('is false for a restored database with an ETag, an empty store, and no object-store read', () => {
+    expect(isSessionStoreReadFailed({objectStoreRead: 'restored', objectStoreEtag: '"e1"'})).toBe(false)
+    expect(isSessionStoreReadFailed({objectStoreRead: 'empty'})).toBe(false)
+    expect(isSessionStoreReadFailed({})).toBe(false)
   })
 })
