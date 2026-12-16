@@ -331,6 +331,45 @@ describe('content sync', () => {
     })
   })
 
+  it.each([`${prefixV2}./opencode.db`, `${prefixV2}x/../opencode.db`])(
+    'never downloads a non-canonical key that resolves to the canonical database path (%s)',
+    async collidingKey => {
+      // #given the canonical key listed first and a colliding key second
+      const list = vi.fn<ObjectStoreAdapter['list']>(async () => ok([`${prefixV2}opencode.db`, collidingKey]))
+      const download = vi.fn<ObjectStoreAdapter['download']>(async (key: string, localPath: string) => {
+        await fs.mkdir(path.dirname(localPath), {recursive: true})
+        await fs.writeFile(localPath, key)
+        return ok({etag: key === `${prefixV2}opencode.db` ? '"db-etag"' : '"impostor-etag"'})
+      })
+      const logger = createLogger()
+
+      // #when
+      const result = await syncSessionsFromStore(
+        createAdapter({list, download}),
+        config,
+        'github',
+        'owner/repo',
+        storagePath,
+        logger,
+      )
+
+      // #then only the canonical object was fetched: the local bytes and the reported ETag are its
+      expect(download).toHaveBeenCalledTimes(1)
+      expect(download.mock.calls[0]?.[0]).toBe(`${prefixV2}opencode.db`)
+      await expect(fs.readFile(path.join(path.dirname(storagePath), 'opencode.db'), 'utf8')).resolves.toBe(
+        `${prefixV2}opencode.db`,
+      )
+      expect(result).toEqual({
+        downloaded: 1,
+        failed: 0,
+        mainDbRestored: true,
+        mainDbFailed: false,
+        mainDbEtag: '"db-etag"',
+      })
+      expect(logger.warning).toHaveBeenCalledTimes(1)
+    },
+  )
+
   it('downloads all keys returned by list', async () => {
     const list = vi.fn<ObjectStoreAdapter['list']>(async () =>
       ok([

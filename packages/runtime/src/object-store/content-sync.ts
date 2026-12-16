@@ -214,6 +214,7 @@ export async function syncSessionsFromStore(
   let mainDbFailed = false
   let mainDbEtag: string | undefined
   const canonicalMainDbKey = `${prefix}${DB_V2_MAIN_BASENAME}`
+  const mainDbLocalPath = path.resolve(dbDirectory, DB_V2_MAIN_BASENAME)
 
   for (const key of listedKeys.data) {
     const relativePath = key.startsWith(prefix) ? key.slice(prefix.length) : key
@@ -226,6 +227,13 @@ export async function syncSessionsFromStore(
         key,
         error: toErrorMessage(localPathResult.error),
       })
+      continue
+    }
+
+    // The local database path belongs to the canonical key alone: another key that normalizes to it (`<prefix>/opencode.db`,
+    // `<prefix>x/../opencode.db`) would replace the bytes under the canonical key's ETag, which the upload is conditional on.
+    if (key !== canonicalMainDbKey && path.resolve(localPathResult.data) === mainDbLocalPath) {
+      logger.warning('Skipped object store session key that resolves to the canonical database path', {key})
       continue
     }
 
