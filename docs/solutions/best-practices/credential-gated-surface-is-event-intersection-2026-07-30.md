@@ -29,7 +29,7 @@ Brokered push exists to help the _credential-withheld_ mention path: on those tr
 
 Derive the eligible surface as the **intersection of two source-verified sets**:
 
-1. **Events where the capability's precondition holds** — here, events that _withhold_ the credential. That is decided by `resolveResponseDelivery` in `packages/runtime/src/agent/response-delivery.ts`, which withholds the credential for every event except `schedule` / `workflow_dispatch`.
+1. **Events where the capability's precondition holds** — here, events that _withhold_ the credential. That is decided by `resolveResponseDelivery` in `packages/runtime/src/agent/response-delivery.ts`, which by default withholds the credential for every event except `schedule` / `workflow_dispatch`. The operator's `credential-events` input is opt-in and only adds: an event it lists is provisioned the credential. This repository's `.github/workflows/fro-bot.yaml` lists `issue_comment`, `pull_request_review_comment` and `discussion_comment` (trusted-workflow runs only). The set below is the default, with `credential-events` unset.
 2. **Events that actually carry the needed resource** — here, events that expose a _PR head branch_ to push to.
 
 Only the overlap qualifies. Working it through:
@@ -60,7 +60,7 @@ Getting the surface wrong in either direction is a bug: too broad authorizes a p
 **Right** — intersect two source-verified sets:
 
 ```
-credential-withheld (resolveResponseDelivery):      every event except schedule, workflow_dispatch
+credential-withheld (resolveResponseDelivery):      every event except schedule, workflow_dispatch (default; credential-events opts events out)
 resource-bearing (has a PR head branch):            pull_request, issue_comment-on-PR, pull_request_review_comment
 subscribed (workflow YAML):                         issue_comment, pull_request_review_comment, discussion_comment, issues, …
 explicit gate (evaluateBrokeredPushEarlyGate):       issue_comment

@@ -142,32 +142,14 @@ The `mapSdkToolState()` function already returns `ToolState`, which is exactly w
 
 ### Fix #1: Accept the Session Client as a Parameter
 
-**Change `pruneSessions()` to take the OpenCode client as its first parameter** (`packages/runtime/src/session/prune.ts`):
+**Retention takes its session access as injected parameters** (`pruneSessionsV2` in `src/harness/phases/prune-v2.ts`):
 
 ```typescript
-// Before
-export async function pruneSessions(directory: string, config: PruningConfig, logger: Logger): Promise<PruneResult> {
-  const project = await findProjectByDirectory(directory, logger)
-  const jsonBackend: JsonBackend = {type: "json", workspacePath: directory}
-  const allSessions = await listSessionsForProject(jsonBackend, project.id, logger)
-  // ...
-}
-
-// After
-export async function pruneSessions(
-  client: SessionClient,
-  workspacePath: string,
-  config: PruningConfig,
-  logger: Logger,
-): Promise<PruneResult> {
-  const project = await findProjectByWorkspace(client, workspacePath, logger)
-  const allSessions = await listSessionsForProject(client, workspacePath, logger)
-  // ...
-  await deleteSession(client, sessionId, logger)
-}
+export async function pruneSessionsV2(options: PruneSessionsV2Options): Promise<PruneSessionsV2Result>
+// PruneSessionsV2Options: {reader: SessionClientV2, fetchRoute, directory, config: PruningConfig, logger, now?}
 ```
 
-**The callsite** passes the client the run already holds, so pruning acts on the server's own storage. On OpenCode V2 the same retention rule runs as `pruneSessionsV2`, called from the `beforeShutdown` hook in `runReleaseV2` (`src/harness/phases/release-v2.ts`):
+**The callsite** passes the server handle the run already holds, so pruning acts on the server's own storage. `pruneSessionsV2` is called from the `beforeShutdown` hook in `runReleaseV2` (`src/harness/phases/release-v2.ts`):
 
 ```typescript
 beforeShutdown: async signal => {
@@ -182,7 +164,7 @@ beforeShutdown: async signal => {
 },
 ```
 
-**Why it works:** Listing and deletion both go through the client, so `pruneSessions()` follows whatever storage the server uses (JSON or SQLite) and holds no storage-medium branch of its own. Nothing in the function constructs a backend.
+**Why it works:** Listing (`reader`) and deletion (`fetchRoute`) both go through the server, so `pruneSessionsV2` follows whatever storage the server uses and holds no storage-medium branch of its own. Nothing in the function constructs a backend.
 
 ### Fix #2: Shut the Server Down Before the Cache Save, in Its Own Try/Catch
 
@@ -383,7 +365,7 @@ All fixes verified with:
 
 ## See Also
 
-- `packages/runtime/src/session/backend.ts`: the `SessionClient` type alias, the OpenCode SDK client that `pruneSessions` and the session storage helpers take
-- `packages/runtime/src/session/prune.ts`: session retention and cleanup logic
-- `packages/runtime/src/session/storage.ts`: OpenCode storage access utilities
+- `packages/runtime/src/session/backend-v2.ts`: the `SessionClientV2` interface that `pruneSessionsV2` and the session storage helpers take
+- `src/harness/phases/prune-v2.ts`: session retention and cleanup logic (`pruneSessionsV2`)
+- `packages/runtime/src/session/storage-v2.ts`: OpenCode storage access utilities
 - `src/harness/phases/cleanup.ts`: cleanup phase, covering server shutdown, cache save and lock release
