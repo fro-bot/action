@@ -1,6 +1,6 @@
 {
   "name": "@fro-bot/agent-workspace",
-  "version": "0.167.0",
+  "version": "0.167.1",
   "private": true,
   "description": "@fro-bot Agent",
   "keywords": [
