@@ -110,9 +110,15 @@ async function boundShellWait(options: PollOptionsV2): Promise<void> {
     logger.warning('No notice for a cancelled background shell; deleting it', {shellIds: overdue})
     await shellGrace.remove(overdue, signal)
     for (const shellId of overdue) ledger.settle(shellLedgerKey(shellId))
+    // The ledger can have changed during the delete: the next tick looks at it afresh.
+    return
   }
+  // A lost stream no longer updates the root's success, and a woken turn may need the shell: no grace then.
   const onlyShells =
-    tracker.rootTerminal?.kind === 'succeeded' && !isNoticeTurnOwed(tracker) && shellIds.length === open.length
+    !tracker.streamBlind &&
+    tracker.rootTerminal?.kind === 'succeeded' &&
+    !isNoticeTurnOwed(tracker) &&
+    shellIds.length === open.length
   await shellGrace.look(onlyShells ? shellIds : null, signal, tracker.rootRevision)
 }
 

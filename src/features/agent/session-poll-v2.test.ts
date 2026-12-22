@@ -335,6 +335,53 @@ describe('the grace for a finished root that only background shells hold', () =>
     await poll
   })
 
+  it('looks again at the ledger after a delete, so a child adopted meanwhile keeps the other shells', async () => {
+    // #given one shell cancelled without a notice, its delete held open, and a second shell that joined after the cancel
+    let release: (() => void) | undefined
+    const held = new Promise<void>(resolve => {
+      release = resolve
+    })
+    const {ledger, cancelJob, deleteShell, controller, run} = finishedRoot(accepted, async () => {
+      await held
+      return {success: true}
+    })
+    const poll = run()
+    await vi.advanceTimersByTimeAsync(GRACE + 1_000)
+    ledger.adopt(shellLedgerKey('sh_second'), 'background shell')
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(deleteShell).toHaveBeenCalledTimes(1)
+
+    // #when the second shell's grace runs out while the delete is pending, and a child is adopted before it answers
+    await vi.advanceTimersByTimeAsync(GRACE)
+    ledger.adopt(CHILD, 'child')
+    release?.()
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    // #then
+    expect(cancelJob).toHaveBeenCalledTimes(1)
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await poll
+  })
+
+  it('cancels nothing once the event stream is lost', async () => {
+    // #given a succeeded root with two shells, most of the grace spent
+    const {tracker, ledger, cancelJob, controller, run} = finishedRoot()
+    ledger.adopt(shellLedgerKey('sh_second'), 'background shell')
+    const poll = run()
+    await vi.advanceTimersByTimeAsync(GRACE - 60_000)
+
+    // #when the cached success can no longer be updated
+    tracker.streamBlind = true
+    await vi.advanceTimersByTimeAsync(GRACE)
+
+    // #then
+    expect(cancelJob).not.toHaveBeenCalled()
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await poll
+  })
+
   it('keeps the time when one of the shells finishes', async () => {
     // #given two shells, most of the grace spent
     const {ledger, cancelJob, controller, run} = finishedRoot()

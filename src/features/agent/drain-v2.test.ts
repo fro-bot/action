@@ -422,6 +422,35 @@ describe('drainUntilQuietV2', () => {
       expect(drain.outcome()).toBeUndefined()
     })
 
+    it('starts no reconcile pass when the deadline ends the confirming read', async () => {
+      // #given a settled child, so that every pass of the loop reconciles, and a confirming read that never answers
+      const drain = hungShell({deadlineMs: SHELL_GRACE_MS + 500})
+      drain.ledger.adopt(CHILD, 'child')
+      drain.ledger.settle(CHILD)
+      const reconciles = () =>
+        drain.server.raw.session.list.mock.calls.filter(([input]) => input.parentID === ROOT).length
+      const startedAt = Date.now()
+      let previousReadAt = -1
+      let reconciledBefore: number | undefined
+      drain.server.raw.session.active.mockImplementation(async () => {
+        if (Date.now() === previousReadAt && Date.now() - startedAt >= SHELL_GRACE_MS) {
+          reconciledBefore = reconciles()
+          return new Promise<never>(() => undefined)
+        }
+        previousReadAt = Date.now()
+        return {}
+      })
+      drain.start()
+
+      // #when
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS + 5 * SECOND)
+
+      // #then
+      expect(drain.outcome()).toBe('expired')
+      expect(reconciledBefore).toBeGreaterThan(0)
+      expect(reconciles()).toBe(reconciledBefore)
+    })
+
     it('leaves the grace running over a reading that failed', async () => {
       // #given
       const drain = hungShell()

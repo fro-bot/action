@@ -431,6 +431,7 @@ export async function drainUntilQuietV2(
       if (confirmShells) {
         confirmShells = false
         if (lookAtShells(await observe(context, signal))) return {kind: 'expired'}
+        if (signal.aborted) break
       }
       if (ledger !== undefined && rootSessionId !== null) {
         const running = await reconcileOwnedWorkV2({client, ledger, directory, parentSessionId: rootSessionId, logger})
