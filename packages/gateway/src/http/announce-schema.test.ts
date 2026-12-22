@@ -280,6 +280,18 @@ describe('decodeAnnounce — daily_digest error path', () => {
     expect(reason).toBe('malformed_body')
   })
 
+  it('returns Left(malformed_body) when repos_archived is a string instead of number', () => {
+    // #given a daily_digest with a wrong-typed optional count
+    const payload = {
+      ...validDailyDigest,
+      context: {...validDailyDigest.context, repos_archived: '2'},
+    }
+    // #when decoded
+    const result = decodeAnnounce(payload)
+    // #then it is Left with malformed_body
+    expect(expectLeft(result)).toBe('malformed_body')
+  })
+
   it('returns Left(malformed_body) when report_url is missing from context', () => {
     // #given a daily_digest missing report_url
     const payload = {
