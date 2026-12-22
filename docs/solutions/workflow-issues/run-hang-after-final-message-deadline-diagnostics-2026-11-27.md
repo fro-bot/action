@@ -104,6 +104,7 @@ A snapshot that reads the whole feed would publish other sessions' ids and timin
   - `started-not-ended` with role `root` means the root has an open compaction. That fits a held summary, but the trail alone doesn't establish the cause.
   - A pending `notice-turn-owed` or `inbox-queued` while the stream was trusted points at delivery.
   - `execution-not-ended` alone, with no compaction, needs the server log.
+  - `owned-work-outstanding` with a shell entry and a succeeded root means a background shell never exited. See [A background shell that never exits](../logic-errors/background-shell-never-exits-holds-finished-run-to-deadline-2026-12-22.md).
 - When you add a diagnostic that reads the server's event stream, filter it to the run's own sessions.
 
 ## Examples
