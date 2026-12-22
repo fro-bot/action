@@ -27,7 +27,7 @@ tags:
 
 ## Context
 
-On every trigger except `schedule` / `workflow_dispatch`, the agent model holds no GitHub credential. It writes its response to a file, and a privileged harness reads that file and posts on the model's behalf via Octokit. The response file is the model's only channel for expressing intent — including, for PR reviews, an approve/request-changes verdict — but the model itself may be operating over a prompt that includes attacker-influenceable content (issue bodies, PR diffs, fork commits). Any design that lets the file dictate *where* to post or *what platform action* to take turns prompt injection into a privileged write.
+On every trigger except `schedule` / `workflow_dispatch`, the agent model holds no GitHub credential by default; a mention event the operator lists in `credential-events` provisions it (not on a fork pull request) and is still delivered the same way. It writes its response to a file, and a privileged harness reads that file and posts on the model's behalf via Octokit. The response file is the model's only channel for expressing intent — including, for PR reviews, an approve/request-changes verdict — but the model itself may be operating over a prompt that includes attacker-influenceable content (issue bodies, PR diffs, fork commits). Any design that lets the file dictate *where* to post or *what platform action* to take turns prompt injection into a privileged write.
 
 ## Guidance
 

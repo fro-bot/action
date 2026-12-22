@@ -115,5 +115,5 @@ The four layers reinforce each other: the fail-closed download (§5) assumes the
 - `docs/solutions/workflow-issues/harness-base-version-source-of-truth-2026-06-12.md` — direct predecessor on version-source drift. Its "Renovate tracks the consumed source" rule still holds generally. The workspace `OPENCODE_VERSION` now resolves from `packages/runtime/src/shared/opencode-v2-pin.json`, the single source described in §4.
 - `docs/solutions/build-errors/gateway-docker-runtime-resolution-crash-loop-2026-05-31.md` — sibling image-only packaging gap; same "verify by inspection, not host-checkout execution" pattern.
 - `docs/solutions/best-practices/workspace-opencode-provisioning-on-v2-2026-11-17.md` — the workspace Dockerfile surface these changes modify.
-- `docs/solutions/performance-issues/tool-binary-caching-ephemeral-runners.md` — verify the tools cache key includes the full `+harness.<sha>` literal so two harness builds of the same base don't collide.
+- `docs/solutions/performance-issues/tool-binary-caching-ephemeral-runners.md` — verify the tools cache key embeds the OpenCode version and digest (`buildToolsCacheKey`) so two builds of the same base don't collide.
 - PRs #887 (musl build/publish), #889 (workspace repoint + coupled bump), #874 (harness GitHub Release + boolean-gate fix).

@@ -102,5 +102,5 @@ const recoveryExecutionConfig = {...executionConfig, continueSessionId: undefine
 
 - [Terminal outcomes must survive deadline cleanup](../logic-errors/terminal-outcomes-must-survive-deadline-cleanup-2026-07-24.md) — sibling on execution-deadline authority; recovery must not let a restart rewrite an already-accepted outcome or double the budget.
 - [Filter archived/compacting sessions before title match](../logic-errors/resolver-eligibility-ordering-2026-08-03.md) — the resolver fix that makes "the fresh recovered session is what the next run continues" actually hold.
-- [OpenCode SDK v1 can read but not typed-write session.time.archived](../logic-errors/archive-v1-read-v2-write-asymmetry-2026-08-03.md) — how the archive primitive used here is implemented.
+- [Session archive is a V2 PATCH through the runtime remote client, not an SDK write](../logic-errors/archive-v1-read-v2-write-asymmetry-2026-08-03.md) — how the archive primitive used here is implemented.
 - fro-bot/agent#1311 / PR #1313.

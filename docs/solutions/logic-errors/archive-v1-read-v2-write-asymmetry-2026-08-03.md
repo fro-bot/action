@@ -1,98 +1,95 @@
 ---
-title: OpenCode SDK v1 can read but not typed-write session.time.archived (use v2 client)
+title: Session archive is a V2 PATCH through the runtime remote client, not an SDK write
 date: 2026-08-03
+last_updated: 2026-12-21
 category: logic-errors
 module: agent-execution
 problem_type: logic_error
 component: service_object
 symptoms:
-  - "Reading session.time.archived compiled fine on the v1 SDK client"
-  - "Writing time.archived via v1 session.update failed typecheck (body typed {title?})"
-  - "The archive flow appeared to require an `as unknown as` cast"
+  - "Archiving by sending a `time: {archived}` object does nothing: the V2 route takes a boolean `archived` flag"
+  - "A session read back from the server carries `time.archived`, a different shape from the write field"
+  - "An archive request that needs an `as unknown as` cast to compile has the wrong request shape"
+  - "An unbounded archive request holds the run past its deadline when the server never answers"
 root_cause: wrong_api
 resolution_type: code_fix
 severity: medium
 tags:
   - session-archive
-  - opencode-sdk
-  - sdk-v1
-  - sdk-v2
+  - opencode-v2
+  - remote-client
+  - patch-request
   - time-archived
   - type-safety
 ---
 
-# OpenCode SDK v1 can read but not typed-write session.time.archived (use v2 client)
+# Session archive is a V2 PATCH through the runtime remote client, not an SDK write
 
 ## Problem
 
-To archive an OpenCode session (set `time.archived` so it is skipped for continuation), the v1 `@opencode-ai/sdk` client can **read** `time.archived` (the `Session` type carries it) but **cannot** typed-write it — the v1 `session.update` body is typed `{title?}` only. The archive path looked like it needed a type cast; it did not.
+Overflow recovery archives a session so the next run does not continue it. The archive is a write on one field, and the write shape differs from the read shape:
+
+- **Write:** `PATCH /api/session/{id}` with body `{archived: true}`. The server handler calls `session.archive` (or `session.unarchive` for `false`).
+- **Read:** the session carries `time.archived`, a timestamp. `listSessionsV2` and the storage mappers (`search-v2.ts`, `storage-mappers-v2.ts` under `packages/runtime/src/session/`) read it and skip archived sessions.
+
+Treating the write as the mirror of the read (`time: {archived: Date.now()}`) sends a body the route does not accept.
 
 ## Symptoms
 
-- `check-types` fails on the write: `Object literal may only specify known properties, and 'time' does not exist in type '{ title?: string | undefined; }'`.
-- The read side (`resolveSessionForLogicalKey` reading `session.time.archived`) compiles and works.
-- A cast makes the error disappear but hides whether the request shape is even correct.
+- A write that sets `time.archived` has no effect: the V2 body is `{title?, archived?}`, with no `time` field.
+- Reads keep working through `session.time.archived`, so the read side gives no hint that the write field has a different name and type.
+- A cast that makes a mismatched request body compile hides whether the request shape is even correct.
 
 ## What Didn't Work
 
 ```ts
-// Bad: an `as unknown as` double-cast to silence the type system.
-// Violates the project's no-type-suppression rule AND hides a genuinely
-// wrong request shape (the v1 body cannot express time.archived at all).
-const update = client.session.update.bind(client.session) as unknown as (options: {
-  path: {id: string}
-  body: {time: {archived: number}}
-}) => Promise<{error?: unknown}>
+// Bad: a double cast to silence the type system. It violates the no-type-suppression
+// rule and hides a genuinely wrong request shape.
+const update = client.updateSession as unknown as (options: {
+  sessionId: string
+  time: {archived: number}
+}) => Promise<unknown>
 ```
 
 ## Solution
 
-The **v2** SDK client (`@opencode-ai/sdk/v2/client`) types the field. Its `session.update` is a flat shape (`{sessionID, time:{archived}}`), distinct from v1's `{path, body}`. Build a v2 client from the server loopback URL and write through it — fully typed, no suppression:
+Archive through the runtime's own remote V2 client. `updateSession` in `packages/runtime/src/agent/remote-client-action-v2.ts` sends the `PATCH` and returns a `Result`:
 
 ```ts
-import type {Logger} from "../shared/logger.js"
-
-// The v1 session client can READ time.archived but its typed session.update
-// body only exposes {title?} — it cannot write time.archived. The v2 client
-// is the typed write path; do not "simplify" this back to the v1 client.
-import {createOpencodeClient} from "@opencode-ai/sdk/v2/client"
-
-export async function archiveSession(baseUrl: string, sessionId: string, logger: Logger): Promise<boolean> {
-  try {
-    const client = createOpencodeClient({baseUrl})
-    const response = await client.session.update({
-      sessionID: sessionId,
-      time: {archived: Date.now()},
-    })
-    if (response.error != null) {
-      logger.warning("SDK session archive failed", {sessionId, error: String(response.error)})
-      return false
-    }
-    logger.debug("Archived session via SDK", {sessionId})
-    return true
-  } catch (error: unknown) {
-    logger.warning("SDK session archive failed", {
-      sessionId,
-      error: error instanceof Error ? error.message : String(error),
-    })
-    return false
-  }
-}
+updateSession: async ({sessionId, title, archived, signal}) =>
+  sendNoContent({
+    method: 'PATCH',
+    path: sessionPath(sessionId), // `/api/session/${encodeURIComponent(sessionId)}`
+    body: {...(title === undefined ? {} : {title}), ...(archived === undefined ? {} : {archived})},
+    ...(signal === undefined ? {} : {signal}),
+  }),
 ```
 
-The caller passes the server's loopback URL (`serverHandle.server.url`) as `baseUrl`.
+The caller is the `archive` method of `createExecutionBackendV2` in `src/harness/phases/execute-v2.ts`. The backend builds its client with `createActionClientV2(serverHandle)` and calls:
+
+```ts
+client.updateSession({sessionId, archived: true, signal: controller.signal})
+```
+
+The archive is best-effort and bounded:
+
+- `ARCHIVE_TIMEOUT_MS` (10 s) races the request, and an `AbortController` aborts a client that honors the signal.
+- A timeout, an error `Result` or a thrown error logs a warning and returns `false`. `archive` never throws.
+- A session left unarchived is re-continued next run, so a failed archive degrades recovery and does not fail the run.
 
 ## Why This Works
 
-The v1 and v2 SDK surfaces are genuinely different APIs. The write field (`time.archived`) exists on the v2 `SessionUpdateData` body but not on v1's. Constructing a per-call v2 client from the loopback baseURL is an established repo pattern (session tools do the same). Reading `time.archived` continues to work through the v1 client because the `Session` **read** type carries it — the asymmetry is read-anywhere / write-v2-only.
+The request body is typed by `updateSession`'s input (`{sessionId, title?, archived?, signal?}`), so a wrong shape fails type checking instead of needing a cast. The `PATCH` carries only the fields the caller set, and the server turns `archived: true` into an archive event that the read side later reports as `time.archived`. The write flag and the read timestamp describe one fact in two shapes.
 
 ## Prevention
 
-- When a typed SDK write appears to "need" a cast, first check whether a **v2 / alternate client subpath** types the field. A cast that hides a wrong request shape is worse than a compile error.
-- Keep an explanatory comment at the v2 import (as above) so a future maintainer does not "simplify" the archive back to the v1 client and silently break the write.
-- Never reach for `as unknown as` to satisfy a request-body type — it is type suppression by another name and is forbidden project-wide.
+- When a typed write appears to need a cast, check the actual request shape first. A cast that hides a wrong request body is worse than a compile error.
+- Do not mirror a read shape into a write. Read the route's handler or the client's input type for the write field.
+- Bound every best-effort side request that runs after the execution deadline: a request that never answers must not hold the run.
+- Never reach for `as unknown as` to satisfy a request-body type. It is type suppression by another name and is forbidden project-wide.
 
 ## Related Issues
 
-- fro-bot/agent#1311 / PR #1313 — the overflow-recovery work that needed a session-archive primitive.
-- See also: [Overflow-recovery architecture](../best-practices/overflow-recovery-architecture-2026-08-03.md) — where `archiveSession` is used.
+- fro-bot/agent#1311 / PR #1313: the overflow-recovery work that needed a session-archive primitive.
+- See also: [Overflow-recovery architecture](../best-practices/overflow-recovery-architecture-2026-08-03.md), where the archive step runs.
+- `docs/wiki/Session Persistence.md`, "Archiving and Overflow Recovery": the same path described for readers.

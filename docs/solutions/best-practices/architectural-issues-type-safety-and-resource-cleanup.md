@@ -195,6 +195,8 @@ if (serverHandleV2 != null) {
 
 ### Fix #3: Deterministic Latest Session Selection
 
+The V1 SDK session mapper this fixed was deleted with the V1 runtime (#2626); the lesson about undefined ordering stands.
+
 **Fetch 10 sessions and explicitly select maximum by time.created:**
 
 ```typescript
@@ -239,6 +241,8 @@ return {projectID: latest.projectID, session: latest}
 **Why it works:** By fetching 10 results and explicitly computing the maximum by `time.created`, we eliminate dependence on API ordering. The `reduce()` ensures a deterministic pick: if two sessions have identical timestamps, the same one is returned every time. This is a standard max-selection pattern and makes session recovery reproducible across CI runs.
 
 ### Fix #4: Remove Unsafe Type Cast
+
+`mapSdkPartToPart` was deleted with the V1 runtime (#2626); the lesson about nonsensical casts stands.
 
 **Remove the nonsensical `never` cast:**
 

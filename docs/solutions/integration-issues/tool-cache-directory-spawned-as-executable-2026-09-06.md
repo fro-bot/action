@@ -46,81 +46,72 @@ The second manifestation had no symptom at all in CI — see *Why This Works*.
 
 **Reproducing it with `workflow_dispatch`.** The two gate conditions differ only when a tools-cache key misses while the runner's tool cache still holds the binary. On a hosted runner a cache hit restores `/opt/hostedtoolcache/opencode`, so `tc.find` always succeeds and the state is not reachable on demand. The real end-to-end proof came from the fix PR's own CI job: `ci.yaml`'s review job uses `uses: ./`, so it runs the PR's `dist/`, and the tools cache for the new Systematic version was still cold from the failure.
 
-**An `existsSync` guard inside `installSystematicPlugin`.** Attempted, to name the cause rather than the symptom, and reverted. It broke seven existing tests that use synthetic paths, and doing it properly needs a filesystem adapter seam matching the project's `CacheAdapter` / `ExecAdapter` convention. Still worth doing; it is its own change.
+**An `existsSync` guard inside the plugin installer.** Attempted, to name the cause rather than the symptom, and reverted. It broke seven existing tests that use synthetic paths, and doing it properly needs a filesystem adapter seam matching the project's `CacheAdapter` / `ExecAdapter` convention. Still worth doing; it is its own change.
 
 ## Solution
 
-Derive the binary once, and carry both values to the consumers that actually need them. One resolver owns the on-disk layout, in the file that created it (`src/services/setup/opencode.ts:33`):
+Derive the binary once, and carry both values to the consumers that actually need them. One resolver owns the on-disk layout, in the file that created it (`opencodeBinaryPath` in `src/services/setup/opencode.ts`):
 
 ```ts
 export function opencodeBinaryPath(installDir: string): string {
-  const basename = os.platform() === 'win32' ? `${TOOL_NAME}.exe` : TOOL_NAME
-  return path.join(installDir, basename)
+  return path.join(installDir, TOOL_NAME)
 }
 ```
+
+It adds no Windows extension: `getPlatformInfo` rejects `win32` before any install runs.
 
 Both halves are then carried under names that say which is which, so a caller has to choose:
 
 ```ts
-// src/services/setup/setup.ts
-core.addPath(opencodeResult.path)                              // :286  directory
-core.setOutput('opencode-path', opencodeResult.path)           // :335  directory
-opencodeBinaryPath: opencodeBinaryPath(opencodeResult.path)    // :297  executable (install call)
-opencodeBinaryPath: opencodeBinaryPath(opencodeResult.path)    // :371  executable (SetupResult)
+// runSetup in src/services/setup/setup.ts
+core.addPath(opencodeResult.path)                              // directory
+core.setOutput('opencode-path', opencodeResult.path)           // directory
+opencodeBinaryPath: opencodeBinaryPath(opencodeResult.path)    // executable (plugin install call)
+opencodeBinaryPath: opencodeBinaryPath(opencodeResult.path)    // executable (SetupResult)
 ```
 
 ```ts
-// packages/runtime/src/agent/server.ts
-setupAdapter.addToPath(setupResult.opencodePath)               // :435  directory
-process.env.OPENCODE_PATH = setupResult.opencodeBinaryPath     // :436  executable
+// ensureOpenCodeAvailable in packages/runtime/src/agent/ensure-opencode.ts
+setupAdapter.addToPath(setupResult.opencodePath)               // directory
+process.env.OPENCODE_PATH = setupResult.opencodeBinaryPath     // executable
 ```
 
-The parameter that gets spawned now says so (`src/services/setup/systematic-plugin.ts:17`):
-
-```ts
-/** The OpenCode executable, not its install directory — this value is spawned directly. */
-readonly opencodeBinaryPath: string
-```
+The parameter that gets spawned says so: `installPluginsV2` in `src/services/setup/plugin-install-v2.ts` takes `opencodeBinaryPath`, and the `SetupResult` type carries both `opencodePath` and `opencodeBinaryPath`.
 
 ## Why This Works
 
 One value was serving two distinct roles under one name. `tc.cacheDir` / `tc.find` produce a directory; `core.addPath()` wants exactly that; `spawn()` wants a file inside it. Nothing in the type system or the tests separated them, so the two roles were one `string` and collapsing them was a one-token mistake.
 
-The second manifestation shows why this class of bug hides. `ensureOpenCodeAvailable` assigned the directory to `process.env.OPENCODE_PATH`, which is read back as an executable in three places:
+The second manifestation shows why this class of bug hides. `ensureOpenCodeAvailable` assigned the directory to `process.env.OPENCODE_PATH`, which is read back as an executable by:
 
-- its own `verifyOpenCodeAvailable` call eleven lines earlier — `src/services/setup/runtime-setup-adapter.ts:13` spawns it with `--version`
-- `@fro.bot/harness`'s `resolveBinary()`, which returns the override verbatim as `path` (`packages/harness/src/resolve-binary.ts:118-120`) for the wrapper CLI to exec — and which the package's own remediation text calls *"an explicit binary path"* (`resolve-binary.ts:143`), a published npm contract. *(Update: the probing `resolveBinary()` — used by `harness doctor` — still returns the override verbatim. The no-probe resolver that the `opencode` shim and the `harness` passthrough use now validates it: an absolute native executable that is not a harness entry point.)*
-- every scrubbed child process, since `filterAgentEnv`'s `ALLOW_PREFIXES` includes `OPENCODE_` (`packages/runtime/src/agent/filter-env.ts:61`)
+- every scrubbed child process, since `filterAgentEnv`'s `ALLOW_PREFIXES` includes `OPENCODE_` (`packages/runtime/src/agent/filter-env.ts`)
+- any OpenCode wrapper that treats `OPENCODE_PATH` as an explicit binary path to exec. The `@fro.bot/harness` shim was one; the package is gone.
 
-That produced no CI symptom for one reason: the tool-cache install unpacks the harness release tarball, which carries the binary at archive root, straight onto `PATH`. The real binary never reads `OPENCODE_PATH`. Only the npm wrapper does — so the failure was reserved for mise installs, local runs, and the gateway workspace container.
+That produced no CI symptom for one reason: the tool-cache install unpacks the release tarball, which carries the binary at archive root, straight onto `PATH`. The real binary never reads `OPENCODE_PATH`. Only a wrapper does, so the failure was reserved for mise installs, local runs, and the gateway workspace container.
 
-`EnsureOpenCodeResult.path` was polymorphic for the same reason: an executable on the already-available branch (`existingPath ?? 'opencode'`), the directory on the setup branch. Nothing read it, so nothing broke — it was a trap set for the first caller who needed it.
+`EnsureOpenCodeResult.path` is always the executable (`setupResult.opencodeBinaryPath`). A result field that is the directory on one branch and the executable on another is a trap for the first caller who needs it.
 
 ## Prevention
 
 **Assert that a directory path and an executable path derived from the same install root are never equal.** This is the assertion that bites, because it encodes the distinction rather than the value. It does not prove the executable runs — with a mocked exec adapter nothing can — but it does catch the two collapsing into one:
 
 ```ts
-// src/services/setup/setup.test.ts:1100
-expect(installArgs?.opencodeBinaryPath).not.toBe(addedPath)
+// src/services/setup/setup.test.ts (the `opencodeBinaryPath` assertions)
 expect(installArgs?.opencodeBinaryPath).toBe(join(addedPath ?? '', 'opencode'))
-expect(result?.opencodeBinaryPath).not.toBe(result?.opencodePath)
+expect(installArgs?.opencodeBinaryPath).not.toBe(addedPath)
 ```
 
 ```ts
-// packages/runtime/src/agent/server.test.ts:720
-expect(addToPath).toHaveBeenCalledWith(INSTALL_DIR)
+// packages/runtime/src/agent/ensure-opencode.test.ts ('exports OPENCODE_PATH as an executable while PATH gets the directory')
 expect(process.env.OPENCODE_PATH).toBe(INSTALL_BINARY)
 expect(process.env.OPENCODE_PATH).not.toBe(INSTALL_DIR)
 ```
 
 Reintroducing either defect fails these; a path-string assertion passes.
 
-**Round-trip a value through its own reader.** `server.test.ts:768` feeds the exported `OPENCODE_PATH` back into `verifyOpenCodeAvailable` and asserts setup is skipped. With the directory, that second call re-ran setup against something that can never report a version.
+**Let one function own on-disk layout, including the platform cases.** `opencodeBinaryPath` is the only place that joins the install directory and the binary name; a helper encoding half the layout invites the next caller to guess the other half. If a platform with a different binary name is ever added, this is the one function to change.
 
-**Let one function own on-disk layout, including the platform cases.** `opencodeBinaryPath` carries the Windows `.exe` name (`opencode.test.ts:126`) because `getPlatformInfo` still maps `win32`; a helper encoding half the layout invites the next caller to guess the other half.
-
-**Treat a fail-soft warning as a first-class failure signal.** Both defects were designed to degrade rather than fail, which is correct — and which meant the total evidence was one `##[warning]` line in a green run. When a fallback exists, log the value that made the fallback necessary. `server.ts` now logs both `path` and `binaryPath` for exactly this reason.
+**Treat a fail-soft warning as a first-class failure signal.** Both defects were designed to degrade rather than fail, which is correct — and which meant the total evidence was one `##[warning]` line in a green run. When a fallback exists, log the value that made the fallback necessary. `ensureOpenCodeAvailable` logs both `path` and `binaryPath` for exactly this reason.
 
 **Suspect a millisecond-scale failure.** `duration: 4` on an operation that fetches a package from a registry is not a network problem. The number was the diagnosis.
 

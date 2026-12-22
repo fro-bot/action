@@ -28,7 +28,7 @@ tags:
 
 ## Problem
 
-`@fro.bot/harness` ships a Node `bin` that runs the patched native OpenCode binary. Before PR #1800, the `harness <args>` passthrough ran that binary with `spawnSync`. A SIGTERM sent to the wrapper never reached the child, and a child killed by a signal made the wrapper exit 1.
+`@fro.bot/harness` shipped a Node `bin` that ran the patched native OpenCode binary. The package was retired in #2653, so the `packages/harness/` paths below no longer exist; the lessons apply to any Node shim that supervises a native child. Before PR #1800, the `harness <args>` passthrough ran that binary with `spawnSync`. A SIGTERM sent to the wrapper never reached the child, and a child killed by a signal made the wrapper exit 1.
 
 The `opencode` command that #1800 added sits on the path the OpenCode SDK uses. The SDK launches `opencode serve` by bare name, without `detached`, and its `close()` sends `proc.kill()` to that process (`.slim/clonedeps/repos/anomalyco__opencode/packages/sdk/js/src/server.ts`, `process.ts`). With a Node wrapper on PATH, that signal reaches the wrapper, so forwarding it to the child became load-bearing.
 

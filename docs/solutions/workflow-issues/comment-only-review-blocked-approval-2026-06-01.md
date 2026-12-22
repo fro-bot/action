@@ -37,7 +37,7 @@ This surfaced live on PR #722 (two consecutive PASS verdicts delivered as COMMEN
 
 ## Update (2026-07-11)
 
-The verdict→event coupling *principle* below is unchanged, but the delivery mechanism is now stale for `pull_request` / `issue_comment` / `issues` triggers: the model holds no `gh` credential on those flows, and the harness posts the review from a response file (a `verdict: approve | request-changes` frontmatter value mapped to a review event in `src/features/agent/response-post.ts`), not from a `gh pr review` command the model runs itself. `gh`-based delivery as described below remains accurate only for `workflow_dispatch` / `schedule` flows, where the credential is still provisioned and the model calls `gh` directly.
+The verdict→event coupling *principle* below is unchanged, but the delivery mechanism is now stale for `pull_request` / `issue_comment` / `issues` triggers: the model holds no `gh` credential on those flows by default (a mention event the operator lists in `credential-events` provisions it, except on a fork pull request), and the harness posts the review from a response file (a `verdict: approve | request-changes` frontmatter value mapped to a review event in `src/features/agent/response-post.ts`), not from a `gh pr review` command the model runs itself. `gh`-based delivery as described below remains accurate only for `workflow_dispatch` / `schedule` flows, where the credential is provisioned and the model calls `gh` directly. A listed mention event holds the credential but is still delivered through the response file.
 
 ## Guidance
 

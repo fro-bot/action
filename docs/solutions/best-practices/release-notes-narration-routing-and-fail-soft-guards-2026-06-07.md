@@ -48,7 +48,7 @@ unroutable in production.** The source of truth is the serving layer (the proxy)
 not the model catalog. `opencode models --refresh` listing a model id does **not**
 prove the cliproxy serving path accepts it.
 
-> A first, wrong diagnosis blamed plugin interference (oMo) and disabled it for
+> A first, wrong diagnosis blamed plugin interference and disabled the plugin for
 > the narration path. The run still hung identically. The fact that the hang was
 > the same with the plugin on **and** off was the tell that the model id — not the
 > plugin — was the real cause.
@@ -94,9 +94,11 @@ effect**. Six rules:
 
 5. **Enforce side effects structurally, not by prompt wording.** Do not rely on
    prompt text to suppress unwanted GitHub posts. Dispatch with
-   `response-mode: none` so the workflow edits the release body directly and posts
-   nothing. (Narration also runs `enable-omo: false` — it needs no orchestration —
-   and `output-mode: working-dir`, all gated on the correlation id.) Note the scope
+   `response-mode: none` and `output-mode: working-dir`, both gated on the
+   correlation id in `.github/workflows/fro-bot.yaml`: the generate run posts
+   nothing and only writes `release-notes-candidate.md`, using the read-only
+   workflow token. A separate `apply-release-notes` job, which holds `FRO_BOT_PAT`,
+   validates the candidate and performs the one `gh release edit`. Note the scope
    boundary: `correlation-id` is for **run selection / audit only**. The credential
    scope selector (read-only `GITHUB_TOKEN` vs write-capable `FRO_BOT_PAT`) must be
    keyed on the **operation input** (`release-tag` present vs absent), never on the
@@ -163,7 +165,6 @@ await dispatchNarration({
   model: resolved.model, // anthropic/claude-haiku-4-5-20251001 (cliproxy-served)
   timeoutMs: 10 * 60 * 1000,
   responseMode: 'none',
-  enableOmo: false,
 })
 ```
 
