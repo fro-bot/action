@@ -13,8 +13,10 @@
  *   which the caller can tell apart from its own wrong bearer (401) and from a server that is down (502 without
  *   the header). Passing the 401 through would tell the gateway its own token is wrong.
  * - `x-opencode-directory` selects the location and passes through untouched (all headers except `authorization`
- *   and `host` do). The SSE stream (`/api/event`) is uncompressed, delivered incrementally, and sends a `:
- *   heartbeat` comment every 15 seconds, so it needs no special handling beyond the timeout exemption.
+ *   and `host` do). The SSE stream (`/api/event`) is delivered incrementally and sends a `: heartbeat` comment every
+ *   15 seconds. From 2.6.6 the server gzips it, flushing each frame, when the caller accepts gzip (`fetch` does and
+ *   decodes it). The proxy pipes the bytes through either way, so it needs no special handling beyond the timeout
+ *   exemption.
  * - The teardown classifier knows the one allowlisted stop route (session interrupt).
  * - Only the routes the gateway's clients call are forwarded (`V2_GATEWAY_ROUTES`, an allowlist; fro-bot/agent#1992).
  *   The supervisor stores provider keys through `/api/credential`, straight to loopback and not through this proxy,

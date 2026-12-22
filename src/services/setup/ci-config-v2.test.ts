@@ -106,7 +106,13 @@ describe('buildCIConfigV2', () => {
       // #then
       expect(expectations.allowedDirectories).toEqual([RESPONSE_DIR, ATTACHMENT_DIR])
       expect(expectations.outsidePolicy).toBe('deny')
-      expect(expectations.deniedActions).toEqual(['opencode_session_move', 'opencode_worktree_create', 'websearch'])
+      expect(expectations.deniedActions).toEqual([
+        'opencode_session_move',
+        'opencode_worktree_create',
+        'opencode_session_create',
+        'opencode_session_prompt',
+        'websearch',
+      ])
     })
 
     it('denies websearch so the model is never offered a tool that opens a provider form, and keeps webfetch', () => {
@@ -165,13 +171,15 @@ describe('buildCIConfigV2', () => {
       expect(evaluatePermissionV2('question', '*', rules)).toBe('deny')
     })
 
-    it('denies the session-move and worktree-create tools', () => {
+    it('denies the tools that move, create or prompt sessions and create worktrees', () => {
       // #given / #when
       const rules = permissionsOf(build().content)
 
       // #then
       expect(evaluatePermissionV2('opencode_session_move', '*', rules)).toBe('deny')
       expect(evaluatePermissionV2('opencode_worktree_create', '*', rules)).toBe('deny')
+      expect(evaluatePermissionV2('opencode_session_create', '*', rules)).toBe('deny')
+      expect(evaluatePermissionV2('opencode_session_prompt', '*', rules)).toBe('deny')
     })
 
     it('keeps the deny last so no built-in agent allow outranks it', () => {

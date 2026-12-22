@@ -13,7 +13,7 @@
     "test": "bunx vitest run --config ../../vitest.config.ts --passWithNoTests src"
   },
   "dependencies": {
-    "@hono/node-server": "2.1.11",
+    "@hono/node-server": "2.1.13",
     "hono": "5.0.2"
   },
   "devDependencies": {

@@ -20,6 +20,7 @@ import {
   waitForEventProcessorShutdown,
   type PollOptionsV2,
 } from './session-poll-v2.js'
+import {createShellGraceV2} from './shell-grace-v2.js'
 import {createActivityTrackerV2, processEventStreamV2} from './streaming-v2.js'
 
 /**
@@ -234,6 +235,8 @@ export async function runPromptAttemptV2(options: RunPromptAttemptV2Options): Pr
     llmError: null,
   }
 
+  const shellGrace = createShellGraceV2({client, logger, directory: options.directory})
+
   // The net under the stream's notices: a settlement the stream missed must not hold the attempt until its deadline.
   // The tick runs for the whole attempt and the root going idle triggers one pass at once, because that is the moment
   // the ledger is what stands between the run and its result.
@@ -246,6 +249,7 @@ export async function runPromptAttemptV2(options: RunPromptAttemptV2Options): Pr
           directory: options.directory,
           parentSessionId: sessionId,
           logger,
+          holdsShell: shellGrace.isAwaitingNotice,
           ...(options.reconcileIntervalMs === undefined ? {} : {intervalMs: options.reconcileIntervalMs}),
         })
 
@@ -376,6 +380,7 @@ export async function runPromptAttemptV2(options: RunPromptAttemptV2Options): Pr
       tracker,
       ...(deadline === undefined ? {} : {deadline}),
       ...(ownershipLedger === undefined ? {} : {ownershipLedger}),
+      shellGrace,
       ...options.poll,
     })
     const waitObservation = startSessionWaitV2({

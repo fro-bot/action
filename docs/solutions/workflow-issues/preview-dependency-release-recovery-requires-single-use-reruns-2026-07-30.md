@@ -64,7 +64,7 @@ curl --fail --silent --show-error --head --location \
   https://pkg.pr.new/@solidjs/start@dfb2020
 ```
 
-The workspace install occurs in `packages/harness/scripts/build-platform.ts`, after the integrated OpenCode source is selected. Compare that source's dependency metadata with the stock tag before blaming carries or platform patches.
+The workspace install occurred in `packages/harness/scripts/build-platform.ts` (the package was retired in #2653), after the integrated OpenCode source is selected. Compare that source's dependency metadata with the stock tag before blaming carries or platform patches.
 
 Cache warmth is not correctness evidence. `.github/actions/setup/action.yaml` keys Bun's global cache from this repository's root `bun.lock`, not the integrated OpenCode tree's lockfile. A cache hit therefore does not prove the nested workspace install can resolve every upstream dependency. In this incident, cache hit/miss status did not explain which matrix jobs failed.
 

@@ -38,6 +38,7 @@ import pin from '../../../packages/runtime/src/shared/opencode-v2-pin.json'
 import {createActionClientV2} from '../../features/agent/execution-v2.js'
 import {checkpointDatabase} from '../../services/cache/checkpoint.js'
 import {createMockLogger, unwrapOk} from '../../shared/test-helpers.js'
+import {assessInvocationOutcome} from '../outcome.js'
 import {
   BINARY,
   CANARY,
@@ -58,6 +59,7 @@ import {
 import {computeDrainDeadlineMs, runExecute} from './execute.js'
 import {startKeyProxyProcess} from './key-proxy-process.js'
 import {createMcpUpstream, forwardToModel} from './mcp-upstream.fixture.js'
+import {mergeObservedTurn} from './observed-turn-v2.js'
 import {findServicesOwnedByState, killOwnedServices} from './owned-service-processes.js'
 import {releaseOptionsFromExecution, runReleaseV2} from './release-v2.js'
 import {createSessionReaderV2, resolveSessionForLogicalKeyV2} from './session-v2.js'
@@ -65,6 +67,23 @@ import {startActionOpenCodeV2} from './v2-server.js'
 
 const consoleMock = vi.hoisted(() => ({outputTextContent: vi.fn(), outputToolExecution: vi.fn()}))
 vi.mock('../../shared/console.js', () => consoleMock)
+// The grace for a finished root held by shells is ten minutes: the tests that wait it out shorten it, the rest keep it.
+const shellGrace = vi.hoisted(() => ({graceMs: undefined as number | undefined}))
+vi.mock('../../features/agent/shell-grace-v2.js', async importOriginal => {
+  const original = await importOriginal<typeof import('../../features/agent/shell-grace-v2.js')>()
+  return {
+    ...original,
+    // The drain reads the constant; the poll takes it as an option.
+    get SHELL_GRACE_MS() {
+      return shellGrace.graceMs ?? original.SHELL_GRACE_MS
+    },
+    createShellGraceV2: (options: Parameters<typeof original.createShellGraceV2>[0]) =>
+      original.createShellGraceV2({
+        ...options,
+        ...(shellGrace.graceMs === undefined ? {} : {graceMs: shellGrace.graceMs}),
+      }),
+  }
+})
 // The Action's own logger writes warnings through `core.warning`: the deadline test reads them back from here.
 const coreWarning = vi.hoisted(() => vi.fn())
 vi.mock('@actions/core', async importOriginal => {
@@ -542,6 +561,39 @@ async function brokeredTurn(options: {
 
 const SHELL_MARKER = 'release-fixture-job-d41'
 const AUTOMATION_REJECT_MESSAGE = "This automated run does not allow this action. Don't retry it; continue without it."
+
+/** Execute, then release the way `run.ts` does, with the grace for a shell-held root shortened. */
+async function runPastShellGrace(script: Parameters<typeof startScriptedProvider>[0], timeoutMs = 120_000) {
+  const box = createSandbox()
+  sandboxes.push(box)
+  const provider = await startScriptedProvider(script)
+  providers.push(provider)
+  const real = await startRealServer(box, provider)
+  consoleMock.outputTextContent.mockClear()
+  const startedAt = Date.now()
+  shellGrace.graceMs = 3_000
+  try {
+    const result = await executePhase(real, box, timeoutMs)
+    const requestsAtReturn = provider.requests.filter(item => item.hasTools).length
+    const shellsAtReturn = result.ownershipLedger?.snapshot().filter(entry => entry.sessionId.startsWith('shell:'))
+    const release = await runReleaseV2(
+      releaseOptionsFromExecution(result, {
+        serverHandle: real,
+        runStartedAt: startedAt,
+        deadlineMs: computeDrainDeadlineMs(timeoutMs, result.executionDurationMs),
+        sessionRetention: 50,
+        logger: createMockLogger(),
+      }),
+    )
+    const releaseMs = Date.now() - startedAt - result.executionDurationMs
+    return {box, provider, real, result, release, releaseMs, requestsAtReturn, shellsAtReturn}
+  } finally {
+    shellGrace.graceMs = undefined
+  }
+}
+
+const cancelledNotice = (request: ModelRequest): boolean =>
+  /kind=\\?"shell\\?"[^>]*state=\\?"cancelled\\?"/.test(request.raw)
 
 describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock binary', () => {
   beforeAll(() => {
@@ -1276,8 +1328,103 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
     expect(processRunning(marker)).toBe(false)
   }, 300_000)
 
+  it('cancels a shell a finished root is held by, and completes on the turn the notice starts (fro-bot/agent#2689)', async () => {
+    // #given a root that starts a shell that never ends, then ends its turn
+    const job = 'sleep 612'
+
+    // #when
+    const run = await runPastShellGrace([
+      {tool: 'shell', args: {command: job, background: true}},
+      {text: 'Waiting on the job.'},
+      {text: 'FINAL: wrote it up after the job was cancelled.'},
+    ])
+
+    // #then the attempt ran the second turn before it returned, and succeeded on it
+    expect(run.result).toMatchObject({success: true, exitCode: 0})
+    expect(run.requestsAtReturn).toBe(3)
+    expect(run.provider.requests.some(cancelledNotice)).toBe(true)
+    expect(JSON.stringify(consoleMock.outputTextContent.mock.calls)).toContain(
+      'FINAL: wrote it up after the job was cancelled.',
+    )
+    expect(run.result.ownershipLedger?.isDrainComplete()).toBe(true)
+    expect(processRunning(job)).toBe(false)
+    expect(run.release.persistenceDeclineReason).toBeUndefined()
+    expect(run.release.drain).toMatchObject({expired: false, unknownCount: 0})
+    expect((await run.real.exited).code).toBe(0)
+  }, 300_000)
+
+  it('cancels a shell a subagent left behind, and the subagent and root hear of it before release', async () => {
+    // #given a subagent that starts a shell that never ends and finishes its own turn
+    const job = 'sleep 613'
+
+    // #when
+    const run = await runPastShellGrace([
+      {tool: 'subagent', args: {agent: 'general', description: 'fg child', prompt: 'start the job'}},
+      {tool: 'shell', args: {command: job, background: true}},
+      {text: 'The child started the job.'},
+      {text: 'The root is done.'},
+    ])
+
+    // #then the notice went to the child, whose next report reached the root, all inside the run
+    expect(run.result).toMatchObject({success: true, exitCode: 0})
+    expect(run.provider.requests.some(cancelledNotice)).toBe(true)
+    expect(run.provider.requests.some(item => /kind=\\?"subagent\\?"[^>]*state=\\?"completed\\?"/.test(item.raw))).toBe(
+      true,
+    )
+    expect(processRunning(job)).toBe(false)
+    expect(run.release.persistenceDeclineReason).toBeUndefined()
+    expect(run.release.drain).toMatchObject({expired: false, unknownCount: 0})
+    expect((await run.real.exited).code).toBe(0)
+    expect(sessionClaims(run.box.dbPath).every(row => row.suspended === null)).toBe(true)
+  }, 300_000)
+
+  it('stops a hung shell the drain is the first to see, long before the deadline, and reports the run incomplete', async () => {
+    // #given a subagent whose first shell is cancelled, and which then starts a second one only after the attempt has
+    // settled on the first one's notice
+    const job = 'sleep 615'
+
+    // #when
+    const run = await runPastShellGrace(
+      [
+        {tool: 'subagent', args: {agent: 'general', description: 'fg child', prompt: 'start the job'}},
+        {tool: 'shell', args: {command: 'sleep 614', background: true}},
+        {text: 'The child started the job.'},
+        {text: 'The child is done.'},
+        {text: 'The root heard from the child.'},
+        {tool: 'shell', args: {command: job, background: true}, delayMs: 3_000},
+      ],
+      600_000,
+    )
+
+    // #then the attempt never saw the second shell
+    expect(run.result).toMatchObject({success: true, exitCode: 0})
+    expect(run.shellsAtReturn).toHaveLength(1)
+    // #and the drain ended on the grace, not on the nine minutes it had, and its stop left the directory quiet
+    expect(run.release.drain.expired).toBe(true)
+    expect(run.releaseMs).toBeLessThan(90_000)
+    expect(processRunning(job)).toBe(false)
+    expect(run.release.persistenceDeclineReason).toBeUndefined()
+    expect((await run.real.exited).code).toBe(0)
+
+    // #and the run is red: `run.ts` reads an expired drain as unresolved ownership, whatever the root's turns said
+    const merged = run.release.observed === undefined ? run.result : mergeObservedTurn(run.result, run.release.observed)
+    expect(merged).toMatchObject({success: true, error: null})
+    expect(
+      assessInvocationOutcome({
+        deliverySucceeded: merged.exitCode === 0,
+        verification: {
+          observationGap: merged.observationGap === true,
+          ownershipUnresolved: run.release.drain.expired,
+          quiescenceConfirmed: true,
+          continuityUnverified: false,
+        },
+      }),
+    ).toMatchObject({outcome: 'incomplete', incompleteReasons: ['ownership-unresolved']})
+  }, 300_000)
+
   it('kills a shell the deadline lands on, interrupts the sessions, and the server process exits', async () => {
-    // #given a model that starts a long background shell, and an Action deadline that lands while it runs
+    // #given a model that starts a long background shell, and an Action deadline, closer than the shell grace, that
+    // lands while it runs
     const box = createSandbox()
     sandboxes.push(box)
     const longJob = 'sleep 61'

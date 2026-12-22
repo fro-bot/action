@@ -58,7 +58,7 @@ AI_APICallError: `clear_thinking_20251015` strategy requires `thinking` to be en
 providerID=anthropic modelID=claude-opus-4-8
 ```
 
-Then prove whether it is model-specific with a benign model-override dispatch (the review path is reachable via `fro-bot.yaml`'s `model` input, which overrides `vars.FRO_BOT_MODEL`):
+Then prove whether it is model-specific with a benign model-override dispatch (the review path is reachable via `fro-bot.yaml`'s `model` input, which skips the `Resolve the agent model` step and so overrides every model variable):
 
 ```bash
 gh workflow run fro-bot.yaml --ref main \
@@ -76,7 +76,7 @@ Three-model result (identical benign prompt, through cliproxy):
 | `anthropic/claude-sonnet-4-6` | ❌ `clear_thinking_20251015` 400 |
 | `anthropic/claude-sonnet-5`   | ✅ clean, 0 errors               |
 
-**Interim fix (ops):** set the `FRO_BOT_MODEL` repository variable to `anthropic/claude-sonnet-5`, then re-run the failed `Test GitHub Action` check. **Root fix** is proxy-side and lives in a separate repo (see Related Issues) — the model swap is a stopgap, not the fix.
+**Interim fix (ops):** set the `FRO_BOT_MODEL_REVIEW` repository variable to `anthropic/claude-sonnet-5`, then re-run the failed `Test GitHub Action` check. That job resolves its model in the `Resolve the agent model` step of `ci.yaml`: `FRO_BOT_MODEL_REVIEW` for `pull_request` runs, `FRO_BOT_MODEL_LIGHT` for others, with `FRO_BOT_MODEL` only as the fallback. Setting `FRO_BOT_MODEL` changes the model only while the tier variable is unset. **Root fix** is proxy-side and lives in a separate repo (see Related Issues) — the model swap is a stopgap, not the fix.
 
 ## Why This Works
 

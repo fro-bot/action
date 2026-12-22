@@ -164,7 +164,7 @@ describe('buildWorkspaceConfigV2', () => {
     )
   })
 
-  it('keeps question so the gateway can relay it, and still denies .env and the two tools', () => {
+  it('keeps question so the gateway can relay it, and still denies .env and the forbidden tools', () => {
     // #given / #when
     const rules = rulesOf(build().content)
 
@@ -175,6 +175,8 @@ describe('buildWorkspaceConfigV2', () => {
     expect(evaluatePermissionV2('edit', '.env', rules)).toBe('deny')
     expect(evaluatePermissionV2('opencode_session_move', '*', rules)).toBe('deny')
     expect(evaluatePermissionV2('opencode_worktree_create', '*', rules)).toBe('deny')
+    expect(evaluatePermissionV2('opencode_session_create', '*', rules)).toBe('deny')
+    expect(evaluatePermissionV2('opencode_session_prompt', '*', rules)).toBe('deny')
   })
 
   it('leaves websearch to the operator: no deny rule and no gate expectation (Action-only deny)', () => {

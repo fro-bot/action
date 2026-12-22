@@ -65,28 +65,44 @@ function guardedLookup(hostname: string, options: LookupOptions, callback: Looku
 }
 ```
 
-After (`packages/gateway/src/web/operator-push/push-sender.ts`, `createGuardedLookup`):
+After (`createGuardedLookup` in `packages/gateway/src/web/operator-push/push-sender.ts`):
 
 ```typescript
-function createGuardedLookup(): CustomLookup {
-  return (hostname, options, callback) => {
-    dns.lookup(hostname, {all: true}, (err, addresses) => {
-      if (err) return callback(err, [])
-
-      const blocked = addresses.find(candidate => isBlockedResolvedAddress(candidate.address))
-      if (blocked) {
-        return callback(new Error(`Blocked internal address: ${blocked.address}`), [])
-      }
-
-      if (options.all === true) return callback(null, addresses)
-      const [first] = addresses
-      callback(null, first!.address, first!.family)
-    })
+function createGuardedLookup(): LookupFunction {
+  return (hostname, rawOptions, callback) => {
+    const normalizedOptions: LookupOptions = typeof rawOptions === 'number' ? {family: rawOptions} : rawOptions
+    const wantsAll = normalizedOptions.all === true
+    dns.lookup(
+      hostname,
+      {...normalizedOptions, family: toNumericFamily(normalizedOptions.family), all: true},
+      (error, addresses: LookupAddress[]) => {
+        if (error !== null) {
+          callback(error, '', 0)
+          return
+        }
+        for (const entry of addresses) {
+          if (isBlockedResolvedAddress(entry.address, entry.family)) {
+            callback(new Error('push relay destination blocked'), '', 0)
+            return
+          }
+        }
+        if (wantsAll) {
+          callback(null, addresses)
+          return
+        }
+        const first = addresses[0]
+        if (first === undefined) {
+          callback(new Error('push relay destination did not resolve'), '', 0)
+          return
+        }
+        callback(null, first.address, first.family)
+      },
+    )
   }
 }
 ```
 
-`isBlockedResolvedAddress` is shared with the parse-time validator in `ip-classification.ts`, so the same loopback/private/link-local/metadata classification rules apply at both parse time and connect time.
+`isBlockedResolvedAddress` comes from `@fro-bot/runtime` (`packages/runtime/src/net/ip-classification.ts`). The parse-time validator (`validate-endpoint.ts`) uses the same function, so the same loopback/private/link-local/metadata rules apply at parse time and at connect time. The error text is deliberately generic: this module never logs or returns the endpoint or the resolved address.
 
 ## Why This Works
 
@@ -97,17 +113,6 @@ Resolving once with `{all: true}` and handing the connector the same validated a
 When writing a custom `lookup` for a Node `https.Agent` or raw socket:
 
 - Always handle the `options.all === true` array shape — it is the default path on Node 20+, not an edge case.
-- Test the guard by driving it with `{all: true}` returning a **mixed** public+internal array, and assert the whole connection is blocked, e.g.:
-
-```typescript
-it('blocks the connection when any candidate in a mixed-family array is internal', async () => {
-  const lookup = createGuardedLookup()
-  await expect(
-    new Promise((resolve, reject) => {
-      lookup('rebind.example', {all: true}, (err, addresses) => (err ? reject(err) : resolve(addresses)))
-    }),
-  ).rejects.toThrow(/Blocked internal address/)
-})
-```
+- Test the guard by driving it with `{all: true}` returning a **mixed** public+internal array, and assert the whole connection is blocked and no socket opens. `push-sender.test.ts` does this in `blocks the whole connection when any address in an all:true result is internal`: the mocked `dns.lookup` returns a public address and `169.254.169.254`, the fake agent's `createConnection` drives the guarded lookup with `{all: true}`, and the test asserts the send result is `{outcome: 'error'}` and `realSocketOpened` stays `false`. Its sibling `blocks a single internal address returned via the all:true array shape` covers the one-candidate case.
 
 A test that only drives `{family: 0}` (`all` left unset) exercises a shape the real runtime never uses and will not catch this class of bug.
