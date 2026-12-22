@@ -1,0 +1,203 @@
+---
+date: 2026-12-22
+topic: gateway-conversations
+---
+
+# Discord threads as ongoing conversations
+
+## Summary
+
+A Discord thread becomes an ongoing conversation with Fro Bot. A mention in the thread continues the same session, including after a restart, a redeploy or a move to a new server. Threads the bot starts take the session's title.
+
+---
+
+## Problem Frame
+
+The gateway answers one mention at a time and remembers nothing. A mention in a bound channel starts a new thread and a new session. Any message inside that thread is ignored, and a direct mention there gets no reply. A follow-up such as "now add tests" has to go back to the channel, where it starts again from zero.
+
+The Action already works differently. It keeps one session per pull request or issue, restores it on the next run, and stores it in S3. An operator who uses both expects the same from Discord.
+
+Two details make threads harder to use:
+
+- Every thread is named `fro-bot: <repo>`, so a channel with several threads gives no hint of what each one is about.
+- The workspace deletes its session database each time OpenCode starts. Nothing survives a restart, even inside the workspace.
+
+The original gateway requirements promised one session per thread. Later plans deferred it.
+
+---
+
+## Actors
+
+- A1. Requester: anyone allowed to start a run in the bound channel.
+- A2. Bystander: anyone else who writes in the thread.
+- A3. Fro Bot: the agent that works in the repository checkout and replies in the thread.
+- A4. Deployer: runs the gateway, the workspace and the object store.
+
+---
+
+## Key Flows
+
+- F1. Start from a channel
+  - **Trigger:** A1 mentions the bot in a bound channel.
+  - **Actors:** A1, A3
+  - **Steps:** The bot starts a thread and a session. It ties the two together, replies in the thread, and names the thread once the session has a title.
+  - **Outcome:** The thread can be continued.
+  - **Covered by:** R1, R14, R15
+- F2. Continue a thread
+  - **Trigger:** A1 mentions the bot in a thread that has a session.
+  - **Actors:** A1, A3
+  - **Steps:** The bot checks permission and the channel's binding again, restores the session if needed, and runs the next turn in it. It replies in the same thread.
+  - **Outcome:** The reply builds on the earlier turns.
+  - **Escape:** If the session is gone, R4 applies. If it cannot be read, R12 applies.
+  - **Covered by:** R1, R2, R3, R9
+- F3. Redirect a run in progress
+  - **Trigger:** A1 mentions the bot in a thread while its run is active.
+  - **Actors:** A1, A3
+  - **Steps:** The bot acknowledges the message and passes it to the running session. The agent reads it at its next step.
+  - **Outcome:** One run answers both messages.
+  - **Escape:** If the run finishes first, the message starts the next turn. If the run is cancelled or interrupted first, R7 applies.
+  - **Covered by:** R5, R6, R7
+- F4. Join someone else's thread
+  - **Trigger:** A1 mentions the bot in a thread the bot did not start, under a bound channel.
+  - **Actors:** A1, A3
+  - **Steps:** The bot starts a session, ties it to that thread and replies there.
+  - **Outcome:** Later mentions in the thread continue that session. The thread keeps its name.
+  - **Covered by:** R4, R15
+
+---
+
+## Requirements
+
+**Follow-ups**
+
+- R1. Each thread has at most one current session. Every accepted mention in the thread continues it.
+- R2. In a thread, only a message with a typed mention of the bot is a follow-up. A Discord reply that only pings the bot is ignored, like every other message.
+- R3. Anyone allowed to start a run may continue a thread. Permission and the channel's repository binding are checked on every mention.
+- R4. A mention in any thread under a bound channel that has no usable session starts one and ties it to the thread. The bot says that it does not know the earlier messages. This covers threads the bot did not start, threads from before this feature, sessions removed by retention, and channels now bound to a different repository.
+- R5. A mention in a thread whose run is active goes to that running session, and the bot acknowledges it. If the run finishes before the agent reads it, it starts the next turn.
+- R6. If the running session is waiting on a question or an approval, the mention skips the question or refuses the approval. The agent then reads the mention. A mention never counts as an approval.
+- R7. A mention that has not been read when its run is cancelled or interrupted is not run later. The same applies to a mention still waiting for its turn when the gateway restarts. The bot says in the thread that the message was not run.
+- R8. A mention that has to wait for another run in the same repository is told so. Another mention in the same waiting thread joins the waiting request. Each message the agent receives is labelled with its sender's Discord name.
+
+**Keeping sessions**
+
+- R9. A session survives an OpenCode restart, a container restart, a redeploy and the loss of the server's disk. S3 is the lasting copy, and the server's disk is the fast copy.
+- R10. A save never overwrites newer stored sessions with older ones. A run whose session could not be saved says so in the thread.
+- R11. Sessions follow the Action's default retention: the newest 50 per repository are kept, and others are removed after 30 days.
+- R12. When a stored session cannot be read, the bot says so and does not start a new one in its place. If the stored copy is damaged for good, the bot says to start a new thread.
+- R13. Only the conversation carries over a restart. Interrupted work, unread input and background jobs do not. No provider key is written to the stored copy, and the agent cannot read the object store's credentials.
+
+**Thread names**
+
+- R14. A thread the bot starts takes the session's title once the session has one.
+- R15. The bot sets that title only once, and only on a thread it started. A name someone has changed by hand stays.
+
+**Interruptions and limits**
+
+- R16. A run interrupted by a restart of the gateway or the workspace does not resume by itself. The bot says in the thread that the run was interrupted, and the next mention continues the session.
+- R17. Cancelling a run leaves its session usable for the next mention.
+- R18. An "always allow" answer lasts for the current run only, as it does today.
+- R19. A session that outgrows the model's context does not leave the thread stuck. The bot says when earlier context was dropped.
+
+**Shared checkout**
+
+- R20. Threads for the same repository share one checkout, and their runs take turns. The agent's instructions tell it to edit files in its own separate copy of the repository. That copy must not cause a later run to be refused.
+- R21. Unfinished file changes are not part of the stored session. When a thread continues on a server that no longer has them, the bot says so.
+
+---
+
+## Acceptance Examples
+
+- AE1. **Covers R1, R2.** Given a thread with a finished run, when a requester writes "@fro-bot now add tests", the reply uses the earlier turns. When someone replies "nice" to the bot without typing a mention, nothing happens.
+- AE2. **Covers R3.** Given a thread started by one requester, when another requester mentions the bot, the session continues. When a bystander mentions it, the bot refuses, as it does in the channel today.
+- AE3. **Covers R4.** Given a thread whose session was removed by retention, when a requester mentions the bot, it says it does not know the earlier messages and answers in a new session. The next mention continues that new session.
+- AE4. **Covers R5.** Given a run in progress, when a requester writes "@fro-bot use the other approach", the bot acknowledges the message and the running agent receives it. No second run starts.
+- AE5. **Covers R5.** Given a run that is finishing, when a mention arrives too late to be read, the bot answers it in a new turn in the same session.
+- AE6. **Covers R6.** Given a run waiting for approval to run a command, when a requester writes "@fro-bot don't, use the script instead", the command is refused and the agent reads the message.
+- AE7. **Covers R7, R16.** Given a run in progress with an unread mention, when the workspace restarts, the thread is told that the run was interrupted and the message was not run. Nothing runs until the next mention.
+- AE8. **Covers R9, R21.** Given a thread with unfinished file changes, when the workspace moves to an empty disk and a requester mentions the bot, the session continues and the bot says the file changes are gone.
+- AE9. **Covers R12.** Given S3 is unreachable and the local copy is missing, when a requester mentions the bot, it says the session cannot be read right now. Once S3 is back, the next mention continues the original session.
+- AE10. **Covers R14, R15.** Given a thread the bot named, when someone renames it and then mentions the bot, the new name stays.
+- AE11. **Covers R18.** Given an "always allow" answer in one run, when the next mention needs the same action, the bot asks again.
+- AE12. **Covers R20.** Given a run that edited files in its own copy, when another thread in the repository starts a run, that run is not refused.
+
+---
+
+## Success Criteria
+
+- A multi-step task can be done in one Discord thread over several days and at least one redeploy, without repeating context.
+- A channel's thread list shows what each conversation is about.
+- Every typed mention by a requester in a thread under a bound channel gets a reply, even if the reply only says that it was not run.
+- Planning can start without deciding any of the behavior above.
+
+---
+
+## Scope Boundaries
+
+- Continuing a thread from the web dashboard.
+- Recalling what happened in other threads or in Action runs.
+- Giving the agent GitHub access. This is the next piece.
+- Reading attachments, or messages above the mention.
+- Showing usage or cost in replies.
+- Choosing a model or agent per request.
+- Running two threads of the same repository at the same time.
+- Forking a conversation, or undoing a turn.
+
+---
+
+## Key Decisions
+
+- **Mentions only, although the original requirements said follow-ups need none.** People can talk in a thread without starting runs, and the bot needs no extra Discord permission to read messages.
+- **S3 as the lasting copy, as in the Action.** A Docker volume alone would be simpler, but sessions would be lost with the server.
+- **Pass a mention to the running session instead of queueing it.** Correcting the agent while it works is worth more than strict turn order. Kimaki, a personal OpenCode bot for Discord, stops the current step at once instead. On a shared server that would let one person's mention kill another's build, and cancel already exists for a hard stop.
+- **One shared checkout with guidance, not a working copy managed per thread.** Managed copies would add disk use, cleanup and update handling. The agent can make its own copy.
+- **Wait after a restart instead of resuming.** A resumed run could repeat a step that already had an effect, with nobody watching.
+- **Stored sessions are not separated by repository on the server.** Any run can read them, as it can already read every checkout there. The deployment serves one operator and people he trusts.
+- **Everything is in scope, delivered in four steps.** Each step is useful on its own:
+  1. Thread names (R14, R15).
+  2. Continuing a thread, with sessions that survive restarts and redeploys on the server's disk. Until step 4, a mention during a run becomes the next turn.
+  3. The S3 copy (R9 for disk loss, R10, R12, R21).
+  4. Passing a mention to the running session (R5, R6).
+
+This reopens work that earlier documents deferred:
+
+- `docs/plans/2026-05-30-001-feat-gateway-unit-6-mention-loop-plan.md` (done) deferred continuing within a thread.
+- `docs/brainstorms/2026-10-18-action-gateway-consolidation-requirements.md` deferred gateway session persistence until concurrent session publication was safe (#1712, now closed).
+
+---
+
+## Dependencies / Assumptions
+
+- The gateway already requires an object store. Only the gateway holds its credentials, while the sessions live in the workspace.
+- The workspace writes provider keys into the session database on every start.
+- The database is wiped on every start partly because OpenCode can resume interrupted work. The Action prevents that with `clearHeldClaims`, which predates the durable wake flag that OpenCode 2.6.6 stores in the same table.
+- The workspace refuses a checkout that has linked git worktrees, so R20 cannot be met with `git worktree add` in the shared checkout.
+- Discord lets a bot rename a thread it created without the Manage Threads permission.
+- Discord limits how often a thread can be renamed. Setting the title once stays within any known limit.
+
+---
+
+## Outstanding Questions
+
+### Deferred to Planning
+
+- [Affects R9][Technical] What one stored copy covers, since one workspace serves several repositories and the Action stores sessions per repository.
+- [Affects R9, R13][Technical] How the copy moves between the workspace and S3, given which side holds the credentials.
+- [Affects R13][Technical] How to keep provider keys out of the stored copy, including deleted database pages.
+- [Affects R13, R16][Needs research] Everything that can start work by itself in a kept database on the pinned OpenCode version.
+- [Affects R14][Needs research] Whether the gateway receives OpenCode's title event, when it arrives relative to the first reply, and how to shorten a title over Discord's 100-character limit.
+- [Affects R20][Technical] How the agent makes its own copy, and what cleans up copies it leaves behind.
+
+---
+
+## Sources / Research
+
+- Follow-ups are dropped in `handleMention` (`packages/gateway/src/discord/mentions.ts`).
+- The thread name is set in `threadFactory` (`packages/gateway/src/execute/run.ts`).
+- The database wipe is `prepareFreshDatabase` (`apps/workspace-agent/src/opencode-server-v2.ts`).
+- "Always allow" is kept per run in `packages/gateway/src/approvals/run-grants.ts`.
+- Linked worktrees are refused in `apps/workspace-agent/src/checkout-layout-child.ts`.
+- The Action's continuity is `resolveSessionForLogicalKeyV2` (`src/harness/phases/session-v2.ts`), and its retention is `pruneSessionsV2` (`src/harness/phases/prune-v2.ts`).
+- `docs/solutions/logic-errors/repair-before-capture-sqlite-session-cache-loop-2026-09-02.md` and `docs/solutions/integration-issues/read-only-actions-cache-token-broke-session-continuity-2026-08-11.md` cover failures the Action already hit when storing sessions.
+- `docs/solutions/best-practices/overflow-recovery-architecture-2026-08-03.md` covers R19 on the Action side.
+- [Kimaki](https://github.com/remorses/kimaki) (MIT, read at 3f40641) ties one thread to one session and needs no mention, because it is a personal bot. It started overwriting names people had set by hand and had to stop (remorses/kimaki#115), which supports R15. Its queue lives in OpenCode's own inbox, so waiting messages survive a restart.
