@@ -44,7 +44,7 @@ Only the overlap qualifies. Working it through:
 - `pull_request` would withhold the credential but is **not subscribed** by the workflow at all (`.github/workflows/fro-bot.yaml`) → moot.
 - `pull_request_review_comment` is PR-bound and credential-withheld, so the two sets alone would admit it. It stays out because brokered push sits behind an explicit gate (`evaluateBrokeredPushEarlyGate`) that admits only `issue_comment`: withholding the credential on more events does not widen the broker.
 - `issue_comment` where `issue.pull_request != null` is **both** credential-withheld **and** PR-bound → the one eligible surface.
-- A caller that lists `issue_comment` in `credential-events` shrinks that surface: the run holds the credential and pushes for itself, so brokered push declines (`The credential is provisioned, so the agent pushes for itself` in `src/harness/phases/brokered-push-plan.ts`). The broker still serves a fork pull request, where the Action withholds the credential again.
+- A caller that lists `issue_comment` in `credential-events` shrinks that surface: the run holds the credential and pushes for itself, so brokered push declines (`The credential is provisioned, so the agent pushes for itself` in `src/harness/phases/brokered-push-plan.ts`). On a fork pull request the Action withholds the credential again and still posts the reply, but nothing can push to the fork: the model has no credential, and the broker refuses a head outside the base repository (`resolveBrokeredPushPlan`, and the live check in `src/features/delegated/brokered-push-gate.ts`).
 
 ## Why This Matters
 
