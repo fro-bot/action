@@ -38,6 +38,7 @@ import process from 'node:process'
 import {DatabaseSync} from 'node:sqlite'
 import {fileURLToPath} from 'node:url'
 
+import {createRemoteOpenCodeV2Client} from '@fro-bot/runtime'
 import {
   DEFAULT_SYSTEMATIC_VERSION,
   FRO_BOT_PLUGIN_ID,
@@ -436,6 +437,49 @@ async function viaProxy(workspace: RunningWorkspace, pathname: string, init: Req
   })
 }
 
+/**
+ * Reads the event stream through the proxy with the gateway's client, and causes each event only after the previous one
+ * has arrived. The server may gzip the stream (2.6.6 does when asked, and `fetch` asks), so a hop that holds bytes back
+ * would deliver nothing while the stream is quiet. The bound is shorter than the server's 15 s heartbeat, which would
+ * otherwise push a held frame out.
+ */
+async function expectLiveEventFrames(workspace: RunningWorkspace): Promise<void> {
+  const client = createRemoteOpenCodeV2Client({
+    baseUrl: workspace.proxyUrl,
+    headers: {authorization: `Bearer ${GATEWAY_BEARER}`},
+  })
+  const subscription = new AbortController()
+  const subscribed = await client.subscribeEvents({directory: box.repo, signal: subscription.signal})
+  if (!subscribed.success) throw new Error(`subscribe failed: ${subscribed.error.kind}`)
+  const frames = subscribed.data[Symbol.asyncIterator]()
+
+  const waitForFrame = async (type: string, containing = ''): Promise<void> => {
+    const timer = setTimeout(() => subscription.abort(), 5_000)
+    try {
+      for (;;) {
+        const next = await frames.next()
+        if (next.done === true) throw new Error(`no ${type} frame arrived in time`)
+        const frame = next.value as {readonly type?: unknown}
+        if (frame.type === type && JSON.stringify(frame).includes(containing)) return
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  try {
+    await waitForFrame('server.connected')
+    for (let round = 0; round < 2; round++) {
+      const created = await client.createSession({directory: box.repo})
+      if (!created.success) throw new Error(`create failed: ${created.error.kind}`)
+      await waitForFrame('session.created', created.data.id)
+    }
+  } finally {
+    subscription.abort()
+    await frames.return?.(undefined)
+  }
+}
+
 interface SessionRow {
   readonly time_suspended: number | null
 }
@@ -506,14 +550,8 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
         expect((await viaProxy(workspace, '/api/info')).status).toBe(404)
         expect((await viaProxy(workspace, '/api/session/active')).status).toBe(200)
 
-        // #and the SSE stream opens through the proxy with the server.connected frame first
-        const stream = await viaProxy(workspace, '/api/event', {headers: {accept: 'text/event-stream'}})
-        expect(stream.headers.get('content-type')).toContain('text/event-stream')
-        expect(stream.headers.get('content-encoding')).toBeNull()
-        const reader = stream.body?.getReader()
-        const first = await reader?.read()
-        expect(new TextDecoder().decode(first?.value as Uint8Array | undefined)).toMatch(/heartbeat|server\.connected/)
-        await reader?.cancel()
+        // #and the gateway's own client reads the event stream through the proxy, each frame as it happens
+        await expectLiveEventFrames(workspace)
 
         // #and the evict endpoint accepts the narrow location call with the live credential
         const dispose = createInstanceDisposerV2({
