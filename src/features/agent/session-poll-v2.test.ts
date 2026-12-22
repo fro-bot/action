@@ -364,6 +364,56 @@ describe('the grace for a finished root that only background shells hold', () =>
     await poll
   })
 
+  const failedCancel = async () => ({success: false, error: {kind: 'network'}})
+
+  it.each([
+    ['is still running', 60_000],
+    ['ran between two looks', 0],
+  ])('after a failed cancel, deletes nothing when a new root turn %s', async (_name, turnMs) => {
+    // #given a cancel that failed, its notice wait not over
+    const {tracker, ledger, cancelJob, deleteShell, controller, run} = finishedRoot(failedCancel)
+    const poll = run()
+    await vi.advanceTimersByTimeAsync(GRACE + 1_000)
+    expect(cancelJob).toHaveBeenCalledTimes(1)
+
+    // #when something else wakes the root, past the end of that wait
+    tracker.rootTerminal = null
+    tracker.rootRevision += 1
+    await vi.advanceTimersByTimeAsync(turnMs)
+    tracker.rootTerminal = {kind: 'succeeded'}
+    tracker.rootRevision += 1
+    await vi.advanceTimersByTimeAsync(GRACE - 2_000)
+
+    // #then the shell is neither deleted nor settled, and has a whole new grace
+    expect(deleteShell).not.toHaveBeenCalled()
+    expect(ledger.outstanding()).toBe(1)
+    expect(cancelJob).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(cancelJob).toHaveBeenCalledTimes(2)
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await poll
+  })
+
+  it('after a failed cancel, deletes nothing once the event stream is lost', async () => {
+    // #given a cancel that failed, its notice wait not over
+    const {tracker, ledger, cancelJob, deleteShell, controller, run} = finishedRoot(failedCancel)
+    const poll = run()
+    await vi.advanceTimersByTimeAsync(GRACE + 1_000)
+
+    // #when
+    tracker.streamBlind = true
+    await vi.advanceTimersByTimeAsync(GRACE)
+
+    // #then
+    expect(deleteShell).not.toHaveBeenCalled()
+    expect(ledger.outstanding()).toBe(1)
+    expect(cancelJob).toHaveBeenCalledTimes(1)
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await poll
+  })
+
   it('cancels nothing once the event stream is lost', async () => {
     // #given a succeeded root with two shells, most of the grace spent
     const {tracker, ledger, cancelJob, controller, run} = finishedRoot()

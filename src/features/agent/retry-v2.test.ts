@@ -606,6 +606,61 @@ describe('runPromptAttemptV2', () => {
     })
   })
 
+  it('does not complete early when one of two cancelled shells reports first', async () => {
+    // #given two shells the server forgets on cancel, cancelled together
+    const second = shellLedgerKey('sh_second')
+    const {ledger, server, cancelJob, deleteShell, result, isDone} = finishedRootWithShell()
+    ledger.adopt(second, 'background shell')
+    vi.mocked(server.client.listShells).mockImplementation(async () => {
+      const listed = cancelJob.mock.calls.length > 0 ? [] : [SHELL_ID, 'sh_second']
+      return {success: true, data: listed.map(id => ({id, status: 'running'}))} as never
+    })
+    await advance(602_000, 1_000)
+    expect(cancelJob).toHaveBeenCalledTimes(2)
+
+    // #when the first notice arrives, and the second shell's entry then settles from the server's lists
+    const pipe = server.pipes[0]
+    pipe?.push(frame('session.inbox.enqueued', {...SHELL_NOTICE_ENQUEUED_FRAME.data, sessionID: ROOT_SESSION_ID}))
+    await advance(40_000, 500)
+
+    // #then the root is owed a turn, so the old success is not taken
+    expect(ledger.isDrainComplete()).toBe(true)
+    expect(isDone()).toBe(false)
+
+    // #when that turn runs
+    pipe?.push(frame('session.inbox.delivered', {sessionID: ROOT_SESSION_ID, inboxID: SHELL_INBOX_ID}))
+    pipe?.push(STARTED)
+    await advance(40_000, 500)
+    expect(isDone()).toBe(false)
+    pipe?.push(SUCCEEDED)
+    await advance(2_000)
+
+    // #then
+    expect(await result).toMatchObject({success: true})
+    expect(deleteShell).not.toHaveBeenCalled()
+  })
+
+  it('settles a cancelled shell from the server lists once its hold ends, when the stream is lost', async () => {
+    // #given a cancel that worked, and then no more events
+    const {ledger, server, deleteShell, result, isDone} = finishedRootWithShell()
+    await advance(602_000, 1_000)
+    server.pipes[0]?.end()
+
+    // #when the hold on the entry is not over
+    await advance(20_000, 500)
+
+    // #then
+    expect(isDone()).toBe(false)
+
+    // #when it is
+    await advance(15_000, 500)
+
+    // #then
+    expect(await result).toMatchObject({success: true})
+    expect(ledger.isDrainComplete()).toBe(true)
+    expect(deleteShell).not.toHaveBeenCalled()
+  })
+
   it('ends promptly when the execution deadline expires while a cancel request is in flight', async () => {
     // #given a cancel that ends only when its signal does, and a deadline just past the grace
     const {cancelJob, result, isDone} = finishedRootWithShell({

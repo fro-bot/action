@@ -51,25 +51,35 @@ export function createShellGraceV2(options: {
   return {
     /** Cancelled, and its notice is still awaited: reconciliation must not settle its entry. */
     isAwaitingNotice: (shellId: string): boolean => cancelledAt.has(shellId) && !isNoticeOverdue(shellId),
-    isNoticeOverdue,
-    remove: async (shellIds: readonly string[], signal: AbortSignal) => requestAll('delete', shellIds, signal),
     /**
-     * One look. `shellIds` are the shells that are all there is to wait for, or `null` when anything else is. The clock
-     * restarts on `null`, on a shell not seen before and when `revision` differs from the last look. Never rejects.
+     * One look. `shellIds` are the shells that are all there is to wait for, or `null` when anything else is. A new
+     * `revision` restarts the clock and forgets earlier cancels, as do `null` and an unseen shell for the clock.
+     * Shells whose cancel brought no notice are deleted and returned, for the caller to settle. Never rejects.
      */
-    look: async (shellIds: readonly string[] | null, signal: AbortSignal, revision?: number): Promise<void> => {
-      const pending = shellIds?.filter(shellId => !cancelledAt.has(shellId)) ?? []
-      if (pending.length === 0 || revision !== seenRevision || pending.some(shellId => !seen.has(shellId))) since = null
+    look: async (shellIds: readonly string[] | null, signal: AbortSignal, revision?: number) => {
+      if (revision !== seenRevision) {
+        cancelledAt.clear()
+        since = null
+      }
       seenRevision = revision
-      if (pending.length === 0) return
+      const overdue = shellIds?.filter(isNoticeOverdue) ?? []
+      if (overdue.length > 0) {
+        logger.warning('No notice for a cancelled background shell; deleting it', {shellIds: overdue})
+        await requestAll('delete', overdue, signal)
+        return overdue
+      }
+      const pending = shellIds?.filter(shellId => !cancelledAt.has(shellId)) ?? []
+      if (pending.length === 0 || pending.some(shellId => !seen.has(shellId))) since = null
+      if (pending.length === 0) return overdue
       for (const shellId of pending) seen.add(shellId)
       since ??= Date.now()
       const elapsedMs = Date.now() - since
-      if (elapsedMs < graceMs) return
+      if (elapsedMs < graceMs) return overdue
       // Marked before the request: the notice, or a reconcile pass, can arrive before the response does.
       for (const shellId of pending) cancelledAt.set(shellId, Date.now())
       logger.warning('Cancelling background shells that are all the run is waiting for', {shellIds: pending, elapsedMs})
       await requestAll('cancel', pending, signal)
+      return overdue
     },
   }
 }

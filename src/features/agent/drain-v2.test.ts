@@ -18,6 +18,7 @@ import {
   drainUntilQuietV2,
   releaseRunV2,
   stopAndConfirmQuietV2,
+  UNREADABLE_READINGS_BEFORE_DRAIN_EXIT,
   type DirectoryReleaseContext,
   type ReleaseRunOptions,
 } from './drain-v2.js'
@@ -420,6 +421,46 @@ describe('drainUntilQuietV2', () => {
       // #then
       expect(drain.ledger.isTracked(CHILD)).toBe(true)
       expect(drain.outcome()).toBeUndefined()
+    })
+
+    it('gives up, with no deadline, when the shell is listed but nothing else can be read', async () => {
+      // #given a tracked shell the reconcile pass sees running, and an inbox read that always fails
+      const drain = hungShell({tracked: true})
+      drain.server.raw.listSessionInbox.mockResolvedValue({success: false, error: {kind: 'network'}} as never)
+      drain.start()
+
+      // #when
+      await vi.advanceTimersByTimeAsync((UNREADABLE_READINGS_BEFORE_DRAIN_EXIT + 2) * SECOND)
+
+      // #then
+      expect(drain.outcome()).toBe('unobservable')
+      expect(drain.server.raw.listSessionInbox).toHaveBeenCalledTimes(UNREADABLE_READINGS_BEFORE_DRAIN_EXIT)
+    })
+
+    it('counts an unreadable confirming read toward the same limit', async () => {
+      // #given an inbox that cannot be read from the confirming read on: the one that starts with no delay
+      const drain = hungShell()
+      const startedAt = Date.now()
+      let previousReadAt = -1
+      let failures = 0
+      drain.server.raw.session.active.mockImplementation(async () => {
+        if (Date.now() === previousReadAt && Date.now() - startedAt >= SHELL_GRACE_MS) {
+          drain.server.raw.listSessionInbox.mockImplementation(async () => {
+            failures += 1
+            return {success: false, error: {kind: 'network'}} as never
+          })
+        }
+        previousReadAt = Date.now()
+        return {}
+      })
+      drain.start()
+
+      // #when
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS + (UNREADABLE_READINGS_BEFORE_DRAIN_EXIT + 5) * SECOND)
+
+      // #then
+      expect(drain.outcome()).toBe('unobservable')
+      expect(failures).toBe(UNREADABLE_READINGS_BEFORE_DRAIN_EXIT)
     })
 
     it('starts no reconcile pass when the deadline ends the confirming read', async () => {

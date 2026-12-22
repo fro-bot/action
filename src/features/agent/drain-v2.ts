@@ -406,19 +406,24 @@ export async function drainUntilQuietV2(
     confirmShells = shellsAloneSince !== null && Date.now() - shellsAloneSince >= SHELL_GRACE_MS
     return alone
   }
+  // Every reading, the gate's and the direct ones, counts toward the same limit on unreadable readings.
+  const read = async (readSignal: AbortSignal) => {
+    const observation = await observe(context, readSignal)
+    noteReading(context.tally, observation)
+    progress.observe(observation)
+    unreadableReadings = observation.kind === 'unreadable' ? unreadableReadings + 1 : 0
+    if (observation.kind !== 'quiescent') {
+      logger.debug('The run directory is not quiet yet', {
+        kind: observation.kind,
+        ...(observation.kind === 'active' ? {activity: observation.activity} : {reason: observation.reason}),
+      })
+    }
+    return observation
+  }
   const gate = createDirectoryStabilityGate({
     ...context.stability,
     observe: async readSignal => {
-      const observation = await observe(context, readSignal)
-      noteReading(context.tally, observation)
-      progress.observe(observation)
-      unreadableReadings = observation.kind === 'unreadable' ? unreadableReadings + 1 : 0
-      if (observation.kind !== 'quiescent') {
-        logger.debug('The run directory is not quiet yet', {
-          kind: observation.kind,
-          ...(observation.kind === 'active' ? {activity: observation.activity} : {reason: observation.reason}),
-        })
-      }
+      const observation = await read(readSignal)
       lookAtShells(observation)
       return observation
     },
@@ -427,10 +432,11 @@ export async function drainUntilQuietV2(
 
   try {
     while (!signal.aborted) {
+      if (unreadableGiveUp()) return {kind: 'unobservable', reason: 'the run directory could not be read'}
       // The reading that crossed the grace may have started before it: one that starts now decides.
       if (confirmShells) {
         confirmShells = false
-        if (lookAtShells(await observe(context, signal))) return {kind: 'expired'}
+        if (lookAtShells(await read(signal))) return {kind: 'expired'}
         if (signal.aborted) break
       }
       if (ledger !== undefined && rootSessionId !== null) {
@@ -442,7 +448,7 @@ export async function drainUntilQuietV2(
             return {kind: 'unobservable', reason: 'owned work is unsettled and no reconcile pass could see it running'}
           }
           // The gate is not reading here: other work in the ledger restarts the grace without a read.
-          if (ledgerHoldsOnlyShells()) lookAtShells(await observe(context, signal))
+          if (ledgerHoldsOnlyShells()) lookAtShells(await read(signal))
           else shellsAloneSince = null
           await abortableDelay(pollIntervalMs, signal)
           continue
@@ -462,9 +468,6 @@ export async function drainUntilQuietV2(
         return {kind: 'quiet'}
       }
       if (stable.reason === 'aborted') break
-      if (unreadableGiveUp()) {
-        return {kind: 'unobservable', reason: 'the run directory could not be read'}
-      }
       // Invalidated: the ledger regressed. Back to the reconcile pass.
     }
     return {kind: 'expired'}

@@ -99,27 +99,20 @@ function isNoticeTurnOwed(tracker: ActivityTrackerV2): boolean {
  * root's earlier result: the drain covers the turns that follow, and `mergeObservedTurn` counts the root's last one.
  */
 async function boundShellWait(options: PollOptionsV2): Promise<void> {
-  const {tracker, ownershipLedger: ledger, shellGrace, signal, logger} = options
+  const {tracker, ownershipLedger: ledger, shellGrace, signal} = options
   if (ledger === undefined || shellGrace === undefined) return
   const open = ledger.snapshot().filter(entry => entry.state !== 'settled')
   const shellIds = open.flatMap(entry =>
     isShellLedgerKey(entry.sessionId) ? [shellIdFromLedgerKey(entry.sessionId)] : [],
   )
-  const overdue = shellIds.filter(shellGrace.isNoticeOverdue)
-  if (overdue.length > 0) {
-    logger.warning('No notice for a cancelled background shell; deleting it', {shellIds: overdue})
-    await shellGrace.remove(overdue, signal)
-    for (const shellId of overdue) ledger.settle(shellLedgerKey(shellId))
-    // The ledger can have changed during the delete: the next tick looks at it afresh.
-    return
-  }
   // A lost stream no longer updates the root's success, and a woken turn may need the shell: no grace then.
   const onlyShells =
     !tracker.streamBlind &&
     tracker.rootTerminal?.kind === 'succeeded' &&
     !isNoticeTurnOwed(tracker) &&
     shellIds.length === open.length
-  await shellGrace.look(onlyShells ? shellIds : null, signal, tracker.rootRevision)
+  const deleted = await shellGrace.look(onlyShells ? shellIds : null, signal, tracker.rootRevision)
+  for (const shellId of deleted) ledger.settle(shellLedgerKey(shellId))
 }
 
 export interface PollOptionsV2 {
