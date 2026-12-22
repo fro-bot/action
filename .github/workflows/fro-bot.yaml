@@ -555,7 +555,8 @@ jobs:
             }}
           prompt: ${{ env.PROMPT }}
           # Correlation-id-tagged dispatches (release-notes narration) post nothing to
-          # GitHub: the narrator edits the release body directly, so suppression is
+          # GitHub: the run only writes release-notes-candidate.md and the
+          # apply-release-notes job makes the one release edit, so suppression is
           # enforced here, not left to prompt compliance.
           response-mode: ${{ (github.event.inputs.correlation-id != '' && 'none') || inputs.response-mode || 'github' }}
           # Mentions can ask for work: on this repository's own runs the model holds github-token on comment events so it can
