@@ -52,7 +52,7 @@ Locally this affected 12,103 of 12,144 sessions — effectively everything excep
 
 ## Solution
 
-Bump the harness base to a release that contains the upstream fix. In `packages/harness/harness.config.json`:
+Bump the harness base to a release that contains the upstream fix. (The harness package was retired in #2653; the Action now follows the V2 pin in `packages/runtime/src/shared/opencode-v2-pin.json`.) In `packages/harness/harness.config.json`:
 
 ```json
 "base_version": "1.18.18"

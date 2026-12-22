@@ -23,7 +23,7 @@ tags:
 
 ## Context
 
-This repo keeps read-only dependency clones under `.slim/clonedeps/repos/`. The OpenCode clone is pinned to the V2 version in `packages/runtime/src/shared/opencode-v2-pin.json`. The investigation below was against the V1 line, whose source sits at a `v1.x` tag of the same repository (`base_version` in `packages/harness/harness.config.json`). During the [OpenCode ID-space wrap investigation](../logic-errors/opencode-id-space-wrap-silently-froze-sessions-2026-08-14.md), the clone sat at `v1.18.14`. Searching it — and searching upstream by symptom text — turned up no report and no fix, which was reported as "this is unreported, we are first to the diagnosis."
+This repo keeps read-only dependency clones under `.slim/clonedeps/repos/`. The OpenCode clone is pinned to the V2 version in `packages/runtime/src/shared/opencode-v2-pin.json`. The investigation below was against the V1 line, whose source sits at a `v1.x` tag of the same repository (`base_version` in `packages/harness/harness.config.json`, a package retired in #2653). During the [OpenCode ID-space wrap investigation](../logic-errors/opencode-id-space-wrap-silently-froze-sessions-2026-08-14.md), the clone sat at `v1.18.14`. Searching it — and searching upstream by symptom text — turned up no report and no fix, which was reported as "this is unreported, we are first to the diagnosis."
 
 That was wrong. Upstream had diagnosed and fixed it a week earlier, before the bug ever triggered in the wild.
 

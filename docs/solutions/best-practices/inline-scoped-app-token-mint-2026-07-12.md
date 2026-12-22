@@ -25,7 +25,7 @@ tags:
 
 # Mint a scoped App installation token inline when an injectable step needs a credential
 
-> **Superseded in part (#2547).** No workflow in this repository mints an App token any more. #2547 deleted the mint step in `.github/workflows/fro-bot.yaml`, `scripts/harness/mint-app-token.ts` and its tests. Direct `schedule` and `workflow_dispatch` runs now use `FRO_BOT_PAT` for checkout and for the agent's `github-token` (the `Checkout repository` step's `token:` and the `Run Fro Bot` step's `github-token` in `.github/workflows/fro-bot.yaml`); only release-tag narration uses `github.token`. The pattern below still holds as guidance for a step that needs a narrower credential than a PAT. The Context, Scope and reference-implementation notes that name the script and `fro-bot.yaml` describe the removed flow.
+> **Superseded in part (#2547).** The agent step no longer uses an App token. #2547 deleted the mint step in `.github/workflows/fro-bot.yaml`, `scripts/harness/mint-app-token.ts` and its tests. Direct `schedule` and `workflow_dispatch` runs now use `FRO_BOT_PAT` for checkout and for the agent's `github-token` (the `Checkout repository` step's `token:` and the `Run Fro Bot` step's `github-token` in `.github/workflows/fro-bot.yaml`); only release-tag narration uses `github.token`. The release workflows still mint App tokens with `actions/create-github-app-token`: `.github/workflows/auto-release.yaml`, `.github/workflows/prepare-release-pr.yaml` and the release job of `.github/workflows/ci.yaml`. The pattern below still holds as guidance for a step that needs a narrower credential than a PAT. The Context, Scope and reference-implementation notes that name the script and `fro-bot.yaml` describe the removed flow.
 
 ## Context
 
