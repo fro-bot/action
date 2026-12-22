@@ -170,6 +170,25 @@ describe('createActionOpenCodeV2Client', () => {
     expect(del).toEqual({success: false, error: {kind: 'network', message: 'connection reset'}})
   })
 
+  it('cancels a job by id without `quiet`, so its owner is told', async () => {
+    // #given
+    const requests: string[] = []
+    const client = createActionOpenCodeV2Client({
+      baseUrl: 'http://w',
+      fetch: async (input, init) => {
+        requests.push(`${init?.method} ${String(input)}`)
+        return new Response(null, {status: 204})
+      },
+    })
+
+    // #when
+    const result = await client.cancelJob({jobId: 'sh_a/b?c'})
+
+    // #then
+    expect(result).toEqual({success: true, data: undefined})
+    expect(requests).toEqual(['POST http://w/api/experimental/job/sh_a%2Fb%3Fc/cancel'])
+  })
+
   it('updates the title or archives a session with a PATCH', async () => {
     // #given
     const {fetch, requests} = makeFetch(() => new Response(null, {status: 204}))

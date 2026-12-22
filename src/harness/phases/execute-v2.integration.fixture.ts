@@ -203,7 +203,10 @@ export function operatorConfig(
   })
 }
 
-export type ScriptStep = {readonly tool: string; readonly args: Record<string, unknown>} | {readonly text: string}
+export type ScriptStep = {
+  /** How long the model takes to answer this step. */
+  readonly delayMs?: number
+} & ({readonly tool: string; readonly args: Record<string, unknown>} | {readonly text: string})
 
 /**
  * A scripted model for the release tests. Tool-offering requests walk `script` in order (past its end they answer
@@ -238,29 +241,27 @@ export async function startScriptedProvider(
       res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'})
       sse(res, {role: 'assistant', content: ''}, null)
       if (options.holdSummary === true && raw.includes('You MUST use this format')) return
-      if (hasTools) {
-        const step = script[toolTurn] ?? {text: fallback}
-        const reported = options.promptTokens?.[toolTurn] ?? true
-        toolTurn += 1
+      const step: ScriptStep = hasTools ? (script[toolTurn] ?? {text: fallback}) : {text: 'Fixture title'}
+      const reported = (hasTools ? options.promptTokens?.[toolTurn] : undefined) ?? true
+      if (hasTools) toolTurn += 1
+      const call = toolTurn
+      setTimeout(() => {
         if ('tool' in step) {
-          const call = {
+          const toolCall = {
             index: 0,
-            id: `call_${toolTurn}`,
+            id: `call_${call}`,
             type: 'function',
             function: {name: step.tool, arguments: JSON.stringify(step.args)},
           }
-          sse(res, {tool_calls: [call]}, null)
+          sse(res, {tool_calls: [toolCall]}, null)
           sse(res, {}, 'tool_calls', reported)
         } else {
           sse(res, {content: step.text}, null)
           sse(res, {}, 'stop', reported)
         }
-      } else {
-        sse(res, {content: 'Fixture title'}, null)
-        sse(res, {}, 'stop', true)
-      }
-      res.write('data: [DONE]\n\n')
-      res.end()
+        res.write('data: [DONE]\n\n')
+        res.end()
+      }, step.delayMs ?? 0)
     })
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))

@@ -3,8 +3,10 @@ import type {Logger} from '../../shared/logger.js'
 import {
   createV2LedgerReconcileAdapter,
   DEFAULT_LEDGER_RECONCILE_INTERVAL_MS,
+  isShellLedgerKey,
   reconcileLedgerOnce,
   reconcileShellsOnce,
+  shellIdFromLedgerKey,
 } from '@fro-bot/runtime'
 
 /**
@@ -32,6 +34,8 @@ export interface ReconcileOwnedWorkOptions {
   readonly logger: Logger
   /** `true` once the caller no longer owns the ledger: a pass still running is inert whenever it answers. */
   readonly isClosed?: () => boolean
+  /** A shell this returns `true` for is not settled here: its notice is still awaited (`shell-grace-v2.ts`). */
+  readonly holdsShell?: (shellId: string) => boolean
   readonly timeoutMs?: number
 }
 
@@ -42,7 +46,7 @@ export interface ReconcileOwnedWorkOptions {
  * rejects.
  */
 export async function reconcileOwnedWorkV2(options: ReconcileOwnedWorkOptions): Promise<boolean> {
-  const {client, ledger, directory, parentSessionId, logger, isClosed = () => false} = options
+  const {client, ledger, directory, parentSessionId, logger, isClosed = () => false, holdsShell} = options
   const timeoutMs = options.timeoutMs ?? RECONCILE_PASS_TIMEOUT_MS
   if (ledger.snapshot().length === 0) return false
 
@@ -52,7 +56,8 @@ export async function reconcileOwnedWorkV2(options: ReconcileOwnedWorkOptions): 
   const guarded: OwnershipLedger = {
     ...ledger,
     settle: key => {
-      if (!inert()) ledger.settle(key)
+      const held = isShellLedgerKey(key) && holdsShell?.(shellIdFromLedgerKey(key)) === true
+      if (!inert() && !held) ledger.settle(key)
     },
     markUnknown: key => {
       if (!inert()) ledger.markUnknown(key)

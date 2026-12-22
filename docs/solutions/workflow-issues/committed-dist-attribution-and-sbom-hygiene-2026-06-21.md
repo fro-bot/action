@@ -87,12 +87,14 @@ Removing the CI carve-out is only safe because Renovate already regenerates the 
 // .github/renovate.json5
 ignorePaths: ['dist/**'],          // scan exclusion only (extraction, not the safety scan)
 postUpgradeTasks: {
-  commands: ['bun install', 'bun run fix', 'bun run build'],  // regenerates + commits dist on dep PRs
+  commands: ['bun install --ignore-scripts', 'bun run build-release'],  // top-level default: regenerates + commits dist on dep PRs
   executionMode: 'branch',
 }
 ```
 
-These three commands are the ones `bfra-me/renovate-action` allowlists for `postUpgradeTasks`; a bespoke command outside the allowlist is silently dropped, so any dist transform must ride inside an allowlisted command (e.g. as the final step of `build`). So dependency PRs regenerate the notice deterministically and the unconditional dist-diff gate verifies it — no exception required. The same allowlist constraint, and why committed-dist transforms must live in `build` rather than only a bundler hook, is covered in [Escape committed dist/ artifacts independently of the bundler lifecycle](durable-dist-hidden-unicode-fix-2026-06-22.md).
+That is the top-level default. Rules that match a file needing a regenerated artifact replace the list: the OpenCode V2 pin rule runs `bun install --ignore-scripts`, `bun run postupgrade`, `bun run build-release`, and others run a different list or none. Read the rule that matches the PR, not one universal list.
+
+`bfra-me/renovate-action` allowlists the commands `postUpgradeTasks` may run (`allowedCommands`; `ALLOWED_COMMANDS` in `scripts/renovate-v2-pin-postupgrade.test.ts` copies the patterns this repo relies on, and fails on a command outside them). A bespoke command outside the allowlist is silently dropped, so any dist transform must ride inside an allowlisted command (e.g. as the final step of `build-release`). So dependency PRs regenerate the notice deterministically and the unconditional dist-diff gate verifies it — no exception required. The same allowlist constraint, and why committed-dist transforms must live in `build` rather than only a bundler hook, is covered in [Escape committed dist/ artifacts independently of the bundler lifecycle](durable-dist-hidden-unicode-fix-2026-06-22.md).
 
 ### 6. The SBOM is a separate lane from the NOTICE — and the repo no longer generates one
 

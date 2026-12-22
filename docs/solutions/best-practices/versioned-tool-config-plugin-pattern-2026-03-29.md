@@ -22,7 +22,7 @@ tags:
 
 ## Problem
 
-The fro-bot/agent project manages external CLI tools (OpenCode, Bun, oMo) through a single-source-of-truth version constant pattern documented in `.agents/skills/versioned-tool/SKILL.md`. The `@fro.bot/systematic` OpenCode plugin needed to be added as a fourth bundled tool, but it installs differently from all existing tools — it's a config-declared plugin, not a downloaded binary or bunx-installed package.
+The fro-bot/agent project manages external tools through a single-source-of-truth version constant pattern documented in `.agents/skills/versioned-tool/SKILL.md`. The `@fro.bot/systematic` OpenCode plugin is bundled beside the OpenCode binary, but it installs differently: it's a config-declared plugin, not a downloaded binary or bunx-installed package.
 
 ## Symptoms
 
@@ -153,16 +153,14 @@ OpenCode reads `OPENCODE_CONFIG_CONTENT` as its highest-precedence config. By ad
 
 ### 2. Verify install mechanics BEFORE copying patterns
 
-The four tools now use four different installation mechanisms:
+The bundled tools use different installation mechanisms:
 
 | Tool | Mechanism | Install Location |
 | --- | --- | --- |
 | OpenCode | Binary download + tool-cache | PATH binary |
-| Bun | Binary download + tool-cache | PATH binary |
-| oMo | `bunx` CLI with `install` subcommand | npm global + config |
 | Systematic | Config declaration in `OPENCODE_CONFIG_CONTENT` + setup-time install into the XDG cache (`plugin-install-v2.ts`) | Server finds it in the cache; no network at startup |
 
-When adding a fifth tool, check the tool's README first. The install mechanism determines whether you need an installer file or just config wiring.
+When adding another tool, check the tool's README first. The install mechanism determines whether you need an installer file or just config wiring.
 
 ### 3. Dedup array injections
 
@@ -178,7 +176,7 @@ When changing what goes into `OPENCODE_CONFIG_CONTENT`, update every assertion o
 
 ## Related Documentation
 
-- [Tool Binary Caching on Ephemeral Runners](../performance-issues/tool-binary-caching-ephemeral-runners.md) — Covers the tools cache layer, oMo version pinning, and the input→type→constant flow pattern that Systematic also follows
+- [Tool Binary Caching on Ephemeral Runners](../performance-issues/tool-binary-caching-ephemeral-runners.md) — Covers the tools cache layer, its version-embedding key design, and the graceful-miss rule that Systematic's install also follows
 - [Versioned Tool Skill](/.agents/skills/versioned-tool/SKILL.md) — The canonical reference for this pattern
 - [PR #409](https://github.com/fro-bot/agent/pull/409) — Implementation PR
 
