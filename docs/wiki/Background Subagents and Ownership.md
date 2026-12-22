@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-12-14"
-updated-by: "ses_d8c408677ffekiO93fWuKRfBxH"
+last-updated: "2026-12-21"
+updated-by: "ses_d6a512d51ffezEWOB6iswf9Lcs"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - src/features/agent/usage-v2.ts

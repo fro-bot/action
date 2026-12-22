@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-12-14"
-updated-by: "ses_d8c408677ffekiO93fWuKRfBxH"
+last-updated: "2026-12-21"
+updated-by: "ses_d6a512d51ffezEWOB6iswf9Lcs"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - src/services/setup/sandbox-preflight.ts
@@ -79,6 +79,7 @@ sources:
   - packages/runtime/src/agent/sandbox-namespace.ts
   - packages/opencode-plugin/src/tracing/record-observations.ts
   - packages/opencode-plugin/src/tracing/transport.ts
+  - packages/opencode-plugin/src/plugin-order.ts
 summary: "Pinned V2 installation, credential and permission boundaries, hosted-runner isolation, and optional run tracing"
 ---
 
@@ -500,7 +501,7 @@ An acknowledged batch is the collector's HTTP answer. It is not proof that every
 
 ### Other things to know
 
-- With tracing on, the Fro Bot plugin is listed after your own `opencode-config` plugins, so it sees the prompt after they have changed it. With tracing off the order is unchanged.
+- With tracing on, the Fro Bot plugin is listed after your own `opencode-config` plugins, so it sees the prompt after they have changed it. With tracing off the order is unchanged. Because a plugin listed later could still change a request after the recorder snapshotted it, the plugin also checks the order itself whenever tracing is on (`packages/opencode-plugin/src/plugin-order.ts`, #2679). The host's plugin list is empty while plugins are still being set up, so the check runs from a `context` hook on every request instead: it asks the host for the list, fire-and-forget, and logs one `plugin order: …` warning naming the active user plugins (package or local, with a server part) listed after it. Built-in and SDK plugins, and GUI- or TUI-only packages, are not counted. It warns again only when that set changes, and it never reads a config file, touches the hook's event or fails the plugin. This matters mostly for local sessions, where the operator controls the plugin list.
 - OpenCode has its own OpenTelemetry exporter, which carries no prompt or tool content. It is separate from this feature and stays off in the Action, which removes `OTEL_*` variables from the agent's environment.
 - Whether a credential is available depends on the workflow's trigger and settings. A workflow that handles a fork pull request through `issue_comment` or `pull_request_target` runs in the base repository and can pass `trace-headers`. The Action does not look at fork status: it uses whatever `trace-headers` it is given, and without `isolate-agent` the agent can read any credential supplied. Decide per trigger whether to pass one. With `trace-endpoint` set and `trace-headers` empty, the Action logs a notice and sends spans with no credential, which a collector that needs one will refuse.
 - A V2 server activates a global plugin once per location (a directory together with its workspace, if any), and two activations overlap during a reload. Every activation receives the server-wide event stream, so the plugin's recorder keeps only the sessions of its own location: those seen on its own hooks or on events the server stamps with its location (`packages/opencode-plugin/src/tracing/record-observations.ts`, #2590). Execution-lifecycle and usage events arrive unstamped and are attributed by the session they name; a moved session belongs to its destination. Without this filter each location would export a duplicate of every other location's sessions. The activations still build their own pipelines, scrubbers and consent decisions, but share one exporter per compatible collector configuration (endpoint, hashed credential, protocol, resource attributes, service name). The exporter is a reference-counted lease in `transport.ts` and the last release closes it (#2601). Spans are scrubbed before they reach the shared exporter, so redaction stays per activation.
