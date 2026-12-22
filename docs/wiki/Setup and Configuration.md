@@ -172,7 +172,7 @@ This run can use only `anthropic` models. `disabled_providers: ["opencode"]` rem
 
 The Action also denies the native `websearch` action on V2; the workspace policy does not add that CI-specific deny. These tool rules steer the model's available actions, not the filesystem or network security boundary: an allowed shell can exercise the permissions and egress the process actually has.
 
-V2 uses `plugins`, an ordered top-level `permissions` list, `update: disable`, and `experimental.subagent_depth: 1` (`permission-rules-v2.ts`). These are generation-specific spellings, not the V1 config shape. The Action strips operator permission/tool overrides from top-level and agent maps before assembling the harness rules, and disables project-config loading at spawn.
+V2 uses `plugins`, an ordered top-level `permissions` list, `update: disable`, and `experimental.subagent_depth: 1` (`permission-rules-v2.ts`). These are generation-specific spellings, not the V1 config shape. It also sets `experimental.codemode_agents: true`, which gives the scripts inside `execute` `agent()` and `llm()`; unlike the depth, an operator's `false` turns it off. The Action strips operator permission/tool overrides from top-level and agent maps before assembling the harness rules, and disables project-config loading at spawn.
 
 Outside-checkout access defaults to deny in CI. Exceptions name the run-attempt response and attachment directories, an eligible integration work directory, the installed Systematic skills directory, the agent's own temp directory, and the two directories where OpenCode spills the agent's own output. Secret-shaped reads and edits are denied while `.env.example` remains accessible.
 

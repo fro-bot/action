@@ -172,6 +172,11 @@ export type V2DomainEvent =
       /** The answer of a replied form, keyed by field key. `null` for a cancelled form or an unreadable answer. */
       readonly answer: Readonly<Record<string, unknown>> | null
     }
+  /**
+   * The session `sessionId` was created under `parentSessionId` by a Code Mode script (`agent()` or `agent.start()`).
+   * Such a child has no `subagent` tool call to name it. A `subagent` child is not mapped: its dispatch adopts it.
+   */
+  | {readonly kind: 'script_child_created'; readonly sessionId: string; readonly parentSessionId: string}
   | {readonly kind: 'execution_started'; readonly sessionId: string}
   | {readonly kind: 'execution_succeeded'; readonly sessionId: string}
   | {readonly kind: 'execution_failed'; readonly sessionId: string; readonly error: V2ErrorInfo}
@@ -489,6 +494,15 @@ function mapFormResolved(type: string, data: unknown): V2DomainEvent {
   }
 }
 
+/** The marker must name the new session: a child copies its parent's metadata (`core/src/codemode/agents.ts`). */
+function mapSessionCreated(data: unknown): V2DomainEvent | null {
+  const sessionId = getStringProperty(data, 'sessionID')
+  const parentSessionId = getStringProperty(data, 'parentID')
+  const marker = getObjectProperty(getObjectProperty(data, 'metadata'), 'codemodeAgent')
+  if (sessionId === null || parentSessionId === null || getStringProperty(marker, 'childID') !== sessionId) return null
+  return {kind: 'script_child_created', sessionId, parentSessionId}
+}
+
 function mapExecution(type: string, data: unknown): V2DomainEvent {
   const sessionId = getStringProperty(data, 'sessionID')
   if (sessionId === null) return malformed(type, data, 'missing sessionID')
@@ -659,6 +673,9 @@ export function mapV2Event(frame: unknown): V2DomainEvent | null {
     case 'form.replied':
     case 'form.cancelled':
       return mapFormResolved(type, data)
+
+    case 'session.created':
+      return mapSessionCreated(data)
 
     case 'session.execution.started':
     case 'session.execution.succeeded':

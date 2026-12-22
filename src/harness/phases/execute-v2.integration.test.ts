@@ -36,6 +36,7 @@ import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 import {startTlsUpstream, type TlsUpstream} from '../../../packages/runtime/src/agent/key-proxy-test-kit.js'
 import pin from '../../../packages/runtime/src/shared/opencode-v2-pin.json'
 import {createActionClientV2} from '../../features/agent/execution-v2.js'
+import {collectRunUsageV2} from '../../features/agent/usage-v2.js'
 import {checkpointDatabase} from '../../services/cache/checkpoint.js'
 import {createMockLogger, unwrapOk} from '../../shared/test-helpers.js'
 import {assessInvocationOutcome} from '../outcome.js'
@@ -629,6 +630,54 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
   afterAll(async () => {
     await disposeSuite(sandboxes, providers)
   }, 60_000)
+
+  it("waits for a script's `agent()` child, records what its shell made, and counts its tokens once", async () => {
+    // #given the config the Action builds, and a script whose child makes a commit, a pull request and a comment
+    const box = createSandbox()
+    sandboxes.push(box)
+    const identity = 'GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@x GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@x'
+    const childCommands = [
+      `${identity} git commit --allow-empty -m child-commit`,
+      "echo 'https://github.com/o/r/pull/7' # gh pr create",
+      "echo 'https://github.com/o/r/issues/1#issuecomment-9' # gh issue comment",
+    ]
+    const provider = await startScriptedProvider([
+      {tool: 'execute', args: {code: "return await agent('Do the child work.')"}},
+      ...childCommands.map(command => ({tool: 'shell', args: {command}, delayMs: 500})),
+      {text: 'CHILD DONE'},
+      {text: 'ROOT DONE'},
+    ])
+    providers.push(provider)
+    const real = await startRealServer(box, provider)
+
+    // #when
+    const result = await executePhase(real, box, 120_000)
+
+    // #then the run ended after the child, with what the child made as its own
+    expect(result.success).toBe(true)
+    expect(provider.requests.filter(request => request.hasTools)).toHaveLength(6)
+    expect(result.prsCreated).toEqual(['https://github.com/o/r/pull/7'])
+    expect(result.commitsCreated).toHaveLength(1)
+    expect(result.commentsPosted).toBe(1)
+
+    // #then the child is tracked and settled, and the published usage is each session's once
+    const listed = (await (await real.fetch('/api/session')).json()) as {
+      data: {id: string; parentID?: string; tokens: {input: number; output: number}}[]
+    }
+    const child = listed.data.find(session => session.parentID === result.sessionId)
+    expect(child?.tokens.input).toBeGreaterThan(0)
+    expect(result.ownershipLedger?.snapshot().filter(entry => entry.sessionId === child?.id)).toEqual([
+      {sessionId: child?.id, label: 'code mode agent', state: 'settled'},
+    ])
+    const usage = await collectRunUsageV2({
+      fetchRoute: real.fetch,
+      sources: result.usageSources ?? [],
+      ...(result.ownershipLedger === undefined ? {} : {ledger: result.ownershipLedger}),
+      signal: AbortSignal.timeout(10_000),
+    })
+    expect(usage.tokens?.input).toBe(listed.data.reduce((sum, session) => sum + session.tokens.input, 0))
+    expect(usage.tokens?.output).toBe(listed.data.reduce((sum, session) => sum + session.tokens.output, 0))
+  }, 240_000)
 
   it('runs one prompt: the answer is captured without reasoning, the question tool is neutralized, the outside read is rejected', async () => {
     // #given a started and gated server, and a scripted model

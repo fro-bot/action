@@ -33,6 +33,7 @@ import {
   QUESTION_FORM_CREATED_FRAME,
   REASONING_FRAMES,
   RETRY_SCHEDULED_FRAME,
+  SCRIPT_CHILD_CREATED_FRAME,
   SERVER_CONNECTED_FRAME,
   SESSION_MOVED_FRAME,
   SHELL_BACKGROUND_SUCCESS_FRAME,
@@ -257,6 +258,14 @@ export const frames = {
     data: {id: formId, sessionID: session, answer},
   }),
   formCancelled: (formId: string, session = ROOT) => ({type: 'form.cancelled', data: {id: formId, sessionID: session}}),
+
+  /** The creation of a child made by Code Mode's `agent()`, with the marker naming it. */
+  scriptChildCreated: (child = CHILD, parent = ROOT) =>
+    withData(SCRIPT_CHILD_CREATED_FRAME, {
+      sessionID: child,
+      parentID: parent,
+      metadata: {codemodeAgent: {childID: child, structured: false, kind: 'agent'}},
+    }),
 
   /** The enqueued synthetic notice the parent receives when a child ends (derived from the P2 capture). */
   notice: (child = CHILD, state = 'completed', inboxId = 'msg_notice', session = ROOT) => ({

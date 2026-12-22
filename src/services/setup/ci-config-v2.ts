@@ -390,12 +390,12 @@ export function buildCIConfigV2(inputs: CIConfigV2Inputs, logger: Logger): Resul
     denyWebsearch: true,
   })
   if (!rules.success) return err(rules.error)
-  const base = buildConfigContentV2({plugins: [], rules: rules.data})
+  const operatorExperimental = isRecord(operator.experimental) ? operator.experimental : {}
+  const base = buildConfigContentV2({plugins: [], rules: rules.data, operatorExperimental})
 
   const operatorPlugins = Array.isArray(operator.plugins)
     ? (operator.plugins as unknown[]).filter((plugin): plugin is string => typeof plugin === 'string')
     : []
-  const operatorExperimental = isRecord(operator.experimental) ? operator.experimental : {}
 
   const keyFiles = inputs.providerKeyFiles ?? {}
   const proxied = inputs.proxiedProviders ?? {}
@@ -424,7 +424,6 @@ export function buildCIConfigV2(inputs: CIConfigV2Inputs, logger: Logger): Resul
       : {skills: withRepoSkillsPath(operator.skills, inputs.repoSkillsDirectory)}),
     ...base,
     plugins: orderPlugins(inputs.plugins, operatorPlugins, inputs.tracing === true, logger),
-    experimental: {...operatorExperimental, ...(base.experimental as Record<string, unknown>)},
   }
 
   logger.debug('Built CI OpenCode config', {

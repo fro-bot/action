@@ -369,6 +369,8 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   const noticedChildIds = new Set<string>()
   // The same for background shells, by shell id.
   const noticedShellIds = new Set<string>()
+  // Children a Code Mode script made. Their text is data for the script, not part of the reply.
+  const scriptChildIds = new Set<string>()
   // Owned sessions that moved to another directory. They keep running at their destination, where a placement by the
   // directory cannot find them, so the barrier and the watch take them as explicit targets.
   const movedSessionIds = new Set<string>()
@@ -891,6 +893,10 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
 
         case 'text_delta': {
           if (!isOwnedSession(event.sessionId)) break
+          if (scriptChildIds.has(event.sessionId)) {
+            noteActivity(event.sessionId)
+            break
+          }
           const partKey = `${event.messageId ?? event.sessionId}:${event.ordinal}`
           streamedTextParts.add(partKey)
           appendSegmentText(event.messageId === null ? null : `part:${partKey}`, event.delta)
@@ -900,6 +906,10 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
 
         case 'text_ended': {
           if (!isOwnedSession(event.sessionId)) break
+          if (scriptChildIds.has(event.sessionId)) {
+            noteActivity(event.sessionId)
+            break
+          }
           // The end event repeats the text deltas already delivered. A part that ended without any delta (a provider
           // that does not stream) is appended whole, once, so its text is not lost.
           const partKey = `${event.messageId ?? event.sessionId}:${event.ordinal}`
@@ -1175,6 +1185,16 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
           // Any owned session: a notice can be queued into a busy child, and is delivered there. Inbox ids are unique
           // message ids, so a delivery can only match the notice it names.
           if (isOwnedSession(event.sessionId)) drain.noteInboxDelivered(event.inboxId)
+          break
+        }
+
+        case 'script_child_created': {
+          if (!isOwnedSession(event.parentSessionId)) break
+          scriptChildIds.add(event.sessionId)
+          // Tracked, so its approvals and questions are this run's; settled, because the parent's `execute` call stays
+          // open until the script closes it.
+          ledger.adopt(event.sessionId, 'code mode agent')
+          ledger.settle(event.sessionId)
           break
         }
 

@@ -8,6 +8,7 @@ import type {OwnershipLedger} from '@fro-bot/runtime'
 
 import {createOwnershipLedger, createRemoteOpenCodeV2Client, DRAIN_WAITING_MESSAGE, ok} from '@fro-bot/runtime'
 import {
+  SUBAGENT_CHILD_CREATED_FRAME,
   SUBAGENT_FOREGROUND_SUCCESS_FRAME,
   SUBAGENT_FOREGROUND_SUCCESS_FRAME_241,
 } from '@fro-bot/runtime/event-v2-fixtures'
@@ -129,6 +130,120 @@ describe('runOpenCodeCoreV2: adopting background work', () => {
     // #then
     expect(ledger.snapshot()).toEqual([])
     expect(succeeded(run)).toBe(true)
+  })
+})
+
+describe('runOpenCodeCoreV2: a child a Code Mode script made', () => {
+  it("tracks it as settled, so the root's success does not wait for it", async () => {
+    // #given a child of the root, created by a script
+    const ledger = createOwnershipLedger()
+    const run = startWindowedRun({ownershipLedger: ledger})
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #when
+    run.emit(frames.started(), frames.scriptChildCreated(), frames.delta('Done.'), frames.succeeded())
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    // #then
+    expect(states(ledger)).toEqual({[CHILD]: 'settled'})
+    expect(run.coordinator.addOwnedSession).toHaveBeenCalledWith(CHILD)
+    expect(succeeded(run)).toBe(true)
+  })
+
+  it("forwards the child's approval request", async () => {
+    const run = startWindowedRun()
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #when
+    run.emit(frames.started(), frames.scriptChildCreated(), frames.permissionAsked('per_child', CHILD))
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    expect(run.coordinator.onPermissionAsked).toHaveBeenCalledWith(
+      expect.objectContaining({requestID: 'per_child', sessionID: CHILD}),
+    )
+  })
+
+  it("keeps the child's text out of the reply, which is data for the script", async () => {
+    const run = startWindowedRun()
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #when the child streams one part and ends another without deltas
+    run.emit(
+      frames.started(),
+      frames.scriptChildCreated(),
+      frames.delta('CHILD-DELTA', CHILD, 0, 'msg_child'),
+      frames.textEnded('CHILD-ENDED', CHILD, 1, 'msg_child'),
+      frames.delta('Root answer.', ROOT, 0, 'msg_root'),
+      frames.succeeded(),
+    )
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    // #then
+    expect(run.sink.text()).toContain('Root answer.')
+    expect(run.sink.text()).not.toContain('CHILD-')
+  })
+
+  it("counts the child's text as activity", async () => {
+    // #given a 1 s inactivity window and a root that is blocked on its script
+    const run = startWindowedRun({inactivityTimeoutMs: 1_000})
+    await vi.advanceTimersByTimeAsync(10)
+    run.emit(frames.started(), frames.scriptChildCreated())
+
+    // #when the child alone speaks, for three windows
+    for (let step = 0; step < 6; step++) {
+      await vi.advanceTimersByTimeAsync(500)
+      run.emit(frames.delta('working', CHILD, step, 'msg_child'))
+    }
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    expect(run.outcome()).toBeUndefined()
+  })
+
+  it('ignores a child whose parent the run does not own', async () => {
+    const ledger = createOwnershipLedger()
+    const run = startWindowedRun({ownershipLedger: ledger})
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #when
+    run.emit(frames.started(), frames.scriptChildCreated(CHILD, STRANGER), frames.permissionAsked('per_child', CHILD))
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    expect(states(ledger)).toEqual({})
+    expect(run.coordinator.onPermissionAsked).not.toHaveBeenCalled()
+  })
+
+  it('stays settled when the child is interrupted', async () => {
+    const ledger = createOwnershipLedger()
+    const run = startWindowedRun({ownershipLedger: ledger})
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #when
+    run.emit(frames.started(), frames.scriptChildCreated(), frames.interrupted(CHILD))
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    expect(states(ledger)).toEqual({[CHILD]: 'settled'})
+  })
+
+  it('still waits for a `subagent` background child and appends its text', async () => {
+    // #given the creation frame of a `subagent` child, which carries no marker, then its dispatch
+    const ledger = createOwnershipLedger()
+    const run = startWindowedRun({ownershipLedger: ledger, active: [CHILD], children: [CHILD]})
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #when
+    run.emit({...SUBAGENT_CHILD_CREATED_FRAME, data: {sessionID: CHILD, parentID: ROOT}})
+    await dispatchAndIdle(run)
+    run.emit(frames.delta('From the subagent.', CHILD, 0, 'msg_child'))
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    // #then
+    expect(states(ledger)).toEqual({[CHILD]: 'outstanding'})
+    expect(run.outcome()).toBeUndefined()
+    expect(run.sink.text()).toContain('From the subagent.')
   })
 })
 
