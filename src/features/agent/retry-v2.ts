@@ -235,7 +235,7 @@ export async function runPromptAttemptV2(options: RunPromptAttemptV2Options): Pr
     llmError: null,
   }
 
-  const shellGrace = createShellGraceV2({client, logger})
+  const shellGrace = createShellGraceV2({client, logger, directory: options.directory})
 
   // The net under the stream's notices: a settlement the stream missed must not hold the attempt until its deadline.
   // The tick runs for the whole attempt and the root going idle triggers one pass at once, because that is the moment

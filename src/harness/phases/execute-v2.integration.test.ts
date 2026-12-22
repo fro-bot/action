@@ -38,6 +38,7 @@ import pin from '../../../packages/runtime/src/shared/opencode-v2-pin.json'
 import {createActionClientV2} from '../../features/agent/execution-v2.js'
 import {checkpointDatabase} from '../../services/cache/checkpoint.js'
 import {createMockLogger, unwrapOk} from '../../shared/test-helpers.js'
+import {assessInvocationOutcome} from '../outcome.js'
 import {
   BINARY,
   CANARY,
@@ -58,6 +59,7 @@ import {
 import {computeDrainDeadlineMs, runExecute} from './execute.js'
 import {startKeyProxyProcess} from './key-proxy-process.js'
 import {createMcpUpstream, forwardToModel} from './mcp-upstream.fixture.js'
+import {mergeObservedTurn} from './observed-turn-v2.js'
 import {findServicesOwnedByState, killOwnedServices} from './owned-service-processes.js'
 import {releaseOptionsFromExecution, runReleaseV2} from './release-v2.js'
 import {createSessionReaderV2, resolveSessionForLogicalKeyV2} from './session-v2.js'
@@ -71,6 +73,10 @@ vi.mock('../../features/agent/shell-grace-v2.js', async importOriginal => {
   const original = await importOriginal<typeof import('../../features/agent/shell-grace-v2.js')>()
   return {
     ...original,
+    // The drain reads the constant; the poll takes it as an option.
+    get SHELL_GRACE_MS() {
+      return shellGrace.graceMs ?? original.SHELL_GRACE_MS
+    },
     createShellGraceV2: (options: Parameters<typeof original.createShellGraceV2>[0]) =>
       original.createShellGraceV2({
         ...options,
@@ -557,7 +563,7 @@ const SHELL_MARKER = 'release-fixture-job-d41'
 const AUTOMATION_REJECT_MESSAGE = "This automated run does not allow this action. Don't retry it; continue without it."
 
 /** Execute, then release the way `run.ts` does, with the grace for a shell-held root shortened. */
-async function runPastShellGrace(script: Parameters<typeof startScriptedProvider>[0]) {
+async function runPastShellGrace(script: Parameters<typeof startScriptedProvider>[0], timeoutMs = 120_000) {
   const box = createSandbox()
   sandboxes.push(box)
   const provider = await startScriptedProvider(script)
@@ -567,18 +573,20 @@ async function runPastShellGrace(script: Parameters<typeof startScriptedProvider
   const startedAt = Date.now()
   shellGrace.graceMs = 3_000
   try {
-    const result = await executePhase(real, box, 120_000)
+    const result = await executePhase(real, box, timeoutMs)
     const requestsAtReturn = provider.requests.filter(item => item.hasTools).length
+    const shellsAtReturn = result.ownershipLedger?.snapshot().filter(entry => entry.sessionId.startsWith('shell:'))
     const release = await runReleaseV2(
       releaseOptionsFromExecution(result, {
         serverHandle: real,
         runStartedAt: startedAt,
-        deadlineMs: computeDrainDeadlineMs(120_000, result.executionDurationMs),
+        deadlineMs: computeDrainDeadlineMs(timeoutMs, result.executionDurationMs),
         sessionRetention: 50,
         logger: createMockLogger(),
       }),
     )
-    return {box, provider, real, result, release, requestsAtReturn}
+    const releaseMs = Date.now() - startedAt - result.executionDurationMs
+    return {box, provider, real, result, release, releaseMs, requestsAtReturn, shellsAtReturn}
   } finally {
     shellGrace.graceMs = undefined
   }
@@ -1368,6 +1376,50 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
     expect(run.release.drain).toMatchObject({expired: false, unknownCount: 0})
     expect((await run.real.exited).code).toBe(0)
     expect(sessionClaims(run.box.dbPath).every(row => row.suspended === null)).toBe(true)
+  }, 300_000)
+
+  it('stops a hung shell the drain is the first to see, long before the deadline, and reports the run incomplete', async () => {
+    // #given a subagent whose first shell is cancelled, and which then starts a second one only after the attempt has
+    // settled on the first one's notice
+    const job = 'sleep 615'
+
+    // #when
+    const run = await runPastShellGrace(
+      [
+        {tool: 'subagent', args: {agent: 'general', description: 'fg child', prompt: 'start the job'}},
+        {tool: 'shell', args: {command: 'sleep 614', background: true}},
+        {text: 'The child started the job.'},
+        {text: 'The child is done.'},
+        {text: 'The root heard from the child.'},
+        {tool: 'shell', args: {command: job, background: true}, delayMs: 3_000},
+      ],
+      600_000,
+    )
+
+    // #then the attempt never saw the second shell
+    expect(run.result).toMatchObject({success: true, exitCode: 0})
+    expect(run.shellsAtReturn).toHaveLength(1)
+    // #and the drain ended on the grace, not on the nine minutes it had, and its stop left the directory quiet
+    expect(run.release.drain.expired).toBe(true)
+    expect(run.releaseMs).toBeLessThan(90_000)
+    expect(processRunning(job)).toBe(false)
+    expect(run.release.persistenceDeclineReason).toBeUndefined()
+    expect((await run.real.exited).code).toBe(0)
+
+    // #and the run is red: `run.ts` reads an expired drain as unresolved ownership, whatever the root's turns said
+    const merged = run.release.observed === undefined ? run.result : mergeObservedTurn(run.result, run.release.observed)
+    expect(merged).toMatchObject({success: true, error: null})
+    expect(
+      assessInvocationOutcome({
+        deliverySucceeded: merged.exitCode === 0,
+        verification: {
+          observationGap: merged.observationGap === true,
+          ownershipUnresolved: run.release.drain.expired,
+          quiescenceConfirmed: true,
+          continuityUnverified: false,
+        },
+      }),
+    ).toMatchObject({outcome: 'incomplete', incompleteReasons: ['ownership-unresolved']})
   }, 300_000)
 
   it('kills a shell the deadline lands on, interrupts the sessions, and the server process exits', async () => {

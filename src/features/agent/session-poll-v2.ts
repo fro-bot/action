@@ -89,17 +89,14 @@ export function observeRootTerminal(
   }
 }
 
-/**
- * A completion notice queued for the root owes it a second turn (probe P2). Only a stream that lost events may be
- * missing the delivery that clears it; the directory drain after the attempt is the net for that case.
- */
+/** A queued notice owes the root a turn (probe P2), unless a blind stream may have missed its delivery: see the drain. */
 function isNoticeTurnOwed(tracker: ActivityTrackerV2): boolean {
   return (tracker.queuedNoticeInboxIds.size > 0 || tracker.turnOwed) && !tracker.streamBlind
 }
 
 /**
- * The grace step of one poll tick. A cancelled shell whose notice never came is settled here; then the clock runs while
- * the root has succeeded, owes no turn, and only shells are unsettled.
+ * One poll tick's share of `shell-grace-v2.ts`. A subagent's shell notifies the subagent, so the attempt can end on the
+ * root's earlier result: the drain covers the turns that follow, and `mergeObservedTurn` counts the root's last one.
  */
 async function boundShellWait(options: PollOptionsV2): Promise<void> {
   const {tracker, ownershipLedger: ledger, shellGrace, signal, logger} = options
@@ -110,14 +107,12 @@ async function boundShellWait(options: PollOptionsV2): Promise<void> {
   )
   const overdue = shellIds.filter(shellGrace.isNoticeOverdue)
   if (overdue.length > 0) {
+    logger.warning('No notice for a cancelled background shell; deleting it', {shellIds: overdue})
+    await shellGrace.remove(overdue, signal)
     for (const shellId of overdue) ledger.settle(shellLedgerKey(shellId))
-    logger.warning('No notice for a cancelled background shell; no longer waiting for it', {shellIds: overdue})
   }
   const onlyShells =
-    tracker.rootTerminal?.kind === 'succeeded' &&
-    !isNoticeTurnOwed(tracker) &&
-    shellIds.length > 0 &&
-    shellIds.length === open.length
+    tracker.rootTerminal?.kind === 'succeeded' && !isNoticeTurnOwed(tracker) && shellIds.length === open.length
   await shellGrace.look(onlyShells ? shellIds : null, signal, tracker.rootRevision)
 }
 

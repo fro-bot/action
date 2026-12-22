@@ -20,7 +20,7 @@ import {
 } from '@fro-bot/runtime'
 import {toErrorMessage} from '../../shared/errors.js'
 import {reconcileOwnedWorkV2} from './reconcile-v2.js'
-import {createShellGraceV2, type ShellGraceTimings} from './shell-grace-v2.js'
+import {SHELL_GRACE_MS} from './shell-grace-v2.js'
 
 /**
  * Releasing a run on OpenCode V2: the Action's sibling of the gateway's `run-core-v2` release machinery (#1985).
@@ -354,8 +354,6 @@ export interface DrainUntilQuietOptions {
   /** Remaining drain budget. `Number.POSITIVE_INFINITY` means the Action has no deadline. */
   readonly deadlineMs: number
   readonly pollIntervalMs?: number
-  /** Overrides the grace for a directory where only shells run. For tests only. */
-  readonly shellGrace?: ShellGraceTimings
 }
 
 /**
@@ -367,10 +365,10 @@ export interface DrainUntilQuietOptions {
  * waits for the directory, whatever the ledger holds, because a notice-triggered wake and an untracked child are
  * invisible to it.
  *
- * Bounded. A directory where only shells run has the grace of `shell-grace-v2.ts`: its shells' jobs are cancelled, and
- * one still running after the notice wait ends the drain as `expired`. A finite deadline bounds the whole wait. With
- * none (`timeout: 0`) V1's rule applies to everything else: wait while work is observed running, with no time cap (the
- * job's `timeout-minutes` is the backstop), and give up after
+ * Bounded. A finite deadline bounds the whole wait. Running shells alone, with nothing else in the ledger, end it as
+ * `expired` after `SHELL_GRACE_MS` once a reading started after that agrees. With no deadline (`timeout: 0`) V1's rule
+ * covers everything else: wait while work is observed running, with no time cap (the job's `timeout-minutes` is the
+ * backstop), and give up after
  * `UNOBSERVABLE_PASSES_BEFORE_DRAIN_EXIT` consecutive passes that saw owned work remaining and none of it running. A
  * directory that cannot be read is the same kind of blindness (`UNREADABLE_READINGS_BEFORE_DRAIN_EXIT`). A bound that is
  * hit is not an answer: the caller stops the directory and reports it unconfirmed.
@@ -392,19 +390,21 @@ export async function drainUntilQuietV2(
   // A drain that waits for half an hour must say what it waits on: info on a change of the blocking set and on a
   // heartbeat, where the per-reading line below stays at debug.
   const progress = createDrainProgress({emit: (message, fields) => logger.info(message, fields)})
-  const grace = createShellGraceV2({client, logger, ...options.shellGrace})
-  let shellsSurvived = false
-  // A reading that failed says nothing either way, so it leaves the clock as it was.
-  const boundShells = async (observation: Awaited<ReturnType<typeof observe>>): Promise<void> => {
-    if (observation.kind === 'unreadable') return
-    const activity = observation.kind === 'active' ? observation.activity : undefined
-    const onlyShells =
-      activity !== undefined &&
-      activity.activeSessionIds.length === 0 &&
-      activity.queuedInbox.length === 0 &&
-      activity.runningShellIds.length > 0
-    shellsSurvived = onlyShells && activity.runningShellIds.every(grace.isNoticeOverdue)
-    await grace.look(onlyShells ? activity.runningShellIds : null, signal)
+  let shellsAloneSince: number | null = null
+  let confirmShells = false
+  const ledgerHoldsOnlyShells = (): boolean =>
+    ledger?.snapshot().every(entry => entry.state === 'settled' || isShellLedgerKey(entry.sessionId)) !== false
+  // Running shells and nothing else, in this reading and the live ledger. A failed reading says nothing.
+  const lookAtShells = (observation: Awaited<ReturnType<typeof observe>>): boolean => {
+    if (observation.kind === 'unreadable') return false
+    const alone =
+      observation.kind === 'active' &&
+      observation.activity.activeSessionIds.length === 0 &&
+      observation.activity.queuedInbox.length === 0 &&
+      ledgerHoldsOnlyShells()
+    shellsAloneSince = alone ? (shellsAloneSince ?? Date.now()) : null
+    confirmShells = shellsAloneSince !== null && Date.now() - shellsAloneSince >= SHELL_GRACE_MS
+    return alone
   }
   const gate = createDirectoryStabilityGate({
     ...context.stability,
@@ -419,7 +419,7 @@ export async function drainUntilQuietV2(
           ...(observation.kind === 'active' ? {activity: observation.activity} : {reason: observation.reason}),
         })
       }
-      await boundShells(observation)
+      lookAtShells(observation)
       return observation
     },
   })
@@ -427,6 +427,11 @@ export async function drainUntilQuietV2(
 
   try {
     while (!signal.aborted) {
+      // The reading that crossed the grace may have started before it: one that starts now decides.
+      if (confirmShells) {
+        confirmShells = false
+        if (lookAtShells(await observe(context, signal))) return {kind: 'expired'}
+      }
       if (ledger !== undefined && rootSessionId !== null) {
         const running = await reconcileOwnedWorkV2({client, ledger, directory, parentSessionId: rootSessionId, logger})
         if (signal.aborted) break
@@ -435,11 +440,9 @@ export async function drainUntilQuietV2(
           if (!hasDeadline && unobservablePasses >= UNOBSERVABLE_PASSES_BEFORE_DRAIN_EXIT) {
             return {kind: 'unobservable', reason: 'owned work is unsettled and no reconcile pass could see it running'}
           }
-          // The gate is not reading yet, so the grace takes its own look when shells are all the ledger holds.
-          if (ledger.snapshot().every(entry => entry.state === 'settled' || isShellLedgerKey(entry.sessionId))) {
-            await boundShells(await observe(context, signal))
-            if (shellsSurvived) break
-          }
+          // The gate is not reading here: other work in the ledger restarts the grace without a read.
+          if (ledgerHoldsOnlyShells()) lookAtShells(await observe(context, signal))
+          else shellsAloneSince = null
           await abortableDelay(pollIntervalMs, signal)
           continue
         }
@@ -451,13 +454,13 @@ export async function drainUntilQuietV2(
         signal,
         spacingMs: context.stability?.minSpacingMs ?? DIRECTORY_QUIESCENCE_MIN_SPACING_MS,
         shouldContinue: () =>
-          (ledger === undefined || ledger.isDrainComplete()) && !unreadableGiveUp() && !shellsSurvived,
+          (ledger === undefined || ledger.isDrainComplete()) && !unreadableGiveUp() && !confirmShells,
       })
       if (stable.passed) {
         if (context.tally !== undefined) context.tally.quietStreak = gate.state().streak
         return {kind: 'quiet'}
       }
-      if (stable.reason === 'aborted' || shellsSurvived) break
+      if (stable.reason === 'aborted') break
       if (unreadableGiveUp()) {
         return {kind: 'unobservable', reason: 'the run directory could not be read'}
       }

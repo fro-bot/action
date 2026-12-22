@@ -210,14 +210,20 @@ describe('the grace for a finished root that only background shells hold', () =>
     vi.useRealTimers()
   })
 
-  function finishedRoot(cancel: () => Promise<unknown> = async () => ({success: true, data: undefined})) {
+  const accepted = async () => ({success: true, data: undefined})
+
+  function finishedRoot(
+    cancel: () => Promise<unknown> = accepted,
+    remove: (input: {readonly signal: AbortSignal}) => Promise<unknown> = accepted,
+  ) {
     const tracker = createActivityTrackerV2()
     tracker.firstMeaningfulEventReceived = true
     tracker.rootTerminal = {kind: 'succeeded'}
     const ledger = createOwnershipLedger()
     ledger.adopt(shellLedgerKey(SHELL), 'background shell')
     const cancelJob = vi.fn(cancel)
-    const api = {cancelJob} as unknown as ActionOpenCodeV2Client
+    const deleteShell = vi.fn(remove)
+    const api = {cancelJob, deleteShell} as unknown as ActionOpenCodeV2Client
     const logger = createMockLogger()
     const controller = new AbortController()
     const run = async (deadlineMs?: number) =>
@@ -228,10 +234,10 @@ describe('the grace for a finished root that only background shells hold', () =>
         logger,
         tracker,
         ownershipLedger: ledger,
-        shellGrace: createShellGraceV2({client: api, logger}),
+        shellGrace: createShellGraceV2({client: api, directory: '/d', logger}),
         ...(deadlineMs === undefined ? {} : {deadline: createExecutionDeadline(deadlineMs, logger)}),
       })
-    return {tracker, ledger, cancelJob, logger, controller, run}
+    return {tracker, ledger, cancelJob, deleteShell, logger, controller, run}
   }
 
   it('does not start while a subagent entry is outstanding, and starts when it settles', async () => {
@@ -310,6 +316,44 @@ describe('the grace for a finished root that only background shells hold', () =>
     await poll
   })
 
+  it('starts again for a shell it has not seen, so that one gets the full grace', async () => {
+    // #given most of a grace spent on the first shell
+    const {ledger, cancelJob, controller, run} = finishedRoot()
+    const poll = run()
+    await vi.advanceTimersByTimeAsync(GRACE - 60_000)
+
+    // #when a second one appears
+    ledger.adopt(shellLedgerKey('sh_new'), 'background shell')
+    await vi.advanceTimersByTimeAsync(GRACE - 2_000)
+
+    // #then
+    expect(cancelJob).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(cancelJob).toHaveBeenCalledTimes(2)
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await poll
+  })
+
+  it('keeps the time when one of the shells finishes', async () => {
+    // #given two shells, most of the grace spent
+    const {ledger, cancelJob, controller, run} = finishedRoot()
+    ledger.adopt(shellLedgerKey('sh_quick'), 'background shell')
+    const poll = run()
+    await vi.advanceTimersByTimeAsync(GRACE - 60_000)
+
+    // #when
+    ledger.settle(shellLedgerKey('sh_quick'))
+    await vi.advanceTimersByTimeAsync(61_000)
+
+    // #then
+    expect(cancelJob).toHaveBeenCalledTimes(1)
+    expect(cancelJob).toHaveBeenCalledWith(expect.objectContaining({jobId: SHELL}))
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await poll
+  })
+
   it('cancels nothing for a shell that finishes in time', async () => {
     // #given
     const {ledger, cancelJob, run} = finishedRoot()
@@ -338,7 +382,7 @@ describe('the grace for a finished root that only background shells hold', () =>
     expect(cancelJob).not.toHaveBeenCalled()
   })
 
-  it.each([
+  const failures: [string, () => Promise<unknown>][] = [
     ['a network error', async () => ({success: false, error: {kind: 'network'}})],
     ['a 404', async () => ({success: false, error: {kind: 'http', status: 404}})],
     ['a 500', async () => ({success: false, error: {kind: 'http', status: 500}})],
@@ -348,9 +392,28 @@ describe('the grace for a finished root that only background shells hold', () =>
         throw new Error('socket hang up')
       },
     ],
-  ])('completes on the root result after the notice wait when the cancel is %s', async (_name, cancel) => {
+  ]
+
+  it.each(failures)('deletes the shell after the notice wait when the cancel is %s', async (_name, cancel) => {
     // #given
-    const {logger, cancelJob, run} = finishedRoot(cancel)
+    const {logger, cancelJob, deleteShell, run} = finishedRoot(cancel)
+    const poll = run()
+
+    // #when the notice wait is not over
+    await vi.advanceTimersByTimeAsync(GRACE + 25_000)
+    expect(deleteShell).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    // #then
+    expect((await poll).settlement.kind).toBe('completion-observed')
+    expect(cancelJob).toHaveBeenCalledTimes(1)
+    expect(deleteShell).toHaveBeenCalledWith(expect.objectContaining({directory: '/d', shellId: SHELL}))
+    expect(logger.warning).toHaveBeenCalledWith('Background shell cancel failed', expect.anything())
+  })
+
+  it.each(failures)('completes all the same when the delete is %s', async (_name, remove) => {
+    // #given
+    const {logger, deleteShell, run} = finishedRoot(accepted, remove)
     const poll = run()
 
     // #when
@@ -358,8 +421,32 @@ describe('the grace for a finished root that only background shells hold', () =>
 
     // #then
     expect((await poll).settlement.kind).toBe('completion-observed')
-    expect(cancelJob).toHaveBeenCalledTimes(1)
-    expect(logger.warning).toHaveBeenCalledWith('Background shell cancel failed', expect.anything())
+    expect(deleteShell).toHaveBeenCalledTimes(1)
+    expect(logger.warning).toHaveBeenCalledWith('Background shell delete failed', expect.anything())
+  })
+
+  it('cuts a delete that never answers at its own timeout', async () => {
+    // #given `AbortSignal.timeout` on the fake clock, and a delete that ends only when its signal does
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      const controller = new AbortController()
+      setTimeout(() => controller.abort(), ms)
+      return controller.signal
+    })
+    const {run} = finishedRoot(
+      accepted,
+      async ({signal}) =>
+        new Promise(resolve => {
+          signal.addEventListener('abort', () => resolve({success: false, error: {kind: 'aborted'}}), {once: true})
+        }),
+    )
+    const poll = run()
+
+    // #when
+    await vi.advanceTimersByTimeAsync(GRACE + 40_000)
+
+    // #then
+    expect((await poll).settlement.kind).toBe('completion-observed')
+    timeout.mockRestore()
   })
 })
 
