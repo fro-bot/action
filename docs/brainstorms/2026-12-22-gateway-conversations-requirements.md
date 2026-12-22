@@ -170,7 +170,7 @@ This reopens work that earlier documents deferred:
 
 - The gateway already requires an object store. Only the gateway holds its credentials, while the sessions live in the workspace.
 - The workspace writes provider keys into the session database on every start.
-- The database is wiped on every start partly because OpenCode can resume interrupted work. The Action prevents that with `clearHeldClaims`, which predates the durable wake flag that OpenCode 2.6.6 stores in the same table.
+- The database is wiped on every start partly because OpenCode can resume interrupted work. In the mode the workspace uses (`serve --stdio`), a probe of 2.6.6 started no restored work by itself. Leftovers in a session may still take effect when that session is prompted again.
 - The workspace refuses a checkout that has linked git worktrees, so R20 cannot be met with `git worktree add` in the shared checkout.
 - Discord lets a bot rename a thread it created without the Manage Threads permission.
 - Discord limits how often a thread can be renamed. Setting the title once stays within any known limit.
@@ -184,7 +184,7 @@ This reopens work that earlier documents deferred:
 - [Affects R9][Technical] What one stored copy covers, since one workspace serves several repositories and the Action stores sessions per repository.
 - [Affects R9, R13][Technical] How the copy moves between the workspace and S3, given which side holds the credentials.
 - [Affects R13][Technical] How to keep provider keys out of the stored copy, including deleted database pages.
-- [Affects R13, R16][Needs research] Everything that can start work by itself in a kept database on the pinned OpenCode version.
+- [Affects R7, R13, R16][Technical] What to clear from a kept session before it is prompted again, so that unread input and interrupted work do not run.
 - [Affects R14][Needs research] Whether the gateway receives OpenCode's title event, when it arrives relative to the first reply, and how to shorten a title over Discord's 100-character limit.
 - [Affects R20][Technical] How the agent makes its own copy, and what cleans up copies it leaves behind.
 
