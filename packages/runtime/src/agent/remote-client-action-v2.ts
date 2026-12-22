@@ -27,6 +27,8 @@ import {createRemoteOpenCodeV2Client} from './remote-client-v2.js'
  *   at once for a prompt that is not admitted yet (probe P1) and says nothing about how an execution ended, so it is a
  *   hint and never a completion by itself.
  * - `PATCH /api/session/:id` re-asserts the title (V2 may regenerate it after the first prompt) and archives a session.
+ * - `POST /api/experimental/job/:id/cancel` cancels a background job (a shell's job id is its shell id). Sent without
+ *   `quiet`, so the owning session gets a `cancelled` notice that wakes it.
  *
  * There is deliberately no route for adding text to a session: `POST /api/session/:id/synthetic` only admits the text to the
  * session inbox, to be delivered at the next step boundary. With `resume: false` and the server about to shut down
@@ -67,6 +69,10 @@ export interface ActionOpenCodeV2Client extends RemoteOpenCodeV2Client {
     key: string,
     signal?: AbortSignal,
   ) => Promise<Result<undefined, V2CallError>>
+  readonly cancelJob: (input: {
+    readonly jobId: string
+    readonly signal?: AbortSignal
+  }) => Promise<Result<undefined, V2CallError>>
 }
 
 function trimTrailingSlashes(value: string): string {
@@ -151,6 +157,13 @@ export function createActionOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
       sendNoContent({
         method: 'DELETE',
         path: entryPath(sessionId, key),
+        ...(signal === undefined ? {} : {signal}),
+      }),
+
+    cancelJob: async ({jobId, signal}) =>
+      sendNoContent({
+        method: 'POST',
+        path: `/api/experimental/job/${encodeURIComponent(jobId)}/cancel`,
         ...(signal === undefined ? {} : {signal}),
       }),
 

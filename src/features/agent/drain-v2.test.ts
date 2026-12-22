@@ -11,16 +11,18 @@ import {
   DRAIN_WAITING_MESSAGE,
   shellLedgerKey,
 } from '@fro-bot/runtime'
-import {afterEach, describe, expect, it, vi} from 'vitest'
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createMockLogger} from '../../shared/test-helpers.js'
 import {
   createReleaseTally,
   drainUntilQuietV2,
   releaseRunV2,
   stopAndConfirmQuietV2,
+  UNREADABLE_READINGS_BEFORE_DRAIN_EXIT,
   type DirectoryReleaseContext,
   type ReleaseRunOptions,
 } from './drain-v2.js'
+import {SHELL_GRACE_MS} from './shell-grace-v2.js'
 
 const DIRECTORY = '/workspace/repo'
 const ROOT = 'ses_root'
@@ -43,6 +45,15 @@ interface ServerState {
   interruptsLand: boolean
   readonly calls: string[]
 }
+
+/**
+ * A drain with no deadline that a failing test left waiting would go on reading, and on fake timers would starve the
+ * tests after it. Once a test ends its server answers nothing, so such a drain gives up by itself.
+ */
+const openServers: (() => void)[] = []
+afterEach(() => {
+  for (const close of openServers.splice(0)) close()
+})
 
 function createServer() {
   const state: ServerState = {
@@ -99,6 +110,10 @@ function createServer() {
       return ok({interrupted: wasActive})
     }),
   }
+  openServers.push(() => {
+    const calls = [client.session.active, client.session.list, client.getSession, client.listSessionInbox]
+    for (const call of [...calls, client.listShells, client.getShell]) call.mockRejectedValue(new Error('test over'))
+  })
   return {state, client: client as unknown as ActionOpenCodeV2Client, raw: client}
 }
 
@@ -241,6 +256,267 @@ describe('drainUntilQuietV2', () => {
     expect(outcome).toEqual({kind: 'quiet'})
     expect(Date.now()).toBeGreaterThanOrEqual(finishedAt)
     expect(ledger.isDrainComplete()).toBe(true)
+  })
+
+  describe('background shells that are all the drain waits for', () => {
+    const SECOND = 1_000
+    const SPACED = {requiredObservations: 3, minSpacingMs: SECOND, minSpanMs: 2 * SECOND} as const
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    /** A drain with a shell that never ends, read once a second. No Action deadline unless one is given. */
+    function hungShell(options: {tracked?: boolean; deadlineMs?: number} = {}) {
+      const server = createServer()
+      const ledger = createOwnershipLedger()
+      if (options.tracked === true) ledger.adopt(shellLedgerKey(SHELL), 'background shell')
+      server.state.shells.set(SHELL, {owner: ROOT})
+      const cancelJob = vi.fn()
+      Object.assign(server.client, {cancelJob})
+      let outcome: string | undefined
+      const start = () => {
+        // eslint-disable-next-line no-void
+        void drainUntilQuietV2(context(server, {ledger, stability: SPACED}), {
+          deadlineMs: options.deadlineMs ?? Number.POSITIVE_INFINITY,
+          pollIntervalMs: SECOND,
+        }).then(result => {
+          outcome = result.kind
+        })
+      }
+      return {server, ledger, cancelJob, start, outcome: () => outcome}
+    }
+
+    it.each([
+      ['tracked', true],
+      ['not in the ledger', false],
+    ])('ends as expired after ten minutes of a shell that is %s, and cancels nothing', async (_name, tracked) => {
+      // #given
+      const drain = hungShell({tracked})
+      drain.start()
+
+      // #when
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS - 5 * SECOND)
+
+      // #then
+      expect(drain.outcome()).toBeUndefined()
+
+      // #when
+      await vi.advanceTimersByTimeAsync(10 * SECOND)
+
+      // #then the stop is the caller's: the drain itself touched nothing
+      expect(drain.outcome()).toBe('expired')
+      expect(drain.cancelJob).not.toHaveBeenCalled()
+      expect(drain.server.raw.deleteShell).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['tracked', true],
+      ['not in the ledger', false],
+    ])(
+      'starts the ten minutes again after a child came and went, beside a shell that is %s',
+      async (_name, tracked) => {
+        // #given most of the grace spent, under a deadline far enough not to matter (with none, a child nothing can see
+        // running ends the drain as unobservable)
+        const drain = hungShell({tracked, deadlineMs: 5 * SHELL_GRACE_MS})
+        drain.start()
+        await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS - 60 * SECOND)
+
+        // #when a child is owned for two minutes, during which the gate does not read
+        drain.ledger.adopt(CHILD, 'child')
+        await vi.advanceTimersByTimeAsync(120 * SECOND)
+        drain.ledger.settle(CHILD)
+        await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS - 5 * SECOND)
+
+        // #then
+        expect(drain.outcome()).toBeUndefined()
+        await vi.advanceTimersByTimeAsync(10 * SECOND)
+        expect(drain.outcome()).toBe('expired')
+      },
+    )
+
+    it.each([
+      [
+        'a session is active',
+        (server: ReturnType<typeof createServer>) => server.state.active.add(ROOT),
+        (server: ReturnType<typeof createServer>) => server.state.active.delete(ROOT),
+      ],
+      [
+        'an inbox is queued',
+        (server: ReturnType<typeof createServer>) => server.state.inbox.set(ROOT, 1),
+        (server: ReturnType<typeof createServer>) => server.state.inbox.delete(ROOT),
+      ],
+    ])('does not count the time %s', async (_name, busy, idle) => {
+      // #given
+      const drain = hungShell()
+      busy(drain.server)
+      drain.start()
+
+      // #when
+      await vi.advanceTimersByTimeAsync(2 * SHELL_GRACE_MS)
+
+      // #then
+      expect(drain.outcome()).toBeUndefined()
+      idle(drain.server)
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS - 5 * SECOND)
+      expect(drain.outcome()).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(10 * SECOND)
+      expect(drain.outcome()).toBe('expired')
+    })
+
+    it('decides on a reading that starts after the grace, not on one held open across it', async () => {
+      // #given a reading that saw the shell alone and is answered only after the grace is over
+      const drain = hungShell()
+      let release: (() => void) | undefined
+      let held: Promise<void> | undefined
+      drain.server.raw.session.active.mockImplementation(async () => {
+        const seen = Object.fromEntries([...drain.server.state.active].map(id => [id, {type: 'running'}]))
+        await held
+        return seen
+      })
+      drain.start()
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS - 1.5 * SECOND)
+      held = new Promise<void>(resolve => {
+        release = resolve
+      })
+      await vi.advanceTimersByTimeAsync(2 * SECOND)
+
+      // #when work starts while it is held, and then it answers
+      drain.server.state.active.add(ROOT)
+      held = undefined
+      release?.()
+      await vi.advanceTimersByTimeAsync(5 * SECOND)
+
+      // #then nothing is stopped, and the session the confirming reading showed restarted the grace
+      expect(drain.outcome()).toBeUndefined()
+      drain.server.state.active.delete(ROOT)
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS - 5 * SECOND)
+      expect(drain.outcome()).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(10 * SECOND)
+      expect(drain.outcome()).toBe('expired')
+    })
+
+    it('checks the ledger again after the confirming reading answers', async () => {
+      // #given a child adopted while the confirming reading is in flight: the one reading that starts with no delay
+      // after the one before it
+      const drain = hungShell({deadlineMs: 5 * SHELL_GRACE_MS})
+      const startedAt = Date.now()
+      let previousReadAt = -1
+      drain.server.raw.session.active.mockImplementation(async () => {
+        if (Date.now() === previousReadAt && Date.now() - startedAt >= SHELL_GRACE_MS) {
+          drain.ledger.adopt(CHILD, 'late child')
+        }
+        previousReadAt = Date.now()
+        return {}
+      })
+      drain.start()
+
+      // #when
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS + 5 * SECOND)
+
+      // #then
+      expect(drain.ledger.isTracked(CHILD)).toBe(true)
+      expect(drain.outcome()).toBeUndefined()
+    })
+
+    it('gives up, with no deadline, when the shell is listed but nothing else can be read', async () => {
+      // #given a tracked shell the reconcile pass sees running, and an inbox read that always fails
+      const drain = hungShell({tracked: true})
+      drain.server.raw.listSessionInbox.mockResolvedValue({success: false, error: {kind: 'network'}} as never)
+      drain.start()
+
+      // #when
+      await vi.advanceTimersByTimeAsync((UNREADABLE_READINGS_BEFORE_DRAIN_EXIT + 2) * SECOND)
+
+      // #then
+      expect(drain.outcome()).toBe('unobservable')
+      expect(drain.server.raw.listSessionInbox).toHaveBeenCalledTimes(UNREADABLE_READINGS_BEFORE_DRAIN_EXIT)
+    })
+
+    it('counts an unreadable confirming read toward the same limit', async () => {
+      // #given an inbox that cannot be read from the confirming read on: the one that starts with no delay
+      const drain = hungShell()
+      const startedAt = Date.now()
+      let previousReadAt = -1
+      let failures = 0
+      drain.server.raw.session.active.mockImplementation(async () => {
+        if (Date.now() === previousReadAt && Date.now() - startedAt >= SHELL_GRACE_MS) {
+          drain.server.raw.listSessionInbox.mockImplementation(async () => {
+            failures += 1
+            return {success: false, error: {kind: 'network'}} as never
+          })
+        }
+        previousReadAt = Date.now()
+        return {}
+      })
+      drain.start()
+
+      // #when
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS + (UNREADABLE_READINGS_BEFORE_DRAIN_EXIT + 5) * SECOND)
+
+      // #then
+      expect(drain.outcome()).toBe('unobservable')
+      expect(failures).toBe(UNREADABLE_READINGS_BEFORE_DRAIN_EXIT)
+    })
+
+    it('starts no reconcile pass when the deadline ends the confirming read', async () => {
+      // #given a settled child, so that every pass of the loop reconciles, and a confirming read that never answers
+      const drain = hungShell({deadlineMs: SHELL_GRACE_MS + 500})
+      drain.ledger.adopt(CHILD, 'child')
+      drain.ledger.settle(CHILD)
+      const reconciles = () =>
+        drain.server.raw.session.list.mock.calls.filter(([input]) => input.parentID === ROOT).length
+      const startedAt = Date.now()
+      let previousReadAt = -1
+      let reconciledBefore: number | undefined
+      drain.server.raw.session.active.mockImplementation(async () => {
+        if (Date.now() === previousReadAt && Date.now() - startedAt >= SHELL_GRACE_MS) {
+          reconciledBefore = reconciles()
+          return new Promise<never>(() => undefined)
+        }
+        previousReadAt = Date.now()
+        return {}
+      })
+      drain.start()
+
+      // #when
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS + 5 * SECOND)
+
+      // #then
+      expect(drain.outcome()).toBe('expired')
+      expect(reconciledBefore).toBeGreaterThan(0)
+      expect(reconciles()).toBe(reconciledBefore)
+    })
+
+    it('leaves the grace running over a reading that failed', async () => {
+      // #given
+      const drain = hungShell()
+      drain.start()
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS / 2)
+
+      // #when one reading in the middle cannot be read
+      drain.server.raw.listShells.mockRejectedValueOnce(new Error('socket hang up'))
+      await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS / 2 + 5 * SECOND)
+
+      // #then
+      expect(drain.outcome()).toBe('expired')
+    })
+
+    it('leaves a run deadline shorter than the grace to win', async () => {
+      // #given
+      const drain = hungShell({deadlineMs: 60 * SECOND})
+      drain.start()
+
+      // #when
+      await vi.advanceTimersByTimeAsync(61 * SECOND)
+
+      // #then
+      expect(drain.outcome()).toBe('expired')
+    })
   })
 
   it('waits for a queued notice that has not started its turn yet', async () => {
