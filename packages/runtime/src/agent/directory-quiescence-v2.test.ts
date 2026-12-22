@@ -109,7 +109,7 @@ function makeClient(
         readonly sessionId: string
         readonly signal?: AbortSignal
       }): Promise<
-        Result<{id: string; parentId: string | null; directory: string | null; outcome: null}, V2CallError>
+        Result<{id: string; parentId: string | null; directory: string | null; outcome: null; title: null}, V2CallError>
       > => {
         calls.push(`get:${sessionId}`)
         if (hooks.getHangs?.includes(sessionId) === true) {
@@ -120,7 +120,13 @@ function makeClient(
         if (hooks.getFails?.includes(sessionId) === true) return err({kind: 'network', message: 'down'})
         if (world.gone?.includes(sessionId) === true) return err({kind: 'http', status: 404})
         const here = world.sessions.includes(sessionId)
-        return ok({id: sessionId, parentId: null, directory: here ? DIR : '/workspace/repos/other', outcome: null})
+        return ok({
+          id: sessionId,
+          parentId: null,
+          directory: here ? DIR : '/workspace/repos/other',
+          outcome: null,
+          title: null,
+        })
       },
     ),
     listShells: vi.fn(

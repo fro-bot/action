@@ -37,7 +37,10 @@ import {classifySubagentNoticeItem} from './subagent-notice.js'
  *
  * Events that need no consumer are ignored (mapped to `null`): `session.text.started`, `session.tool.input.delta` and
  * `.ended` (superseded by `session.tool.called`, which carries the parsed input), `session.step.started/streamed/ended`,
- * usage, rename, inbox delivered/cancelled, compaction, and the project, VCS, plugin and agent update families.
+ * usage, inbox cancelled, compaction, and the project, VCS, plugin and agent update families.
+ *
+ * `session.renamed` is a new title for one session, the server's generated one among them. It is per session, so a
+ * subagent's arrives too: the consumer picks the session it cares about.
  *
  * Background `shell` jobs are not sessions and ride two streams: `shell.created` / `shell.exited` (ephemeral, keyed by
  * shell id, owner in `info.metadata.sessionID`) and the owner's completion notice (`shell-notice.ts`).
@@ -191,6 +194,8 @@ export type V2DomainEvent =
     }
   /** A session changed location. Informational on its own; `mapV2EventStream` upgrades an owned move to `fatal`. */
   | {readonly kind: 'session_moved'; readonly sessionId: string; readonly directory: string | null}
+  /** A session got a new title (`session.renamed`). */
+  | {readonly kind: 'session_renamed'; readonly sessionId: string; readonly title: string}
   /**
    * The parent session `sessionId` received a completion notice for a child. Read from event `metadata`, never text.
    * `inboxId` is the inbox item that carries it, when the notice arrived as an enqueued item: the item is queued, not
@@ -696,6 +701,14 @@ export function mapV2Event(frame: unknown): V2DomainEvent | null {
             sessionId,
             directory: getStringProperty(getObjectProperty(data, 'location'), 'directory'),
           }
+    }
+
+    case 'session.renamed': {
+      const sessionId = getStringProperty(data, 'sessionID')
+      const title = getStringProperty(data, 'title')
+      return sessionId === null || title === null
+        ? malformed(type, data, 'missing sessionID or title')
+        : {kind: 'session_renamed', sessionId, title}
     }
 
     case 'shell.created':

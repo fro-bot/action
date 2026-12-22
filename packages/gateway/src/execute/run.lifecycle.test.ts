@@ -55,6 +55,45 @@ describe('runMention', () => {
     vi.clearAllMocks()
   })
 
+  // ── Thread title ────────────────────────────────────────────────────────
+
+  describe('thread title', () => {
+    it('renames the thread it created to the title of the run’s session', async () => {
+      // #given
+      const {runMention} = await import('./run.js')
+      setupHappyPath()
+      const setName = vi.fn().mockResolvedValue(undefined)
+      const binding = makeBinding()
+      const thread = Object.assign(makeThread(), {
+        fetch: vi.fn().mockResolvedValue({name: `fro-bot: ${binding.repo}`}),
+        setName,
+      })
+      mockRunOpenCodeCoreV2.mockImplementation(async params => {
+        params.onSessionTitle?.('Fix the login bug')
+      })
+
+      // #when
+      await runMention(makeMessage(thread), binding, makeDeps())
+
+      // #then
+      await vi.waitFor(() => expect(setName).toHaveBeenCalledExactlyOnceWith('Fix the login bug'))
+    })
+
+    it('asks the engine for no title on a run without a thread', async () => {
+      // #given — a web-style request: no thread factory, no title callback
+      const {launchWork} = await import('./run.js')
+      setupHappyPath()
+      const request = {...makeInMemoryRequest(), surface: 'web' as const}
+
+      // #when
+      await awaitLaunchWorkRun(launchWork, request, makeDeps())
+
+      // #then
+      expect(mockRunOpenCodeCoreV2).toHaveBeenCalledOnce()
+      expect(mockRunOpenCodeCoreV2.mock.calls[0]?.[0].onSessionTitle).toBeUndefined()
+    })
+  })
+
   // ── Run-state lifecycle ─────────────────────────────────────────────────
 
   describe('authorized happy path — lifecycle', () => {

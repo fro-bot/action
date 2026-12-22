@@ -336,6 +336,56 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
     expect(stock.provider.requests()).toBeGreaterThanOrEqual(2)
   }, 120_000)
 
+  it('passes on the title the server generates, from its real session.renamed event', async () => {
+    // #given — the provider answers the toolless title request with `FINAL_TEXT`, and the session read carries no title,
+    // so only the event on the stream can deliver one
+    const reply = 'the reply to the request'
+    const stock = await startStockServer(() => [{text: reply}])
+    const untitled = await stock.client.createSession({directory: stock.repo})
+    if (!untitled.success) throw new Error('session create failed')
+    const before = await stock.client.getSession({sessionId: untitled.data.id})
+    let rootSessionId = ''
+    const client: typeof stock.client = {
+      ...stock.client,
+      createSession: async input => {
+        const created = await stock.client.createSession(input)
+        if (created.success) rootSessionId = created.data.id
+        return created
+      },
+      getSession: async input => {
+        const read = await stock.client.getSession(input)
+        return read.success ? {success: true, data: {...read.data, title: null}} : read
+      },
+    }
+    const sink = makeSink()
+    const onSessionTitle = vi.fn()
+
+    // #when
+    await runOpenCodeCoreV2({
+      client,
+      directory: stock.repo,
+      promptText: 'fix the login bug',
+      sink,
+      signal: AbortSignal.timeout(90_000),
+      logger: makeLogger(),
+      coordinator: makeCoordinator(),
+      onSessionTitle,
+      inactivityTimeoutMs: 60_000,
+      streamSilenceTimeoutMs: 45_000,
+    })
+
+    // #then
+    expect(sink.text()).toContain(reply)
+    expect(onSessionTitle).toHaveBeenCalledExactlyOnceWith(FINAL_TEXT)
+    // #and the session read the loop falls back to carries the same title
+    expect(await stock.client.getSession({sessionId: rootSessionId})).toMatchObject({
+      success: true,
+      data: {title: FINAL_TEXT},
+    })
+    // #and an unnamed session has no title to mistake for one
+    expect(before).toMatchObject({success: true, data: {title: null}})
+  }, 120_000)
+
   it('waits for a backgrounded shell, completes after its notice and the root turn it wakes, with its marker written', async () => {
     // #given — the model backgrounds a 3 s job that writes a marker, then ends its turn; the notice wakes it again
     let marker = ''

@@ -35,6 +35,7 @@ function makeChecker(options: Options = {}) {
       parentId: stored.parentID ?? null,
       directory: stored.location?.directory ?? null,
       outcome: null,
+      title: null,
     })
   })
   const listShells = vi.fn(async (_input: {readonly directory: string; readonly signal?: AbortSignal}) => {

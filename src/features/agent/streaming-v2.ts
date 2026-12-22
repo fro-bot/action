@@ -657,6 +657,7 @@ export async function processEventStreamV2(options: ProcessEventStreamV2Options)
       case 'permission_replied':
       case 'form_resolved':
       case 'session_moved':
+      case 'session_renamed':
       case 'shell_exited':
       case 'step_failed': {
         return true

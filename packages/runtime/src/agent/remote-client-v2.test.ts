@@ -273,7 +273,7 @@ describe('createRemoteOpenCodeV2Client', () => {
     // #then
     expect(result).toEqual({
       success: true,
-      data: {id: 'ses_1', parentId: 'ses_0', directory: '/d', outcome: 'interrupted'},
+      data: {id: 'ses_1', parentId: 'ses_0', directory: '/d', outcome: 'interrupted', title: null},
     })
   })
 
@@ -288,7 +288,24 @@ describe('createRemoteOpenCodeV2Client', () => {
     const result = await client.getSession({sessionId: 'ses_1'})
 
     // #then
-    expect(result).toEqual({success: true, data: {id: 'ses_1', parentId: null, directory: '/d', outcome: null}})
+    expect(result).toEqual({
+      success: true,
+      data: {id: 'ses_1', parentId: null, directory: '/d', outcome: null, title: null},
+    })
+  })
+
+  it('reads the title of a session', async () => {
+    // #given
+    const client = createRemoteOpenCodeV2Client({
+      baseUrl: 'http://w',
+      fetch: makeFetch(() => json(200, {data: {id: 'ses_1', title: 'Fix the login bug'}})).fetch,
+    })
+
+    // #when
+    const result = await client.getSession({sessionId: 'ses_1'})
+
+    // #then
+    expect(result).toMatchObject({success: true, data: {title: 'Fix the login bug'}})
   })
 
   it('sends permission replies keyed by request id with the decision', async () => {

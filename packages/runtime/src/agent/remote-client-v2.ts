@@ -52,6 +52,8 @@ export interface V2SessionSummary {
   readonly directory: string | null
   /** The persisted outcome of the last execution that ended, or `null` when none has. */
   readonly outcome: V2SessionOutcome | null
+  /** The session's title as stored: a generated one, a given one, the server's untitled placeholder, or `null`. */
+  readonly title: string | null
 }
 
 export interface V2ShellSummary {
@@ -534,6 +536,7 @@ export function createRemoteOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
         parentId: getStringProperty(info, 'parentID'),
         directory: getStringProperty(getObjectProperty(info, 'location'), 'directory'),
         outcome: readOutcome(info),
+        title: getStringProperty(info, 'title'),
       })
     },
 
