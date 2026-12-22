@@ -27,8 +27,18 @@ export interface PermissionRuleV2 {
   readonly effect: PermissionEffectV2
 }
 
-/** Permission action names of the Code Mode `opencode` tools that move a session or create a worktree. */
-export const FORBIDDEN_TOOL_ACTIONS_V2 = ['opencode_session_move', 'opencode_worktree_create'] as const
+/**
+ * Permission action names of the denied Code Mode `opencode` tools: the two that move a session or create a worktree, and
+ * `session.create` and `session.prompt` (on by default from OpenCode 2.6.6). Those two start or drive sessions the run
+ * does not own, which it neither waits for nor counts; `create` takes a directory with no `external_directory` check,
+ * and `prompt` reaches any session in the database, restored ones included.
+ */
+export const FORBIDDEN_TOOL_ACTIONS_V2 = [
+  'opencode_session_move',
+  'opencode_worktree_create',
+  'opencode_session_create',
+  'opencode_session_prompt',
+] as const
 
 /**
  * Permission action of the upstream `websearch` tool. The Action denies it; the gateway workspace does not.
