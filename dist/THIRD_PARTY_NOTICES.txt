@@ -4668,7 +4668,7 @@ Apache-2.0
    limitations under the License.
 
 
-@hono/node-server@2.1.11
+@hono/node-server@2.1.13
 MIT
 MIT License
 
