@@ -1,11 +1,14 @@
-import type {RemoteOpenCodeV2Client} from '@fro-bot/runtime'
-import {describe, expect, it, vi} from 'vitest'
+import type {ActionOpenCodeV2Client, RemoteOpenCodeV2Client} from '@fro-bot/runtime'
+import {createOwnershipLedger, shellLedgerKey} from '@fro-bot/runtime'
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createMockLogger} from '../../shared/test-helpers.js'
+import {createExecutionDeadline} from './execution-deadline.js'
 import {
   observeRootTerminal,
   pollForSessionCompletionObservationV2,
   waitForEventProcessorShutdown,
 } from './session-poll-v2.js'
+import {createShellGraceV2} from './shell-grace-v2.js'
 import {createActivityTrackerV2} from './streaming-v2.js'
 
 const ROOT = 'ses_root'
@@ -191,6 +194,172 @@ describe('observeRootTerminal', () => {
 
     // #when / #then
     expect(observeRootTerminal(tracker, createMockLogger())?.settlement.kind).toBe('failure-observed')
+  })
+})
+
+describe('the grace for a finished root that only background shells hold', () => {
+  const SHELL = 'sh_job'
+  const CHILD = 'ses_child'
+  const GRACE = 600_000
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function finishedRoot(cancel: () => Promise<unknown> = async () => ({success: true, data: undefined})) {
+    const tracker = createActivityTrackerV2()
+    tracker.firstMeaningfulEventReceived = true
+    tracker.rootTerminal = {kind: 'succeeded'}
+    const ledger = createOwnershipLedger()
+    ledger.adopt(shellLedgerKey(SHELL), 'background shell')
+    const cancelJob = vi.fn(cancel)
+    const api = {cancelJob} as unknown as ActionOpenCodeV2Client
+    const logger = createMockLogger()
+    const controller = new AbortController()
+    const run = async (deadlineMs?: number) =>
+      pollForSessionCompletionObservationV2({
+        client: api,
+        sessionId: ROOT,
+        signal: controller.signal,
+        logger,
+        tracker,
+        ownershipLedger: ledger,
+        shellGrace: createShellGraceV2({client: api, logger}),
+        ...(deadlineMs === undefined ? {} : {deadline: createExecutionDeadline(deadlineMs, logger)}),
+      })
+    return {tracker, ledger, cancelJob, logger, controller, run}
+  }
+
+  it('does not start while a subagent entry is outstanding, and starts when it settles', async () => {
+    // #given a shell and a child both unsettled
+    const {ledger, cancelJob, controller, run} = finishedRoot()
+    ledger.adopt(CHILD, 'child')
+    const poll = run()
+
+    // #when
+    await vi.advanceTimersByTimeAsync(2 * GRACE)
+
+    // #then
+    expect(cancelJob).not.toHaveBeenCalled()
+
+    // #when the child settles, the grace starts from here
+    ledger.settle(CHILD)
+    await vi.advanceTimersByTimeAsync(GRACE - 2_000)
+    expect(cancelJob).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(3_000)
+
+    // #then
+    expect(cancelJob).toHaveBeenCalledTimes(1)
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await poll
+  })
+
+  it.each([
+    ['a turn is owed', (tracker: ReturnType<typeof createActivityTrackerV2>) => (tracker.turnOwed = true)],
+    [
+      'a notice is queued',
+      (tracker: ReturnType<typeof createActivityTrackerV2>) => tracker.queuedNoticeInboxIds.add('msg_n'),
+    ],
+    [
+      'the root is running again',
+      (tracker: ReturnType<typeof createActivityTrackerV2>) => (tracker.rootTerminal = null),
+    ],
+  ])('does not run while %s, and restarts from zero afterwards', async (_name, disturb) => {
+    // #given most of a grace already spent
+    const {tracker, cancelJob, controller, run} = finishedRoot()
+    const poll = run()
+    await vi.advanceTimersByTimeAsync(GRACE - 60_000)
+
+    // #when the condition breaks for longer than the rest of it
+    disturb(tracker)
+    await vi.advanceTimersByTimeAsync(GRACE)
+    expect(cancelJob).not.toHaveBeenCalled()
+    tracker.turnOwed = false
+    tracker.queuedNoticeInboxIds.clear()
+    tracker.rootTerminal = {kind: 'succeeded'}
+    await vi.advanceTimersByTimeAsync(GRACE - 2_000)
+
+    // #then nothing of the earlier time counted
+    expect(cancelJob).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(cancelJob).toHaveBeenCalledTimes(1)
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await poll
+  })
+
+  it('restarts when a whole turn ran between two looks', async () => {
+    // #given
+    const {tracker, cancelJob, controller, run} = finishedRoot()
+    const poll = run()
+    await vi.advanceTimersByTimeAsync(GRACE - 60_000)
+
+    // #when the root moved and is succeeded again before the next tick
+    tracker.rootRevision += 2
+    await vi.advanceTimersByTimeAsync(120_000)
+
+    // #then
+    expect(cancelJob).not.toHaveBeenCalled()
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await poll
+  })
+
+  it('cancels nothing for a shell that finishes in time', async () => {
+    // #given
+    const {ledger, cancelJob, run} = finishedRoot()
+    const poll = run()
+    await vi.advanceTimersByTimeAsync(GRACE - 2_000)
+
+    // #when
+    ledger.settle(shellLedgerKey(SHELL))
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    // #then
+    expect((await poll).settlement.kind).toBe('completion-observed')
+    expect(cancelJob).not.toHaveBeenCalled()
+  })
+
+  it('leaves the execution deadline to win when it is closer', async () => {
+    // #given
+    const {cancelJob, run} = finishedRoot()
+    const poll = run(60_000)
+
+    // #when
+    await vi.advanceTimersByTimeAsync(61_000)
+
+    // #then
+    expect((await poll).settlement.kind).toBe('deadline')
+    expect(cancelJob).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['a network error', async () => ({success: false, error: {kind: 'network'}})],
+    ['a 404', async () => ({success: false, error: {kind: 'http', status: 404}})],
+    ['a 500', async () => ({success: false, error: {kind: 'http', status: 500}})],
+    [
+      'a thrown request',
+      async () => {
+        throw new Error('socket hang up')
+      },
+    ],
+  ])('completes on the root result after the notice wait when the cancel is %s', async (_name, cancel) => {
+    // #given
+    const {logger, cancelJob, run} = finishedRoot(cancel)
+    const poll = run()
+
+    // #when
+    await vi.advanceTimersByTimeAsync(GRACE + 35_000)
+
+    // #then
+    expect((await poll).settlement.kind).toBe('completion-observed')
+    expect(cancelJob).toHaveBeenCalledTimes(1)
+    expect(logger.warning).toHaveBeenCalledWith('Background shell cancel failed', expect.anything())
   })
 })
 

@@ -2,8 +2,9 @@ import type {ErrorInfo, OwnershipLedger, RemoteOpenCodeV2Client} from '@fro-bot/
 import type {Logger} from '../../shared/logger.js'
 import type {AttemptObservation, FailureObservation} from './attempt-outcome.js'
 import type {ExecutionDeadline} from './execution-deadline.js'
+import type {ShellGraceV2} from './shell-grace-v2.js'
 import type {ActivityTrackerV2} from './streaming-v2.js'
-import {createAgentError} from '@fro-bot/runtime'
+import {createAgentError, isShellLedgerKey, shellIdFromLedgerKey, shellLedgerKey} from '@fro-bot/runtime'
 import {toErrorMessage} from '../../shared/errors.js'
 import {getObservedFailureV2} from './streaming-v2.js'
 
@@ -70,9 +71,7 @@ export function observeRootTerminal(
         failures: [...snapshotFailuresV2(tracker), interruptedFailure(terminal.reason)],
       }
     case 'succeeded': {
-      // A completion notice queued for the root owes it a second turn (probe P2). Only a stream that lost events may
-      // be missing the delivery that clears it; the directory drain after the attempt is the net for that case.
-      if ((tracker.queuedNoticeInboxIds.size > 0 || tracker.turnOwed) && !tracker.streamBlind) {
+      if (isNoticeTurnOwed(tracker)) {
         logger.debug('Root turn succeeded but a notice-triggered turn is owed; deferring completion', {
           queued: tracker.queuedNoticeInboxIds.size,
           turnOwed: tracker.turnOwed,
@@ -90,6 +89,38 @@ export function observeRootTerminal(
   }
 }
 
+/**
+ * A completion notice queued for the root owes it a second turn (probe P2). Only a stream that lost events may be
+ * missing the delivery that clears it; the directory drain after the attempt is the net for that case.
+ */
+function isNoticeTurnOwed(tracker: ActivityTrackerV2): boolean {
+  return (tracker.queuedNoticeInboxIds.size > 0 || tracker.turnOwed) && !tracker.streamBlind
+}
+
+/**
+ * The grace step of one poll tick. A cancelled shell whose notice never came is settled here; then the clock runs while
+ * the root has succeeded, owes no turn, and only shells are unsettled.
+ */
+async function boundShellWait(options: PollOptionsV2): Promise<void> {
+  const {tracker, ownershipLedger: ledger, shellGrace, signal, logger} = options
+  if (ledger === undefined || shellGrace === undefined) return
+  const open = ledger.snapshot().filter(entry => entry.state !== 'settled')
+  const shellIds = open.flatMap(entry =>
+    isShellLedgerKey(entry.sessionId) ? [shellIdFromLedgerKey(entry.sessionId)] : [],
+  )
+  const overdue = shellIds.filter(shellGrace.isNoticeOverdue)
+  if (overdue.length > 0) {
+    for (const shellId of overdue) ledger.settle(shellLedgerKey(shellId))
+    logger.warning('No notice for a cancelled background shell; no longer waiting for it', {shellIds: overdue})
+  }
+  const onlyShells =
+    tracker.rootTerminal?.kind === 'succeeded' &&
+    !isNoticeTurnOwed(tracker) &&
+    shellIds.length > 0 &&
+    shellIds.length === open.length
+  await shellGrace.look(onlyShells ? shellIds : null, signal, tracker.rootRevision)
+}
+
 export interface PollOptionsV2 {
   readonly client: RemoteOpenCodeV2Client
   readonly sessionId: string
@@ -98,6 +129,8 @@ export interface PollOptionsV2 {
   readonly tracker: ActivityTrackerV2
   readonly deadline?: ExecutionDeadline
   readonly ownershipLedger?: OwnershipLedger
+  /** Bounds a wait that only background shells hold. Absent, such a wait has no bound of its own. */
+  readonly shellGrace?: ShellGraceV2
   readonly pollIntervalMs?: number
   readonly restEveryTicks?: number
   readonly initialActivityTimeoutMs?: number
@@ -134,6 +167,7 @@ export async function pollForSessionCompletionObservationV2(options: PollOptions
       return decided
     }
     if (deadline?.isExpired() === true) return terminalObservationOnAbort(options)
+    await boundShellWait(options)
 
     try {
       if (deadline === undefined) await waitForAbortableDelay(intervalMs, signal)

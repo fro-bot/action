@@ -150,6 +150,15 @@ function later(ms: number, action: () => void): void {
   setTimeout(action, ms)
 }
 
+function withCancel(server: ReturnType<typeof createServer>, lands: boolean) {
+  const cancelJob = vi.fn(async ({jobId}: {jobId: string}) => {
+    if (lands) server.state.shells.delete(jobId)
+    return ok(undefined)
+  })
+  Object.assign(server.client, {cancelJob})
+  return cancelJob
+}
+
 describe('drainUntilQuietV2', () => {
   it('is quiet at once when nothing was started, but still reads the directory through the whole window', async () => {
     // #given
@@ -241,6 +250,93 @@ describe('drainUntilQuietV2', () => {
     expect(outcome).toEqual({kind: 'quiet'})
     expect(Date.now()).toBeGreaterThanOrEqual(finishedAt)
     expect(ledger.isDrainComplete()).toBe(true)
+  })
+
+  describe('background shells that are all the drain waits for', () => {
+    const shellGrace = {graceMs: 60, noticeMs: 60}
+
+    it.each([
+      ['tracked', true],
+      ['not in the ledger', false],
+    ])('cancels a shell that is %s after the grace, then settles quiet', async (_name, tracked) => {
+      // #given a shell that never ends
+      const server = createServer()
+      const ledger = createOwnershipLedger()
+      if (tracked) ledger.adopt(shellLedgerKey(SHELL), 'background shell')
+      server.state.shells.set(SHELL, {owner: ROOT})
+      const cancelJob = withCancel(server, true)
+
+      // #when
+      const outcome = await drainUntilQuietV2(context(server, {ledger}), {
+        deadlineMs: 5_000,
+        pollIntervalMs: 5,
+        shellGrace,
+      })
+
+      // #then
+      expect(outcome).toEqual({kind: 'quiet'})
+      expect(cancelJob).toHaveBeenCalledTimes(1)
+      expect(ledger.isDrainComplete()).toBe(true)
+    })
+
+    it('gives up to the stop path when the cancelled shell keeps running', async () => {
+      // #given a cancel that changes nothing, and no Action deadline
+      const server = createServer()
+      const ledger = createOwnershipLedger()
+      ledger.adopt(shellLedgerKey(SHELL), 'background shell')
+      server.state.shells.set(SHELL, {owner: ROOT})
+      const cancelJob = withCancel(server, false)
+
+      // #when
+      const outcome = await drainUntilQuietV2(context(server, {ledger}), {
+        deadlineMs: Number.POSITIVE_INFINITY,
+        pollIntervalMs: 5,
+        shellGrace,
+      })
+
+      // #then
+      expect(outcome).toEqual({kind: 'expired'})
+      expect(cancelJob).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      ['a session is active', (server: ReturnType<typeof createServer>) => server.state.active.add(ROOT)],
+      ['an inbox is queued', (server: ReturnType<typeof createServer>) => server.state.inbox.set(ROOT, 1)],
+    ])('cancels nothing while %s', async (_name, busy) => {
+      // #given
+      const server = createServer()
+      server.state.shells.set(SHELL, {owner: ROOT})
+      busy(server)
+      const cancelJob = withCancel(server, true)
+
+      // #when
+      const outcome = await drainUntilQuietV2(context(server), {deadlineMs: 250, pollIntervalMs: 5, shellGrace})
+
+      // #then
+      expect(outcome).toEqual({kind: 'expired'})
+      expect(cancelJob).not.toHaveBeenCalled()
+    })
+
+    it('cancels nothing while the ledger still holds a child', async () => {
+      // #given a child the server shows neither active nor as a child of the root
+      const server = createServer()
+      const ledger = createOwnershipLedger()
+      ledger.adopt(CHILD, 'child')
+      ledger.adopt(shellLedgerKey(SHELL), 'background shell')
+      server.state.shells.set(SHELL, {owner: CHILD})
+      const cancelJob = withCancel(server, true)
+
+      // #when
+      const outcome = await drainUntilQuietV2(context(server, {ledger}), {
+        deadlineMs: 250,
+        pollIntervalMs: 5,
+        shellGrace,
+      })
+
+      // #then
+      expect(outcome).toEqual({kind: 'expired'})
+      expect(cancelJob).not.toHaveBeenCalled()
+    })
   })
 
   it('waits for a queued notice that has not started its turn yet', async () => {

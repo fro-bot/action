@@ -96,6 +96,34 @@ describe('runPromptAttemptV2', () => {
     return {server, ledger, outcome, live: outcome.liveObservation}
   }
 
+  /** A root that succeeded with one shell still listed. Cancelling its job makes the server forget the shell. */
+  function finishedRootWithShell() {
+    const ledger = createOwnershipLedger()
+    ledger.adopt(shellLedgerKey(SHELL_ID), 'background shell')
+    const server = createFakeServer({
+      onPrompt: (_, pipe) => {
+        pipe.push(STARTED)
+        pipe.push(SUCCEEDED)
+      },
+    })
+    let cancelled = false
+    vi.mocked(server.client.listShells).mockImplementation(
+      async () => ({success: true, data: cancelled ? [] : [{id: SHELL_ID, status: 'running'}]}) as never,
+    )
+    const cancelJob = vi.fn(async () => {
+      cancelled = true
+      return {success: true as const, data: undefined}
+    })
+    Object.assign(server.client, {cancelJob})
+    let done = false
+    const result = attempt(server, {ownershipLedger: ledger, directory: '/d', reconcileIntervalMs: 1_000})
+    // eslint-disable-next-line no-void
+    void result.then(() => {
+      done = true
+    })
+    return {ledger, server, cancelJob, result, isDone: () => done}
+  }
+
   it('does not complete on a wait that answered before the prompt was admitted; it asks again', async () => {
     // #given the wait route answers at once, and the turn only starts and ends 1s after the prompt
     const server = createFakeServer({
@@ -490,6 +518,76 @@ describe('runPromptAttemptV2', () => {
       ledger.settle(shellLedgerKey(SHELL_ID))
       await advance(2_000)
       await result
+    })
+  })
+
+  describe('a background shell that outlives the grace', () => {
+    const TEN_MINUTES = 600_000
+    const notice = frame('session.inbox.enqueued', {...SHELL_NOTICE_ENQUEUED_FRAME.data, sessionID: ROOT_SESSION_ID})
+
+    it('is cancelled after ten minutes, and the run completes on the turn its notice starts', async () => {
+      // #given
+      const {server, cancelJob, result, isDone} = finishedRootWithShell()
+
+      // #when the grace is not over yet
+      await advance(TEN_MINUTES - 2_000, 1_000)
+
+      // #then
+      expect(cancelJob).not.toHaveBeenCalled()
+
+      // #when it is
+      await advance(4_000, 500)
+
+      // #then one cancel by job id, and the log names the shell
+      expect(cancelJob).toHaveBeenCalledTimes(1)
+      expect(cancelJob).toHaveBeenCalledWith(expect.objectContaining({jobId: SHELL_ID}))
+      expect(logger.warning).toHaveBeenCalledWith(
+        expect.stringContaining('Cancelling background shells'),
+        expect.objectContaining({shellIds: [SHELL_ID]}),
+      )
+
+      // #when the reconcile pass finds the shell gone (404) before the notice reaches the stream
+      await advance(10_000, 500)
+
+      // #then it does not settle the entry, so the old result is not taken
+      expect(isDone()).toBe(false)
+
+      // #when the notice wakes the root and that turn ends
+      const pipe = server.pipes[0]
+      pipe?.push(notice)
+      pipe?.push(frame('session.inbox.delivered', {sessionID: ROOT_SESSION_ID, inboxID: SHELL_INBOX_ID}))
+      pipe?.push(STARTED)
+      await advance(60_000, 1_000)
+      expect(isDone()).toBe(false)
+      pipe?.push(SUCCEEDED)
+      await advance(2_000)
+
+      // #then
+      expect(await result).toMatchObject({success: true, settlement: {kind: 'completion-observed'}})
+      expect(cancelJob).toHaveBeenCalledTimes(1)
+    })
+
+    it('completes on the root result when no notice for the cancelled shell arrives', async () => {
+      // #given
+      const {ledger, result, isDone} = finishedRootWithShell()
+      await advance(TEN_MINUTES + 2_000, 1_000)
+
+      // #when the notice wait is not over yet
+      await advance(25_000, 500)
+
+      // #then
+      expect(isDone()).toBe(false)
+
+      // #when it is
+      await advance(10_000, 500)
+
+      // #then
+      expect(await result).toMatchObject({success: true, settlement: {kind: 'completion-observed'}})
+      expect(ledger.isDrainComplete()).toBe(true)
+      expect(logger.warning).toHaveBeenCalledWith(
+        expect.stringContaining('No notice for a cancelled background shell'),
+        expect.objectContaining({shellIds: [SHELL_ID]}),
+      )
     })
   })
 
