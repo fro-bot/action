@@ -25,7 +25,6 @@ export {
   spawnConfigFromMergedConfig,
   verifyCredentialGate,
 } from './credential-gate-v2.js'
-
 export type {
   CredentialError,
   CredentialErrorKind,
@@ -47,6 +46,7 @@ export {
   observeDirectoryV2,
   ownedSessionIdsOf,
 } from './directory-quiescence-v2.js'
+
 export type {
   AwaitDirectoryStabilityOptions,
   AwaitDirectoryStabilityResult,
@@ -60,7 +60,6 @@ export type {
   InboxScope,
   ObserveDirectoryOptions,
 } from './directory-quiescence-v2.js'
-
 export {
   BLOCKING_SET_ID_CAP,
   createDrainProgress,
@@ -77,6 +76,7 @@ export type {
   DrainProgress,
   DrainProgressOptions,
 } from './drain-progress-v2.js'
+
 export {ensureOpenCodeAvailable} from './ensure-opencode.js'
 export {
   createAgentError,
@@ -226,6 +226,8 @@ export {
 } from './prompt-thread.js'
 export {buildAgentPrompt, buildTaskSection, getTriggerDirective} from './prompt.js'
 export type {TriggerDirective} from './prompt.js'
+export {withProviderKeyFiles, writeProviderKeyFilesV2} from './provider-key-files-v2.js'
+export type {ProviderKeyEntryV2, ProviderKeyFilesError, ProviderKeyFilesV2} from './provider-key-files-v2.js'
 export {materializeReferenceFiles} from './reference-files.js'
 export {createActionOpenCodeV2Client} from './remote-client-action-v2.js'
 export type {ActionOpenCodeV2Client} from './remote-client-action-v2.js'

@@ -17,7 +17,6 @@ export type {Logger} from '../shared/logger.js'
 export {resolveSystematicSkillsDirsV2} from './bundled-skills-dir.js'
 
 export {
-  boundedCredentialRequest,
   credentialFailure,
   modelProviderId,
   spawnConfigFromConfig,
@@ -47,6 +46,10 @@ export {verifyPermissionRules} from './permission-gate-v2.js'
 export type {AgentListSource, PermissionGateError, PermissionGateExpectations} from './permission-gate-v2.js'
 
 export type {BuiltConfigV2} from './permission-rules-v2.js'
+
+export {withProviderKeyFiles, writeProviderKeyFilesV2} from './provider-key-files-v2.js'
+
+export type {ProviderKeyEntryV2} from './provider-key-files-v2.js'
 
 export {DEFAULT_OPENCODE_V2_TIMEOUTS, startOpenCodeV2Server} from './server-v2.js'
 

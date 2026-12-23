@@ -858,10 +858,11 @@ jobs:
         run: |
           set -euo pipefail
           # fro-bot/agent#1992: V2 imports auth.json only through a migration that a fresh per-spawn database
-          # skips, so every V2 model call went out with no key. The supervisor now provisions the root-only
-          # credential blob into each spawn over loopback. This step proves it through the real entrypoint:
-          # a no-network fake Anthropic-compatible provider runs INSIDE the container (loopback only) and answers
-          # 401 unless the request carries the provisioned dummy key in x-api-key, the header the provider API expects.
+          # skips, so every V2 model call went out with no key. The supervisor writes each key of the root-only
+          # credential blob to a private file that the spawn config references. This step proves it through the real
+          # entrypoint, where the file is handed to the agent uid: a no-network fake Anthropic-compatible provider runs
+          # INSIDE the container (loopback only) and answers 401 unless the request carries the provisioned dummy key in
+          # x-api-key, the header the provider API expects.
           smoke_key='sk-ci-v2-smoke-dummy-not-real'
           fake_port=9701
           # The trap goes in before anything it cleans up exists, so a failed mktemp or `docker run` still removes the
@@ -926,7 +927,7 @@ jobs:
             -H 'Authorization: Bearer dummy-smoke-token' -H "${dir_header}" -H 'content-type: application/json' \
             -d '{"text":"ping"}' "http://127.0.0.1:9200/api/session/${session_id}/prompt" >/dev/null
 
-          # The stored key is readable through /api/credential on the loopback server, so the bearer proxy forwards only
+          # The loopback server returns key values through /api/provider, so the bearer proxy forwards only
           # the gateway's own routes (an allowlist) and answers 404 for anything else, in every spelling: case,
           # percent-encoding, absolute-form, and `;` plus dot segments (the server's router truncates a path at `;`).
           for target in /api/credential /api/CREDENTIAL /api/%63redential /api/credential/cred_x \
@@ -969,7 +970,7 @@ jobs:
             echo "REGRESSION: the provider key leaked into the workspace logs"
             exit 1
           fi
-          echo "OK: V2 provisioned the credential into the fresh database; the model request carried it in x-api-key"
+          echo "OK: V2 supplied the credential as a key file; the model request carried it in x-api-key"
       - name: Smoke-test OpenCode V2 credential gate (model configured, no credential, never ready)
         run: |
           set -euo pipefail
@@ -1041,7 +1042,7 @@ jobs:
           set -e
           # NOTE: This proves the entrypoint VALIDATES the credential file and writes no copy under the agent
           # home — NOT that the credential authenticates or that a model-backed turn completes. The supervisor
-          # provisions the key into each spawn; the provider credential step above proves it reaches a model request.
+          # writes the key file of each spawn; the provider credential step above proves it reaches a model request.
           printf '{"anthropic":{"type":"api","key":"sk-dummy-not-real"}}' > /tmp/auth.json
           cid="$(docker run -d \
             -e WORKSPACE_OPENCODE_TOKEN=dummy-smoke-token \

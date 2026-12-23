@@ -19,9 +19,9 @@
  *   exemption.
  * - The teardown classifier knows the one allowlisted stop route (session interrupt).
  * - Only the routes the gateway's clients call are forwarded (`V2_GATEWAY_ROUTES`, an allowlist; fro-bot/agent#1992).
- *   The supervisor stores provider keys through `/api/credential`, straight to loopback and not through this proxy,
- *   and `credential.list` returns every stored value in the clear, so a bearer holder must not be able to reach it by
- *   any spelling. A denylist lost that race twice (absolute-form `http://host/api/credential`, and
+ *   The server returns key values in the clear (`/api/provider` answers with each provider's settings, and
+ *   `/api/credential` with every stored credential), so a bearer holder must not be able to reach those by any
+ *   spelling. A denylist lost that race twice (absolute-form `http://host/api/credential`, and
  *   `/api/credential;x/../info`, which the server's router truncates at `;`), so the target is checked to be
  *   canonical origin-form and then matched against the allowlist by exact segments, with no decoding.
  *
