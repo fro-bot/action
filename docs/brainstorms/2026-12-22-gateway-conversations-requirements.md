@@ -57,6 +57,12 @@ The original gateway requirements promised one session per thread. Later plans d
   - **Outcome:** One run answers both messages.
   - **Escape:** If the run finishes first, the message starts the next turn. If the run is cancelled or interrupted first, R7 applies.
   - **Covered by:** R5, R6, R7
+- F4. Turn an existing thread into a session
+  - **Trigger:** A1 mentions the bot in a thread that has no session, under a bound channel.
+  - **Actors:** A1, A3
+  - **Steps:** The bot reads the thread's earlier messages, creates the session with them as context, and replies in the thread.
+  - **Outcome:** Later mentions in the thread resume that session. The thread keeps its name.
+  - **Covered by:** R4, R15
 
 ---
 
@@ -64,10 +70,10 @@ The original gateway requirements promised one session per thread. Later plans d
 
 **Follow-ups**
 
-- R1. A thread and a session are one and the same. A mention in a bound channel creates a new session and its thread. A mention in the thread resumes that session and never creates another.
+- R1. A thread and a session are one and the same. A mention in a bound channel creates a new session and its thread. A mention in a thread resumes its session and never creates a second one.
 - R2. In a thread, only a message with a typed mention of the bot is a follow-up. A Discord reply that only pings the bot is ignored, like every other message.
 - R3. Anyone allowed to start a run may continue a thread. Permission and the channel's repository binding are checked on every mention.
-- R4. Only a mention in the channel creates a session. A mention in a thread under a bound channel that has no session starts nothing: the bot says so and asks for a mention in the channel. This covers threads the bot did not start, threads from before this feature, sessions removed by retention, and channels now bound to a different repository.
+- R4. A mention in a thread under a bound channel that has no session turns that thread into a session, with the thread's earlier messages included as context. This covers threads the bot did not start, threads from before this feature, sessions removed by retention, and channels now bound to a different repository.
 - R5. A mention in a thread whose run is active goes to that running session, and the bot acknowledges it. If the run finishes before the agent reads it, it starts the next turn.
 - R6. If the running session is waiting on a question or an approval, the mention skips the question or refuses the approval. The agent then reads the mention. A mention never counts as an approval.
 - R7. A mention that has not been read when its run is cancelled or interrupted is not run later. The same applies to a mention still waiting for its turn when the gateway restarts. The bot says in the thread that the message was not run.
@@ -84,7 +90,7 @@ The original gateway requirements promised one session per thread. Later plans d
 
 **Web**
 
-- R23. The web follows the same model: it shows a channel's sessions, starts new ones and resumes existing ones. The gateway provides what the web needs; the pages themselves are work in `fro-bot/dashboard`.
+- R23. The web follows the same model. It shows a channel's sessions, starts new ones and resumes existing ones. A session started on the web opens a thread in the bound channel, and turns sent from the web appear there. The gateway provides what the web needs; the pages themselves are work in `fro-bot/dashboard`.
 
 **Thread names**
 
@@ -109,7 +115,7 @@ The original gateway requirements promised one session per thread. Later plans d
 
 - AE1. **Covers R1, R2.** Given a thread with a finished run, when a requester writes "@fro-bot now add tests", the reply uses the earlier turns. When someone replies "nice" to the bot without typing a mention, nothing happens.
 - AE2. **Covers R3.** Given a thread started by one requester, when another requester mentions the bot, the session continues. When a bystander mentions it, the bot refuses, as it does in the channel today.
-- AE3. **Covers R4.** Given a thread whose session was removed by retention, when a requester mentions the bot, it says the conversation is gone and asks for a mention in the channel. No session is created.
+- AE3. **Covers R4.** Given a thread where people discussed a bug without the bot, when a requester writes "@fro-bot fix this", the thread becomes a session and the answer uses the earlier messages. The next mention resumes that session.
 - AE4. **Covers R5.** Given a run in progress, when a requester writes "@fro-bot use the other approach", the bot acknowledges the message and the running agent receives it. No second run starts.
 - AE5. **Covers R5.** Given a run that is finishing, when a mention arrives too late to be read, the bot answers it in a new turn in the same session.
 - AE6. **Covers R6.** Given a run waiting for approval to run a command, when a requester writes "@fro-bot don't, use the script instead", the command is refused and the agent reads the message.
@@ -135,7 +141,7 @@ The original gateway requirements promised one session per thread. Later plans d
 
 - Recalling what happened in Action runs, or in another bound channel.
 - Giving the agent GitHub access. This is the next piece.
-- Reading attachments, or messages above the mention.
+- Reading attachments, or channel messages above a mention that starts a new thread.
 - Showing usage or cost in replies.
 - Choosing a model or agent per request.
 - Running two threads of the same repository at the same time.
@@ -145,7 +151,7 @@ The original gateway requirements promised one session per thread. Later plans d
 
 ## Key Decisions
 
-- **Mentions only, although the original requirements said follow-ups need none.** People can talk in a thread without starting runs, and the bot needs no extra Discord permission to read messages.
+- **Mentions only, although the original requirements said follow-ups need none.** People can talk in a thread without starting runs. Only R4 needs to read messages that don't mention the bot, which takes Discord's Message Content permission. Without it, the bot still starts the session and says which messages it could not read.
 - **S3 as the lasting copy, as in the Action.** A Docker volume alone would be simpler, but sessions would be lost with the server.
 - **Pass a mention to the running session instead of queueing it.** Correcting the agent while it works is worth more than strict turn order. Kimaki, a personal OpenCode bot for Discord, stops the current step at once instead. On a shared server that would let one person's mention kill another's build, and cancel already exists for a hard stop.
 - **One shared checkout with guidance, not a working copy managed per thread.** Managed copies would add disk use, cleanup and update handling. The agent can make its own copy.
