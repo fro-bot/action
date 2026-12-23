@@ -37,7 +37,10 @@ import {classifySubagentNoticeItem} from './subagent-notice.js'
  *
  * Events that need no consumer are ignored (mapped to `null`): `session.text.started`, `session.tool.input.delta` and
  * `.ended` (superseded by `session.tool.called`, which carries the parsed input), `session.step.started/streamed/ended`,
- * usage, rename, inbox delivered/cancelled, compaction, and the project, VCS, plugin and agent update families.
+ * usage, inbox cancelled, compaction, and the project, VCS, plugin and agent update families.
+ *
+ * `session.renamed` is a new title for one session, the server's generated one among them. It is per session, so a
+ * subagent's arrives too: the consumer picks the session it cares about.
  *
  * Background `shell` jobs are not sessions and ride two streams: `shell.created` / `shell.exited` (ephemeral, keyed by
  * shell id, owner in `info.metadata.sessionID`) and the owner's completion notice (`shell-notice.ts`).
@@ -172,6 +175,11 @@ export type V2DomainEvent =
       /** The answer of a replied form, keyed by field key. `null` for a cancelled form or an unreadable answer. */
       readonly answer: Readonly<Record<string, unknown>> | null
     }
+  /**
+   * The session `sessionId` was created under `parentSessionId` by a Code Mode script (`agent()` or `agent.start()`).
+   * Such a child has no `subagent` tool call to name it. A `subagent` child is not mapped: its dispatch adopts it.
+   */
+  | {readonly kind: 'script_child_created'; readonly sessionId: string; readonly parentSessionId: string}
   | {readonly kind: 'execution_started'; readonly sessionId: string}
   | {readonly kind: 'execution_succeeded'; readonly sessionId: string}
   | {readonly kind: 'execution_failed'; readonly sessionId: string; readonly error: V2ErrorInfo}
@@ -186,6 +194,8 @@ export type V2DomainEvent =
     }
   /** A session changed location. Informational on its own; `mapV2EventStream` upgrades an owned move to `fatal`. */
   | {readonly kind: 'session_moved'; readonly sessionId: string; readonly directory: string | null}
+  /** A session got a new title (`session.renamed`). */
+  | {readonly kind: 'session_renamed'; readonly sessionId: string; readonly title: string}
   /**
    * The parent session `sessionId` received a completion notice for a child. Read from event `metadata`, never text.
    * `inboxId` is the inbox item that carries it, when the notice arrived as an enqueued item: the item is queued, not
@@ -489,6 +499,15 @@ function mapFormResolved(type: string, data: unknown): V2DomainEvent {
   }
 }
 
+/** The marker must name the new session: a child copies its parent's metadata (`core/src/codemode/agents.ts`). */
+function mapSessionCreated(data: unknown): V2DomainEvent | null {
+  const sessionId = getStringProperty(data, 'sessionID')
+  const parentSessionId = getStringProperty(data, 'parentID')
+  const marker = getObjectProperty(getObjectProperty(data, 'metadata'), 'codemodeAgent')
+  if (sessionId === null || parentSessionId === null || getStringProperty(marker, 'childID') !== sessionId) return null
+  return {kind: 'script_child_created', sessionId, parentSessionId}
+}
+
 function mapExecution(type: string, data: unknown): V2DomainEvent {
   const sessionId = getStringProperty(data, 'sessionID')
   if (sessionId === null) return malformed(type, data, 'missing sessionID')
@@ -660,6 +679,9 @@ export function mapV2Event(frame: unknown): V2DomainEvent | null {
     case 'form.cancelled':
       return mapFormResolved(type, data)
 
+    case 'session.created':
+      return mapSessionCreated(data)
+
     case 'session.execution.started':
     case 'session.execution.succeeded':
     case 'session.execution.failed':
@@ -679,6 +701,14 @@ export function mapV2Event(frame: unknown): V2DomainEvent | null {
             sessionId,
             directory: getStringProperty(getObjectProperty(data, 'location'), 'directory'),
           }
+    }
+
+    case 'session.renamed': {
+      const sessionId = getStringProperty(data, 'sessionID')
+      const title = getStringProperty(data, 'title')
+      return sessionId === null || title === null
+        ? malformed(type, data, 'missing sessionID or title')
+        : {kind: 'session_renamed', sessionId, title}
     }
 
     case 'shell.created':

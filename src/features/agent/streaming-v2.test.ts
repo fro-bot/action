@@ -13,6 +13,8 @@ import {
   QUESTION_FORM_CREATED_FRAME,
   QUESTION_FORM_ID,
   REASONING_FRAMES,
+  SCRIPT_CHILD_CREATED_FRAME,
+  SCRIPT_CHILD_SESSION_ID,
   SERVER_CONNECTED_FRAME,
   SESSION_MOVED_FRAME,
   SHELL_COMMAND,
@@ -544,6 +546,70 @@ describe('processEventStreamV2', () => {
       // #then both shells were adopted; one call's end did not delete the other's name
       expect(ledger.isTracked(shellLedgerKey('sh_root'))).toBe(true)
       expect(ledger.isTracked(shellLedgerKey('sh_child'))).toBe(true)
+    })
+  })
+
+  describe('ownership of a child a Code Mode script made', () => {
+    const child = SCRIPT_CHILD_SESSION_ID
+    const created = {
+      ...SCRIPT_CHILD_CREATED_FRAME,
+      data: {...(SCRIPT_CHILD_CREATED_FRAME.data as Record<string, unknown>), parentID: PARENT_SESSION_ID},
+    }
+    const childShellCreated = {
+      ...SHELL_CREATED_FRAME,
+      data: {info: {...SHELL_CREATED_FRAME.data.info, metadata: {sessionID: child}}},
+    }
+    const childPullRequest = [
+      frame('session.tool.input.started', {sessionID: child, id: 'call_pr', name: 'shell'}),
+      frame('session.tool.called', {sessionID: child, id: 'call_pr', input: {command: 'gh pr create --fill'}}),
+      frame('session.tool.success', {
+        sessionID: child,
+        id: 'call_pr',
+        content: [{type: 'text', text: 'https://github.com/o/r/pull/7'}],
+        metadata: {status: 'completed'},
+      }),
+    ]
+
+    async function after(items: readonly unknown[]) {
+      const ledger = createOwnershipLedger()
+      const open = openRun(items, {ownershipLedger: ledger}, PARENT_SESSION_ID)
+      await open.settled
+      open.controller.abort()
+      const result = await open.result
+      return {result, state: Object.fromEntries(ledger.snapshot().map(entry => [entry.sessionId, entry.state]))}
+    }
+
+    it('tracks the child as settled and records what its shell made as the run artifacts', async () => {
+      // #given a child of the root, created by a script, that opens a pull request
+      const {result, state} = await after([created, ...childPullRequest])
+
+      // #then the run does not wait for it, and its pull request is the run's
+      expect(state).toEqual({[child]: 'settled'})
+      expect(result.prsCreated).toEqual(['https://github.com/o/r/pull/7'])
+    })
+
+    it('replays what the child emitted before its creation was seen', async () => {
+      const {state} = await after([childShellCreated, created])
+
+      expect(state).toEqual({[child]: 'settled', [`shell:${SHELL_ID}`]: 'outstanding'})
+    })
+
+    it('stays settled when the child is interrupted', async () => {
+      const {state} = await after([created, frame('session.execution.interrupted', {sessionID: child, reason: 'user'})])
+
+      expect(state).toEqual({[child]: 'settled'})
+    })
+
+    it('ignores a child whose parent the run does not own', async () => {
+      // #given the same creation under a stranger
+      const {result, state} = await after([
+        {...created, data: {...created.data, parentID: SHELL_SESSION_ID}},
+        ...childPullRequest,
+      ])
+
+      // #then
+      expect(state).toEqual({})
+      expect(result.prsCreated).toEqual([])
     })
   })
 

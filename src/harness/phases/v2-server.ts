@@ -167,8 +167,8 @@ export interface StartActionOpenCodeV2Options {
    * What the plugin is told about tracing: off, or on with the running relay's port and the run's identity, as a host or as a
    * source read at each use. Required, with no default, so a caller cannot start the server without deciding. The Action's own
    * host only: this surface is never the workspace. A source is read once while the start is prepared, only to know whether a
-   * traced config could be needed, and then once per spawn, after the runtime's port allocation and immediately before the
-   * child exists: that reading is the decision, and both the launcher document and the plugin list come from it. A relay that
+   * traced config could be needed, and then once per spawn, with no await between that reading and the child existing:
+   * that reading is the decision, and both the launcher document and the plugin list come from it. A relay that
    * died in between is never named to the plugin, and the child then gets exactly what a run that never traced gets.
    */
   readonly tracing: ActionTracingSource
@@ -662,10 +662,10 @@ export async function startActionOpenCodeV2(
 
   // --- 5. Spawn (plugin gate inside) -------------------------------------------------------------------------
   //
-  // With a sandbox the spawn goes through `sandbox.launch`, which records the attempt before port allocation begins and is
+  // With a sandbox the spawn goes through `sandbox.launch`, which records the attempt before any other event can run and is
   // refused once the teardown has begun. `release` waits for the attempt to settle (and aborts it) before it verifies the
   // sandbox uid is empty, so a signal can no longer slip between this check and the privileged launch.
-  // The one tracing decision of a spawn. The runtime start calls it after its port allocation, right before the child exists:
+  // The one tracing decision of a spawn. The runtime start calls it with no await before the child exists:
   // the relay is read here and nowhere else, and everything that depends on the answer comes from it: the launcher document
   // (the host) and the plugin list and operator-entry dedupe (the traced config). An answer of off, or any failure to decide,
   // gives the exact off document and the exact config of a run that never traced (the start's own config, which the decision

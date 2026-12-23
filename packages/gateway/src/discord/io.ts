@@ -74,6 +74,12 @@ export interface ReplyCapable {
  */
 export type SendOrReplyTarget = SendCapable | ReplyCapable
 
+/** A thread that can be re-read and renamed. discord.js `fetch()` goes to the API, not the cache. */
+export interface RenameCapable {
+  readonly fetch: () => Promise<{readonly name: string}>
+  readonly setName: (name: string) => Promise<unknown>
+}
+
 /**
  * Options accepted by `sendMessage`. No `allowedMentions` — it is always injected.
  *
@@ -256,6 +262,29 @@ export async function editMessage(
       },
       'io: editMessage failed',
     )
+    return err(error instanceof Error ? error : new Error(sanitized))
+  }
+}
+
+/**
+ * Rename a thread from `from` to `to`, only if its current name is still `from`.
+ *
+ * Returns `ok(true)` when renamed, `ok(false)` when the name had changed, `err(Error)` on failure.
+ * Never throws. Thread names cannot ping, so there is no mention guard to apply.
+ */
+export async function renameThread(
+  thread: RenameCapable,
+  rename: {readonly from: string; readonly to: string},
+  logger: GatewayLogger,
+): Promise<Result<boolean, Error>> {
+  try {
+    const current = await thread.fetch()
+    if (current.name !== rename.from) return ok(false)
+    await thread.setName(rename.to)
+    return ok(true)
+  } catch (error: unknown) {
+    const sanitized = toErrorMessage(error)
+    logger.warn({op: 'renameThread', err: sanitized}, 'io: renameThread failed')
     return err(error instanceof Error ? error : new Error(sanitized))
   }
 }

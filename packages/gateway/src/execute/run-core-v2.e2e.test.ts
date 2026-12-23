@@ -15,6 +15,9 @@
  * the root turn it wakes, with the job's marker written; the other hits the wall-clock deadline while draining, and the
  * job is killed by `DELETE /api/shell/:id` before it can write its marker.
  *
+ * A run on the workspace's own config has a Code Mode script start an `agent()` child, which outlasts the inactivity
+ * window and raises an approval: the run waits for it, routes the approval, and keeps its text out of the reply.
+ *
  * A last group pins fro-bot/agent#1990 against the real server: an operator's Always is kept for the run and never
  * reaches the server's saved-permission store, so the next run on the same directory is asked again.
  */
@@ -32,6 +35,7 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import {
+  buildWorkspaceConfigV2,
   createOwnershipLedger,
   createRemoteOpenCodeV2Client,
   mapV2Event,
@@ -42,9 +46,10 @@ import {SUBAGENT_NOTICE_ENQUEUED_FRAME} from '@fro-bot/runtime/event-v2-fixtures
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 
 import {createPermissionCoordinator} from '../approvals/coordinator.js'
+import {createApprovalRegistry} from '../approvals/registry.js'
 import {createRunGrants, scopeAlwaysToRun} from '../approvals/run-grants.js'
 import {toOperatorWaitReason} from '../operator-contract/wait-reason.js'
-import {createPostReplyFactoryV2} from './permission-reply-v2.js'
+import {createPostReplyFactoryV2, OPERATOR_REJECT_MESSAGE_V2} from './permission-reply-v2.js'
 import {RunCoreError} from './run-core-shared.js'
 import {makeCoordinator, makeLogger, makeSink} from './run-core-v2.fixture.js'
 import {runOpenCodeCoreV2} from './run-core-v2.js'
@@ -63,8 +68,12 @@ const EXECUTE_CODE =
 const EXECUTE_CALL = {name: 'execute', args: {code: EXECUTE_CODE}} as const
 
 /** One model turn: a single tool call, or plain text that ends the turn. */
-type Turn =
+type Turn = {
+  /** How long the model takes to answer this turn. */
+  readonly delayMs?: number
+} & (
   {readonly tool: {readonly name: string; readonly args: Readonly<Record<string, unknown>>}} | {readonly text: string}
+)
 
 /** The slice of an OpenAI-compatible chat request a router can look at. */
 interface ChatRequest {
@@ -118,28 +127,31 @@ async function startScriptedProvider(turns: readonly Turn[] | TurnRouter): Promi
             : (turns[Math.min(toolRequests, turns.length - 1)] ?? {text: FINAL_TEXT})
       }
       if (hasTools) toolRequests += 1
+      const call = toolRequests
       res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'})
       res.write(sse({role: 'assistant', content: ''}))
-      if ('tool' in turn) {
-        res.write(
-          sse({
-            tool_calls: [
-              {
-                index: 0,
-                id: `call_e2e_${toolRequests}`,
-                type: 'function',
-                function: {name: turn.tool.name, arguments: JSON.stringify(turn.tool.args)},
-              },
-            ],
-          }),
-        )
-        res.write(sse({}, 'tool_calls'))
-      } else {
-        res.write(sse({content: turn.text}))
-        res.write(sse({}, 'stop'))
-      }
-      res.write('data: [DONE]\n\n')
-      res.end()
+      setTimeout(() => {
+        if ('tool' in turn) {
+          res.write(
+            sse({
+              tool_calls: [
+                {
+                  index: 0,
+                  id: `call_e2e_${call}`,
+                  type: 'function',
+                  function: {name: turn.tool.name, arguments: JSON.stringify(turn.tool.args)},
+                },
+              ],
+            }),
+          )
+          res.write(sse({}, 'tool_calls'))
+        } else {
+          res.write(sse({content: turn.text}))
+          res.write(sse({}, 'stop'))
+        }
+        res.write('data: [DONE]\n\n')
+        res.end()
+      }, turn.delayMs ?? 0)
     })
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -219,6 +231,8 @@ async function startStockServer(
   permissions: readonly {action: string; resource: string; effect: 'allow' | 'ask' | 'deny'}[] = [
     {action: 'edit', resource: '*', effect: 'ask'},
   ],
+  /** Config the server starts from instead of the minimal one, `permissions` included. */
+  base?: Readonly<Record<string, unknown>>,
 ): Promise<StockServer> {
   const root = mkdtempSync(path.join(os.tmpdir(), 'run-core-v2-e2e-'))
   cleanups.push(() => rmSync(root, {recursive: true, force: true}))
@@ -235,8 +249,7 @@ async function startStockServer(
       env: createEnv(root),
       timeouts: {agentReadyTimeoutMs: 60_000, pluginGateTimeoutMs: 1500, exitTimeoutMs: 10_000},
       config: {
-        $schema: 'https://opencode.ai/config.json',
-        autoupdate: false,
+        ...(base ?? {$schema: 'https://opencode.ai/config.json', autoupdate: false, permissions}),
         share: 'disabled',
         provider: {
           fake: {
@@ -247,7 +260,6 @@ async function startStockServer(
           },
         },
         model: 'fake/fixture-model',
-        permissions,
       },
     },
     makeLogger() as never,
@@ -322,6 +334,56 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
     expect(replies).toEqual(['ok'])
     expect(onActivity).toHaveBeenCalledWith(expect.stringContaining('worktree'))
     expect(stock.provider.requests()).toBeGreaterThanOrEqual(2)
+  }, 120_000)
+
+  it('passes on the title the server generates, from its real session.renamed event', async () => {
+    // #given — the provider answers the toolless title request with `FINAL_TEXT`, and the session read carries no title,
+    // so only the event on the stream can deliver one
+    const reply = 'the reply to the request'
+    const stock = await startStockServer(() => [{text: reply}])
+    const untitled = await stock.client.createSession({directory: stock.repo})
+    if (!untitled.success) throw new Error('session create failed')
+    const before = await stock.client.getSession({sessionId: untitled.data.id})
+    let rootSessionId = ''
+    const client: typeof stock.client = {
+      ...stock.client,
+      createSession: async input => {
+        const created = await stock.client.createSession(input)
+        if (created.success) rootSessionId = created.data.id
+        return created
+      },
+      getSession: async input => {
+        const read = await stock.client.getSession(input)
+        return read.success ? {success: true, data: {...read.data, title: null}} : read
+      },
+    }
+    const sink = makeSink()
+    const onSessionTitle = vi.fn()
+
+    // #when
+    await runOpenCodeCoreV2({
+      client,
+      directory: stock.repo,
+      promptText: 'fix the login bug',
+      sink,
+      signal: AbortSignal.timeout(90_000),
+      logger: makeLogger(),
+      coordinator: makeCoordinator(),
+      onSessionTitle,
+      inactivityTimeoutMs: 60_000,
+      streamSilenceTimeoutMs: 45_000,
+    })
+
+    // #then
+    expect(sink.text()).toContain(reply)
+    expect(onSessionTitle).toHaveBeenCalledExactlyOnceWith(FINAL_TEXT)
+    // #and the session read the loop falls back to carries the same title
+    expect(await stock.client.getSession({sessionId: rootSessionId})).toMatchObject({
+      success: true,
+      data: {title: FINAL_TEXT},
+    })
+    // #and an unnamed session has no title to mistake for one
+    expect(before).toMatchObject({success: true, data: {title: null}})
   }, 120_000)
 
   it('waits for a backgrounded shell, completes after its notice and the root turn it wakes, with its marker written', async () => {
@@ -407,6 +469,63 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
 
     // #then
     expect(existsSync(marker)).toBe(false)
+  }, 120_000)
+})
+
+describe.skipIf(!hasBinary)('runOpenCodeCoreV2 with a Code Mode `agent()` child', () => {
+  it('waits out the child, routes its approval and keeps its text out of the reply', async () => {
+    // #given the workspace's config, and a child that takes longer than the window and reads outside the checkout
+    const workspace = buildWorkspaceConfigV2({plugins: []}, makeLogger() as never)
+    if (!workspace.success) throw new Error(workspace.error)
+    const stock = await startStockServer(
+      repo => {
+        const outside = path.join(path.dirname(repo), 'outside.txt')
+        writeFileSync(outside, 'outside the checkout\n')
+        const childSteps: readonly Turn[] = [
+          {tool: {name: 'read', args: {path: 'a.txt'}}},
+          {tool: {name: 'read', args: {path: 'a.txt'}}},
+          {tool: {name: 'read', args: {path: outside}}},
+          {text: 'CHILD ONLY TEXT'},
+        ]
+        return request => {
+          const answered = request.messages.filter(message => message.role === 'tool').length
+          if (JSON.stringify(request.messages).includes('started by a Code Mode script')) {
+            return {...(childSteps[answered] ?? {text: 'CHILD ONLY TEXT'}), delayMs: 2_500}
+          }
+          return answered === 0
+            ? {tool: {name: 'execute', args: {code: "await agent('Do the child work.'); return 'ok'"}}}
+            : {text: FINAL_TEXT}
+        }
+      },
+      [],
+      workspace.data.content,
+    )
+    const {coordinator, asked, replies} = answeringCoordinator(stock)
+    const ledger = createOwnershipLedger()
+    const sink = makeSink()
+    const startedAt = Date.now()
+
+    // #when
+    await runOpenCodeCoreV2({
+      client: stock.client,
+      directory: stock.repo,
+      promptText: 'delegate the work',
+      sink,
+      signal: AbortSignal.timeout(90_000),
+      logger: makeLogger(),
+      coordinator,
+      ownershipLedger: ledger,
+      inactivityTimeoutMs: 6_000,
+      streamSilenceTimeoutMs: 45_000,
+    })
+
+    // #then the run outlived the window, one approval was raised and answered, and only the root spoke
+    expect(Date.now() - startedAt).toBeGreaterThan(10_000)
+    expect(asked.map(request => request.permission)).toEqual(['external_directory'])
+    expect(replies).toEqual(['ok'])
+    expect(sink.text()).toContain(FINAL_TEXT)
+    expect(sink.text()).not.toContain('CHILD ONLY TEXT')
+    expect(ledger.snapshot().map(entry => [entry.label, entry.state])).toEqual([['code mode agent', 'settled']])
   }, 120_000)
 })
 
@@ -579,6 +698,93 @@ describe.skipIf(!hasBinary)('an operator Always against the real OpenCode v2.2.0
     expect(asked).toHaveLength(1)
     expect(await savedPermissions(stock)).not.toEqual([])
   }, 180_000)
+})
+
+describe.skipIf(!hasBinary)('an operator Reject against the real OpenCode V2 server', () => {
+  it('does not run the rm, saves nothing, and lets the run finish with the model told why', async () => {
+    // #given — the model asks to rm a file, then answers in text; the router keeps the tool results it was sent back
+    let victim = ''
+    const toolResults: string[] = []
+    const stock = await startStockServer(repo => {
+      victim = path.join(repo, 'victim-rejected.txt')
+      writeFileSync(victim, 'keep')
+      return (request, toolRequests) => {
+        if (toolRequests === 0) return {tool: {name: 'shell', args: {command: `rm ${victim}`}}}
+        for (const message of request.messages) {
+          if (message.role === 'tool') toolResults.push(JSON.stringify(message.content))
+        }
+        return {text: 'left the file alone'}
+      }
+    }, RM_PERMISSIONS)
+
+    // #given — the coordinator and registry wired as `run.ts` and the Discord transport wire them
+    const logger = makeLogger()
+    const registry = createApprovalRegistry({logger})
+    const grants = createRunGrants({logger, runId: 'run_reject'})
+    const upstream = createPostReplyFactoryV2(stock.client)
+    const scoped = scopeAlwaysToRun(upstream, grants)
+    const asked: string[] = []
+    const coordinator = createPermissionCoordinator({
+      logger,
+      runGrants: {
+        grants,
+        runId: 'run_reject',
+        answer: async (request, decision) => upstream(request.sessionID)(request.requestID, stock.repo, decision),
+        settleCovered: async request => registry.autoApprove(request.requestID),
+      },
+      onPending: request => {
+        asked.push(request.requestID)
+        registry.register({
+          requestID: request.requestID,
+          sessionID: request.sessionID,
+          approvalScopeId: 'thread_reject',
+          runId: 'run_reject',
+          directory: stock.repo,
+          request,
+          effects: {postReply: scoped(request.sessionID)},
+        })
+      },
+      onReplied: event => registry.confirmReply(event),
+    })
+    const sink = makeSink()
+    const run = runOpenCodeCoreV2({
+      client: stock.client,
+      directory: stock.repo,
+      logger,
+      promptText: 'remove the file',
+      sink,
+      signal: AbortSignal.timeout(90_000),
+      coordinator,
+      inactivityTimeoutMs: 60_000,
+      streamSilenceTimeoutMs: 45_000,
+    }).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    await vi.waitFor(() => expect(registry.describePendingForRun('run_reject')).toHaveLength(1), {timeout: 30_000})
+    expect(existsSync(victim)).toBe(true)
+
+    // #when — the operator presses Deny: the decision goes through the registry, as the button handler sends it
+    const decided = await registry.handleDecision({
+      requestID: asked[0] as string,
+      approvalScopeId: 'thread_reject',
+      decision: 'reject',
+      actor: {kind: 'discord-user', userId: 'operator'},
+    })
+
+    // #then — the run finishes without an error, the command never ran, and nothing was asked twice or saved
+    expect(decided).toBe('ok')
+    expect(await run).toBeNull()
+    expect(existsSync(victim)).toBe(true)
+    expect(asked).toHaveLength(1)
+    expect(registry.pending()).toEqual([])
+    expect(await savedPermissions(stock)).toEqual([])
+    // …because the reject carries a message, the model reads it as a failed tool and takes one more turn
+    expect(toolResults.join('\n')).toContain(OPERATOR_REJECT_MESSAGE_V2)
+    expect(sink.text()).toContain('left the file alone')
+    coordinator.dispose('run ended')
+    grants.drop()
+  }, 120_000)
 })
 /* eslint-enable no-void */
 

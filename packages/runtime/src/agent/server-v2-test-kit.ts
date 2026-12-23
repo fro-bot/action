@@ -23,8 +23,16 @@ export interface FixtureConfig {
   readonly exitBeforeListen?: number
   /** Lines written to stderr first, before anything else. */
   readonly stderrLines?: readonly string[]
-  /** Advertise this port instead of the real one. */
-  readonly advertisePort?: number
+  /** Report this address instead of the one the server is bound to. */
+  readonly advertiseUrl?: string
+  /** Report this address first, in the same write as the listening line. */
+  readonly earlierUrl?: string
+  /** Report a further address this long after listening. */
+  readonly laterUrl?: {readonly url: string; readonly afterMs: number}
+  /** Report a further address when `/fixture/report` is requested. */
+  readonly urlOnRequest?: string
+  /** Something else takes the port named on the command line before the server binds it. `--port 0` names none. */
+  readonly requestedPortTaken?: boolean
   /** `/api/agent` answers 503 until this long after listening. Default 0. */
   readonly agentReadyAfterMs?: number
   /** `/api/agent` answers 503 forever. */
@@ -77,6 +85,8 @@ const http = require('node:http')
 
 const cfg = __CONFIG__
 const log = line => fs.appendFileSync(cfg.logPath, line + '\n')
+// Observes only: an uncaught error (a port already in use, say) still ends the process with code 1.
+process.on('uncaughtExceptionMonitor', error => log('fixture-crash ' + error.message))
 const args = process.argv.slice(2)
 const port = Number(args[args.indexOf('--port') + 1])
 const password = process.env.OPENCODE_PASSWORD
@@ -104,6 +114,9 @@ const server = http.createServer((req, res) => {
   if (!authorized) return json(res, 401, {_tag: 'UnauthorizedError', message: 'Authentication required'})
   const sinceListen = Date.now() - listenedAt
 
+  if (url.pathname === '/fixture/report') {
+    return process.stdout.write(report(cfg.urlOnRequest), () => json(res, 200, {}))
+  }
   if (req.method === 'GET' && url.pathname === '/api/info') {
     return json(res, cfg.infoStatus ?? 200, {version: '2.2.0', pid: process.pid})
   }
@@ -154,11 +167,21 @@ process.stdin.on('end', () => {
   if (cfg.ignoreStdinClose !== true) process.exit(0)
 })
 
-server.listen(port, '127.0.0.1', () => {
-  listenedAt = Date.now()
-  if (cfg.silent === true) return
-  setTimeout(() => console.log(JSON.stringify({url: 'http://127.0.0.1:' + (cfg.advertisePort ?? port)})), cfg.listenDelayMs ?? 0)
-})
+const report = url => JSON.stringify({url}) + '\n'
+
+function listen() {
+  server.listen(port, '127.0.0.1', () => {
+    listenedAt = Date.now()
+    if (cfg.silent === true) return
+    const url = cfg.advertiseUrl ?? 'http://127.0.0.1:' + server.address().port
+    const earlier = cfg.earlierUrl === undefined ? '' : report(cfg.earlierUrl)
+    setTimeout(() => process.stdout.write(earlier + report(url)), cfg.listenDelayMs ?? 0)
+    if (cfg.laterUrl !== undefined) setTimeout(() => process.stdout.write(report(cfg.laterUrl.url)), cfg.laterUrl.afterMs)
+  })
+}
+
+if (cfg.requestedPortTaken === true) http.createServer().listen(port, '127.0.0.1', listen)
+else listen()
 `
 
 export function createFixture(config: FixtureConfig = {}): Fixture {

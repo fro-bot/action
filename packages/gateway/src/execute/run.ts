@@ -52,6 +52,7 @@ import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
 import {createStatusController} from '../discord/status-message.js'
 import {createDiscordStreamSink} from '../discord/streaming.js'
+import {createThreadTitler} from '../discord/thread-title.js'
 import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
   OPERATOR_LAUNCH_PROMPT_TOO_LONG,
@@ -1770,6 +1771,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
           onBusy: (busy: boolean) => {
             statusSink.setBusy(busy)
           },
+          onSessionTitle: request.onSessionTitle,
           ownershipLedger,
           onOwnershipChange: persistOwnership,
         })
@@ -2758,6 +2760,7 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
   // and no-op everything else. After threadFactory runs, real sinks take over.
   let realStatusSink: StatusSink | null = null
   let realReplySink: ReplySink | null = null
+  let setThreadTitle: ((title: string) => void) | null = null
 
   const statusSink: StatusSink = {
     noteActivity: (summary: string) => {
@@ -2815,13 +2818,15 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
   // The engine never imports Discord types — it only calls this opaque factory.
   const threadFactory: LaunchWorkRequest['threadFactory'] = async () => {
     let rawThread: Awaited<ReturnType<Message['startThread']>>
+    const createdName = `fro-bot: ${binding.repo}`
     try {
-      rawThread = await message.startThread({name: `fro-bot: ${binding.repo}`})
+      rawThread = await message.startThread({name: createdName})
     } catch (threadError) {
       return {ok: false, error: String(threadError)}
     }
 
     const thread: SinkThread = rawThread
+    setThreadTitle = createThreadTitler({thread: rawThread, createdName, logger})
 
     // Initialize real StatusSink wrapping createStatusController
     const statusController = createStatusController({
@@ -2872,6 +2877,7 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     statusSink,
     replySink,
     threadFactory,
+    onSessionTitle: title => setThreadTitle?.(title),
   }
 
   // ── Delegate to launchWork (the transport-agnostic front door) ────────────

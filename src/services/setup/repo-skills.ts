@@ -72,11 +72,12 @@ export const DEFAULT_REPO_SKILLS_LIMITS: RepoSkillsLimits = {
 }
 
 /**
- * Skills the OpenCode server registers itself (`GET /api/skill` on the pinned 2.2.6, before any repo skill). Like the
- * bundled Systematic skills, a repo skill registered under one of these ids would replace it, so they are reserved too.
+ * Skills the OpenCode server registers itself (`GET /api/skill`, before any repo skill; `codemode-agents` comes with
+ * `experimental.codemode_agents`). Like the bundled Systematic skills, a repo skill registered under one of these ids
+ * would replace it, so they are reserved too.
  * The integration test checks this list against the live server, so a pin bump that adds one fails there.
  */
-export const OPENCODE_BUILTIN_SKILL_IDS = ['browser', 'opencode', 'report'] as const
+export const OPENCODE_BUILTIN_SKILL_IDS = ['browser', 'codemode-agents', 'opencode', 'report'] as const
 
 /**
  * A skill id is its directory name: a plain identifier with nothing a path, a glob or a log line could misread. OpenCode

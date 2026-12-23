@@ -9,8 +9,8 @@
  *   execution claim to resume after a restart;
  * - the per-spawn Basic credential is published to the proxy through a holder, before readiness flips to ready;
  * - the effective permission rules are checked after the plugin gate, and a server that fails the check never serves;
- * - the provider credentials are provisioned into each spawn's empty credential store over loopback, and a server
- *   whose model provider has no credential never serves (opencode-credentials-v2.ts, fro-bot/agent#1992);
+ * - each spawn gets the provider keys as private files its config references, never through the database, and a
+ *   server whose model provider has no credential never serves (opencode-credentials-v2.ts, fro-bot/agent#1992);
  * - on shutdown every session still active is interrupted (reason `user`) before stdin closes.
  *
  * SECURITY INVARIANTS:
@@ -23,7 +23,7 @@
  */
 
 import type {OpenCodeV2ServerHandle, Logger as RuntimeLogger} from '@fro-bot/runtime/workspace-v2'
-import type {CredentialResult, ProviderKeyEntry, SpawnConfig} from './opencode-credentials-v2.js'
+import type {CredentialResult, PreparedKeyFiles, ProviderKeyEntry, SpawnConfig} from './opencode-credentials-v2.js'
 import type {Logger} from './types.js'
 import {chmod, mkdir, mkdtemp, chown as nodeChown, rm} from 'node:fs/promises'
 import path from 'node:path'
@@ -41,6 +41,7 @@ import {
   SYSTEMATIC_PACKAGE,
   SYSTEMATIC_V2_PLUGIN_ID,
   verifyPermissionRules,
+  withProviderKeyFiles,
   WORKSPACE_TRACING_HOST,
 } from '@fro-bot/runtime/workspace-v2'
 import {MAX_CONFIG_FILE_BYTES, readOptionalBoundedFile, readOptionalSecretBlob} from './config.js'
@@ -59,7 +60,7 @@ import {
 import {
   modelProviderId,
   parseAuthBlob,
-  provisionCredentials,
+  prepareKeyFiles,
   spawnConfigFromMergedConfig,
   verifyCredentialGate,
 } from './opencode-credentials-v2.js'
@@ -216,6 +217,8 @@ export interface RunSupervisedOpencodeV2Deps {
    * for an unreadable file. Default: the hardened root-only secret read of `WORKSPACE_OPENCODE_AUTH_FILE`.
    */
   readonly readAuthBlob: () => string | null
+  /** Writes the key files of the next spawn, removing any earlier ones. Default: `prepareKeyFiles()`. */
+  readonly prepareKeyFiles: (entries: readonly ProviderKeyEntry[]) => Promise<CredentialResult<PreparedKeyFiles>>
   /**
    * The model and the inline-authenticated providers the NEXT spawn will see. Called once per spawn, after the server
    * is up, because the file is agent-writable and a later spawn may load a different one. May throw for an unreadable
@@ -338,6 +341,17 @@ async function listActiveSessionIds(handle: OpenCodeV2ServerHandle, logger: Logg
   }
 }
 
+/** The workspace config with a `{file:}` reference for each provider that has a key file. */
+function configWithKeyFiles(
+  content: Readonly<Record<string, unknown>>,
+  keyFiles: Readonly<Record<string, string>>,
+): Readonly<Record<string, unknown>> {
+  if (Object.keys(keyFiles).length === 0) return content
+  const provider = withProviderKeyFiles(content.provider, keyFiles)
+  if (!provider.success) throw new Error(provider.error)
+  return {...content, provider: provider.data}
+}
+
 export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Options): Promise<void> {
   const {
     rootDir,
@@ -362,11 +376,16 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
     prepareDatabase = async () => prepareFreshDatabase(),
     readAuthBlob = () => readOptionalSecretBlob(authFilePath(parentEnv)),
     readSpawnConfig = () => readSpawnConfigFromFile(),
+    prepareKeyFiles: prepareKeys = async (entries: readonly ProviderKeyEntry[]) => prepareKeyFiles({entries, logger}),
     resolveBundledSkillsDirs = async (skillsLogger: RuntimeLogger) =>
       resolveSystematicSkillsDirsV2(AGENT_XDG_CACHE_HOME, DEFAULT_SYSTEMATIC_VERSION, skillsLogger),
   } = options.deps ?? {}
 
   const runtimeLogger = toRuntimeLogger(logger)
+
+  // Clears the keys a killed service left behind, before anything can return. A failure is not fatal here: it is logged
+  // with its errno code where it happens.
+  await prepareKeys([])
 
   // A skill reads its own references and runs its own scripts from the Systematic package the image installed. That
   // directory is outside the checkout, so without an exception every read raises a Discord approval. The exact
@@ -424,6 +443,8 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
   }
   let attempt = 1
   let backoffMs = initialBackoffMs
+  /** Deletes the current spawn's key files. Called as soon as its server is gone. */
+  let removeKeyFiles: () => Promise<void> = async () => undefined
   // One listener for the whole lifetime, however many respawns: it aborts a start in flight and wakes a ready wait.
   // `startAbort` exists ONLY while a start is in flight. The signal given to the runtime spawn governs the server for
   // its whole life, and aborting it after the start runs the handle's own shutdown with no sessions to interrupt;
@@ -470,14 +491,14 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
   }
 
   /**
-   * Provisions the keys into this spawn's credential store, then gates on the model it will use. Runs once per spawn,
-   * after the server is up, and reads the merged config fresh each time: the file is agent-writable, so a replacement
-   * spawn can load a different model than the one before it, and the gate must check the one this server loaded.
+   * Gates on the model this spawn will use. Runs once per spawn, after the server is up, and reads the merged config
+   * fresh each time: the file is agent-writable, so a replacement spawn can load a different model than the one before
+   * it, and the gate must check the one this server loaded.
    *
    * The gate checks the provider of the effective model (from the overlay or the env, whichever the merge chose). With
-   * no model (a clone-only deployment) there is no request it could fail, so it checks the providers provisioned
-   * instead, and with neither it has nothing to check and does not block readiness. A provider whose merged config
-   * carries an inline credential setting needs no stored connection.
+   * no model (a clone-only deployment) there is no request it could fail, so it checks the providers in the blob
+   * instead, and with neither it has nothing to check and does not block readiness. A provider with a key file, or
+   * whose merged config carries an inline credential setting, needs no stored connection.
    */
   const credentialStep = async (serving: OpenCodeV2ServerHandle): Promise<CredentialResult<unknown>> => {
     let spawnConfig: SpawnConfig
@@ -499,17 +520,10 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
       return {success: true, data: []}
     }
     const request = {handle: serving, requestTimeoutMs, ...(signal === undefined ? {} : {signal})}
-    // The fresh database has no credentials (V2 only imports auth.json through a migration a fresh database skips), so
-    // every spawn stores them again. Then the gate reads them back: a server that cannot authenticate its model's
-    // provider never goes ready.
-    if (keyEntries.length > 0) {
-      const provisioned = await provisionCredentials({...request, entries: keyEntries, logger})
-      if (!provisioned.success) return provisioned
-    }
     return verifyCredentialGate({
       ...request,
       providers: requiredProviders,
-      configuredAuth: spawnConfig.authenticatedProviders,
+      configuredAuth: [...spawnConfig.authenticatedProviders, ...keyEntries.map(entry => entry.providerId)],
     })
   }
 
@@ -527,6 +541,17 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
         const databasePath = await prepareDatabase()
         // An abort during preparation found no start in flight to cancel, so nothing else stops this attempt.
         if (isAborted()) return
+        const keys = await prepareKeys(keyEntries)
+        if (!keys.success) throw new Error(keys.error.message)
+        removeKeyFiles = keys.data.remove
+        const config = configWithKeyFiles(built.data.content, keys.data.keyFiles)
+        if (keyEntries.length > 0) {
+          logger.info('opencode-server-v2: provider credentials provisioned', {
+            providers: Object.keys(keys.data.keyFiles),
+            count: keyEntries.length,
+          })
+        }
+        if (isAborted()) return
         const startController = new AbortController()
         startAbort = startController
         const started = await startServer(
@@ -536,7 +561,7 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
             expectedPluginIds: WORKSPACE_V2_EXPECTED_PLUGIN_IDS,
             // The plugin stays off in the workspace; the spawn writes the launcher variable that says so.
             tracingHost: WORKSPACE_TRACING_HOST,
-            config: built.data.content,
+            config,
             env: buildOpencodeV2Env(parentEnv, databasePath),
             // The guard for the agent's `opencode` command (#2369) goes beside the database: `<base>/spawn-x/opencode.db`
             // names the root-owned base directory, which the agent can traverse but not write and which every spawn
@@ -651,9 +676,10 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
           return
         }
 
-        // Unexpected exit: not ready, and the dead server's password goes with it.
+        // Unexpected exit: not ready, and the dead server's password and key files go with it.
         credentials.clear()
         statusRef.status = 'starting'
+        await removeKeyFiles()
         const wasStable = Date.now() - readyAt >= stableReadyResetMs
         if (wasStable) {
           logger.info('opencode-server-v2: stable run detected — resetting respawn budget', {attempt})
@@ -672,6 +698,7 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
       }
 
       // This attempt did not produce a serving server.
+      await removeKeyFiles()
       if (attempt < maxAttempts) {
         logger.warn('opencode-server-v2: attempt failed, will respawn', {
           attempt,
@@ -688,5 +715,7 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
     }
   } finally {
     signal?.removeEventListener('abort', onAbort)
+    // Every return above has stopped its server.
+    await removeKeyFiles()
   }
 }

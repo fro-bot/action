@@ -36,10 +36,14 @@ import {
   READ_TOOL_SUCCESS_FRAME,
   REASONING_FRAMES,
   RETRY_SCHEDULED_FRAME,
+  SCRIPT_CHILD_CREATED_FRAME,
+  SCRIPT_CHILD_SESSION_ID,
+  SCRIPT_PARENT_SESSION_ID,
   SERVER_CONNECTED_FRAME,
   SESSION_MOVED_FRAME,
   STEP_FAILED_FRAME,
   STEP_STARTED_FRAME,
+  SUBAGENT_CHILD_CREATED_FRAME,
   SUBAGENT_NOTICE_CANCELLED_METADATA,
   SUBAGENT_NOTICE_ENQUEUED_FRAME,
   SUBAGENT_NOTICE_MESSAGE,
@@ -164,12 +168,58 @@ describe('mapV2Event: lifecycle and text', () => {
     expect(mapV2Event({})).toBeNull()
   })
 
+  it('maps session.renamed to the session and its new title', () => {
+    // #given
+    const frame = {type: 'session.renamed', data: {sessionID: 'ses_x', title: 'Fix the login bug'}}
+
+    // #when / #then
+    expect(mapV2Event(frame)).toEqual({kind: 'session_renamed', sessionId: 'ses_x', title: 'Fix the login bug'})
+  })
+
+  it('flags a rename without a title or session id as malformed', () => {
+    expect(mapV2Event({type: 'session.renamed', data: {sessionID: 'ses_x'}})).toMatchObject({
+      kind: 'malformed',
+      eventType: 'session.renamed',
+      sessionId: 'ses_x',
+    })
+    expect(mapV2Event({type: 'session.renamed', data: {title: 't'}})).toMatchObject({kind: 'malformed'})
+  })
+
   it('flags a text delta without a session id as malformed', () => {
     expect(mapV2Event({type: 'session.text.delta', data: {delta: 'x'}})).toMatchObject({
       kind: 'malformed',
       eventType: 'session.text.delta',
       sessionId: null,
     })
+  })
+})
+
+describe('mapV2Event: a child made by a Code Mode script', () => {
+  const data = SCRIPT_CHILD_CREATED_FRAME.data as Record<string, unknown>
+
+  it('maps the creation of a child whose marker names it', () => {
+    // #given the frame an `agent()` child is created with / #when / #then
+    expect(mapV2Event(SCRIPT_CHILD_CREATED_FRAME)).toEqual({
+      kind: 'script_child_created',
+      sessionId: SCRIPT_CHILD_SESSION_ID,
+      parentSessionId: SCRIPT_PARENT_SESSION_ID,
+    })
+  })
+
+  it('ignores a child with no marker, which the `subagent` tool path adopts', () => {
+    expect(mapV2Event(SUBAGENT_CHILD_CREATED_FRAME)).toBeNull()
+  })
+
+  it('ignores a marker that names another session, as one inherited from a parent does', () => {
+    // #given a session that copied its parent's metadata
+    const inherited = {type: 'session.created', data: {...data, sessionID: 'ses_grandchild'}}
+
+    // #when / #then
+    expect(mapV2Event(inherited)).toBeNull()
+  })
+
+  it.each(['sessionID', 'parentID'])('ignores a marked session with no %s', field => {
+    expect(mapV2Event({type: 'session.created', data: {...data, [field]: undefined}})).toBeNull()
   })
 })
 

@@ -657,6 +657,7 @@ export async function processEventStreamV2(options: ProcessEventStreamV2Options)
       case 'permission_replied':
       case 'form_resolved':
       case 'session_moved':
+      case 'session_renamed':
       case 'shell_exited':
       case 'step_failed': {
         return true
@@ -706,6 +707,14 @@ export async function processEventStreamV2(options: ProcessEventStreamV2Options)
           settleLedgerFromShellNotice(ownershipLedger, {shellId: event.shellId, state: event.state})
         }
         noteRootNotice(event.ownerSessionId, event.inboxId)
+        return true
+      }
+
+      case 'script_child_created': {
+        if (!isOwned(event.parentSessionId)) return true
+        adoptDescendant(event.sessionId, 'code mode agent')
+        // Nothing to wait for: the parent's `execute` call stays open until the script closes the child.
+        ownershipLedger?.settle(event.sessionId)
         return true
       }
 

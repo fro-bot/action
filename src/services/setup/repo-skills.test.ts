@@ -927,7 +927,7 @@ describe('repo-skills', () => {
       expect(logged).not.toContain('EVIL-BODY-CANARY')
     })
 
-    it.each(['report', 'opencode', 'browser'])(
+    it.each(['report', 'opencode', 'browser', 'codemode-agents'])(
       'skips a skill that would replace the OpenCode built-in %s',
       async id => {
         // #given a repo skill with the id of a skill the server registers itself

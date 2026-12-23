@@ -157,7 +157,7 @@ export interface SandboxLaunchReport<T> {
 export interface SandboxLifecycle {
   readonly prepare: (input: SandboxPrepareInput) => Promise<Result<OpenCodeV2SandboxLaunch, string>>
   /**
-   * Runs the one operation that creates a process as the sandbox user (port allocation, the privileged spawn, readiness).
+   * Runs the one operation that creates a process as the sandbox user (the privileged spawn, readiness).
    * The attempt is recorded before `spawn` first awaits, and `release` waits for it to settle before it verifies the uid is
    * empty and takes files back, so a launch that is still in flight can never create a process after the verification.
    * Refused (`err`) before `prepare` has succeeded and once `release` has begun.
