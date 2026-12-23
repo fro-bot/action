@@ -55,7 +55,7 @@ FROM version-gate AS build-deps
 
 WORKDIR /workspace
 
-ARG BUN_VERSION=1.4.5
+ARG BUN_VERSION=1.5.0
 
 # curl + unzip to fetch and extract the verified Bun release archive.
 RUN apk add --no-cache curl unzip

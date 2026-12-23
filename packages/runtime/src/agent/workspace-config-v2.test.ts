@@ -32,6 +32,14 @@ describe('buildWorkspaceConfigV2', () => {
     expect(content.experimental).toEqual({subagent_depth: 1, location_idle_timeout: '10 minutes'})
   })
 
+  it('turns automations off', () => {
+    // #given / #when
+    const {content} = build()
+
+    // #then 2.6.6 defaults them on, and a scheduled prompt would run while no gateway run is active
+    expect(content.automations).toBe(false)
+  })
+
   it('de-duplicates plugins', () => {
     // #given / #when
     const {content} = build({plugins: ['a', 'b', 'a']})

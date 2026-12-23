@@ -81,6 +81,13 @@
   ],
   packageRules: [
     {
+      // Renovate's own `packageManager` lookup proposes the same bump as the `oven-sh/bun` custom manager above, in a
+      // second PR. The custom manager also updates both Dockerfiles, so it is the one to keep.
+      matchDepTypes: ['packageManager'],
+      matchPackageNames: ['bun'],
+      enabled: false,
+    },
+    {
       // bfra-me/renovate-action sets RENOVATE_BINARY_SOURCE=install, so
       // Renovate's built-in artifact update path calls `install-tool bun <ver>`
       // before regenerating bun.lock. That fails in this environment; the

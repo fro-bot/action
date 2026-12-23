@@ -55,11 +55,14 @@ function renderSurveyCompleted(context: SurveyCompletedContext): string {
 export function renderDailyDigest(context: DailyDigestContext): string {
   const surveysToday = context.surveys_today
   const reposTracked = context.repos_tracked
+  const reposArchived = context.repos_archived ?? 0
   const reportUrl = context.report_url
   const surveyNoun = surveysToday === 1 ? 'repo' : 'repos'
   const trackedNoun = reposTracked === 1 ? 'repo' : 'repos'
+  // Archived repos are not part of the tracked count.
+  const archivedClause = reposArchived > 0 ? `, with ${reposArchived} more archived` : ''
   return (
-    `Wrapped up today's sweep — surveyed ${surveysToday} ${surveyNoun} out of ${reposTracked} tracked ${trackedNoun}. ` +
+    `Wrapped up today's sweep — surveyed ${surveysToday} ${surveyNoun} out of ${reposTracked} tracked ${trackedNoun}${archivedClause}. ` +
     `Full report: ${reportUrl}`
   )
 }

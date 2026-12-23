@@ -148,11 +148,16 @@ export interface ConfigContentInput {
 /**
  * The keys both surfaces set, in V2 spelling. Nested subagents stay off. `default_agent` is left unset so the host picks
  * it (Systematic makes its `orchestrator` the default only while it is unset); an operator value passes through.
+ *
+ * `automations` is off because OpenCode 2.6.6 turns it on by default: Code Mode's `automation.create` saves a timed prompt
+ * in the database without asking, and the server later runs it with no caller, in the Action at the next start on the
+ * restored database. A permission deny does not stop it; this key also stops rows already saved from firing.
  */
 export function buildConfigContentV2(input: ConfigContentInput): Record<string, unknown> {
   return {
     update: 'disable',
     experimental: {subagent_depth: 1},
+    automations: false,
     plugins: [...new Set(input.plugins)],
     permissions: [...input.rules],
   }

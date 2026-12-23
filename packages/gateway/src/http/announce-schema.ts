@@ -54,6 +54,7 @@ const DailyDigest = Schema.Struct({
   context: Schema.Struct({
     repos_tracked: Schema.Number,
     surveys_today: Schema.Number,
+    repos_archived: Schema.optional(Schema.Number),
     report_url: Schema.String,
   }),
   rendered_text: Schema.NullOr(Schema.String),
