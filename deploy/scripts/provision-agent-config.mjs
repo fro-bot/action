@@ -9,8 +9,8 @@
 // ever redirect a write into somewhere it could already write as itself.
 //
 // OpenCode V2 never reads auth.json: each spawn starts on a fresh database, and the workspace agent's supervisor (root)
-// provisions the provider keys from the root-only secret over loopback. So nothing here receives or writes the
-// credential. WORKSPACE_OPENCODE_CONFIG / WORKSPACE_OPENCODE_MODEL are non-secret operator config (see
+// writes the provider keys from the root-only secret to private files that the spawn config references. So nothing here
+// receives or writes the credential. WORKSPACE_OPENCODE_CONFIG / WORKSPACE_OPENCODE_MODEL are non-secret operator config (see
 // deploy/compose.yaml) and are read from the inherited environment.
 
 import {mkdir, readFile, rm, writeFile} from 'node:fs/promises'

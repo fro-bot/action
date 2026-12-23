@@ -1,15 +1,30 @@
 import type {Logger} from './types.js'
 
-import {describe, expect, it, vi} from 'vitest'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
 import {
   modelProviderId,
   parseAuthBlob,
-  provisionCredentials,
+  prepareKeyFiles,
   spawnConfigFromMergedConfig,
   verifyCredentialGate,
-  WORKSPACE_CREDENTIAL_LABEL,
+  WORKSPACE_OPENCODE_V2_KEY_DIR,
 } from './opencode-credentials-v2.js'
+import {WORKSPACE_OPENCODE_V2_DB_DIR} from './opencode-server-v2.js'
 
 const KEY = 'sk-ant-SUPERSECRETKEY-1234'
 
@@ -231,132 +246,125 @@ describe('spawnConfigFromMergedConfig', () => {
   })
 })
 
-describe('provisionCredentials', () => {
+describe('prepareKeyFiles', () => {
   const entries = [
     {providerId: 'anthropic', key: KEY},
     {providerId: 'openai', key: 'sk-openai-SUPERSECRETKEY'},
   ] as const
 
-  it('posts one key credential per provider to the credential route', async () => {
-    // #given
-    const handle = handleWith(() => new Response('{}', {status: 200}))
-    const capture = capturingLogger()
+  let root: string
+  let baseDir: string
+
+  beforeEach(() => {
+    root = mkdtempSync(path.join(os.tmpdir(), 'workspace-keys-'))
+    baseDir = path.join(root, 'keys')
+  })
+
+  afterEach(() => {
+    rmSync(root, {recursive: true, force: true})
+  })
+
+  const noChown = async (): Promise<void> => undefined
+
+  const prepare = async (overrides: Partial<Parameters<typeof prepareKeyFiles>[0]> = {}) =>
+    prepareKeyFiles({entries, baseDir, chown: noChown, logger: capturingLogger().logger, ...overrides})
+
+  it('writes each key to its own agent-owned 0400 file in a directory only the service can write', async () => {
+    // #given a chown that records what it was asked to hand over
+    const chown = vi.fn(noChown)
 
     // #when
-    const result = await provisionCredentials({handle, entries, requestTimeoutMs: 1000, logger: capture.logger})
+    const result = await prepare({chown})
 
     // #then
-    expect(result).toEqual({success: true, data: ['anthropic', 'openai']})
-    expect(handle.calls.map(call => call.pathname)).toEqual(['/api/credential', '/api/credential'])
-    expect(handle.calls.map(call => call.init?.method)).toEqual(['POST', 'POST'])
-    expect(handle.calls.map(call => JSON.parse(String(call.init?.body)) as unknown)).toEqual([
-      {integrationID: 'anthropic', label: WORKSPACE_CREDENTIAL_LABEL, value: {type: 'key', key: KEY}},
-      {
-        integrationID: 'openai',
-        label: WORKSPACE_CREDENTIAL_LABEL,
-        value: {type: 'key', key: 'sk-openai-SUPERSECRETKEY'},
-      },
+    expect(result.success).toBe(true)
+    if (!result.success) return
+    const {keyFiles} = result.data
+    expect(Object.keys(keyFiles)).toEqual(['anthropic', 'openai'])
+    const directory = path.dirname(keyFiles.anthropic as string)
+    expect(path.dirname(directory)).toBe(baseDir)
+    for (const {providerId, key} of entries) {
+      const file = keyFiles[providerId] as string
+      expect(path.dirname(file)).toBe(directory)
+      expect(readFileSync(file, 'utf8')).toBe(key)
+      expect(statSync(file).mode & 0o777).toBe(0o400)
+    }
+    // Traverse only, so the agent can open a file it knows but cannot list, add, remove or replace one.
+    expect(statSync(baseDir).mode & 0o777).toBe(0o711)
+    expect(statSync(directory).mode & 0o777).toBe(0o711)
+    expect(chown.mock.calls).toEqual([
+      [keyFiles.anthropic, 10_001, 10_001],
+      [keyFiles.openai, 10_001, 10_001],
     ])
-    expect(handle.calls[0]?.init?.headers).toEqual({'content-type': 'application/json'})
-    expect(capture.serialized()).not.toContain('SUPERSECRETKEY')
   })
 
-  it('discards the response body unread, because the create route echoes the secret', async () => {
-    // #given a body that records whether anyone consumed it
-    const cancel = vi.fn()
-    const body = new ReadableStream<Uint8Array>({
-      pull: controller => controller.enqueue(new TextEncoder().encode(`{"value":{"key":"${KEY}"}}`)),
-      cancel,
-    })
-    const handle = handleWith(() => new Response(body, {status: 200}))
-
-    // #when
-    await provisionCredentials({
-      handle,
-      entries: [entries[0]],
-      requestTimeoutMs: 1000,
-      logger: capturingLogger().logger,
-    })
-
-    // #then
-    expect(cancel).toHaveBeenCalled()
+  it('keeps the key directory outside the database directory', () => {
+    expect(path.relative(WORKSPACE_OPENCODE_V2_DB_DIR, WORKSPACE_OPENCODE_V2_KEY_DIR).startsWith('..')).toBe(true)
   })
 
-  it('stops at the first refusal and reports the provider and status only', async () => {
-    // #given a route that conflicts, with a body that echoes the key
-    const handle = handleWith(() => new Response(`{"message":"${KEY}"}`, {status: 409}))
+  it('removes what an earlier service left behind, also when there is nothing to write', async () => {
+    for (const next of [entries, []]) {
+      // #given a key file from a service that was killed
+      const stale = path.join(baseDir, 'spawn-stale')
+      mkdirSync(stale, {recursive: true})
+      writeFileSync(path.join(stale, 'anthropic.key'), KEY)
+
+      // #when
+      const result = await prepare({entries: next})
+
+      // #then
+      expect(result.success).toBe(true)
+      expect(existsSync(stale)).toBe(false)
+    }
+    expect(existsSync(baseDir)).toBe(false)
+  })
+
+  it('removes the files it wrote, and a second call is harmless', async () => {
+    const result = await prepare()
+    expect(result.success).toBe(true)
+    if (!result.success) return
+    const file = result.data.keyFiles.anthropic as string
+
+    await result.data.remove()
+    await result.data.remove()
+
+    expect(existsSync(path.dirname(file))).toBe(false)
+  })
+
+  it('fails without naming a key or a path, and leaves no file behind, when a file cannot be handed over', async () => {
+    // #given the second chown is refused, after both files were written
+    let calls = 0
+    const chown = async (target: string): Promise<void> => {
+      calls += 1
+      if (calls === 2) throw Object.assign(new Error(`EPERM: chown '${target}' ${KEY}`), {code: 'EPERM'})
+    }
     const capture = capturingLogger()
 
     // #when
-    const result = await provisionCredentials({handle, entries, requestTimeoutMs: 1000, logger: capture.logger})
+    const result = await prepare({chown, logger: capture.logger})
 
     // #then
-    expect(result.success).toBe(false)
-    if (result.success) return
-    expect(result.error).toEqual({
-      kind: 'credential-provision-failed',
-      message: 'Provider "anthropic": credential route answered HTTP 409',
-      providers: ['anthropic'],
+    expect(result).toEqual({
+      success: false,
+      error: {kind: 'credential-provision-failed', message: 'Could not write the provider key files (EPERM)'},
     })
-    expect(handle.calls).toHaveLength(1)
-    expect(JSON.stringify(result)).not.toContain('SUPERSECRET')
+    expect(existsSync(baseDir)).toBe(false)
     expect(capture.serialized()).not.toContain('SUPERSECRET')
   })
 
-  it('reports a transport error without its text, which may quote the request', async () => {
-    // #given
-    const handle = handleWith(() => {
-      throw new Error(`write failed: ${KEY}`)
-    })
+  // Root ignores the directory mode, and the image runs these tests as root.
+  it.skipIf(process.getuid?.() === 0)('fails when the base directory cannot be created', async () => {
+    // #given a parent the service cannot write
+    chmodSync(root, 0o500)
 
     // #when
-    const result = await provisionCredentials({
-      handle,
-      entries,
-      requestTimeoutMs: 1000,
-      logger: capturingLogger().logger,
-    })
-
-    // #then
-    expect(result.success).toBe(false)
-    if (result.success) return
-    expect(result.error.kind).toBe('credential-provision-failed')
-    expect(JSON.stringify(result)).not.toContain('SUPERSECRET')
-  })
-
-  it('bounds a request that never answers', async () => {
-    // #given a route that never responds
-    const handle = handleWith(async () => new Promise<Response>(() => undefined))
-
-    // #when
-    const result = await provisionCredentials({
-      handle,
-      entries: [entries[0]],
-      requestTimeoutMs: 30,
-      logger: capturingLogger().logger,
-    })
+    const result = await prepare()
+    chmodSync(root, 0o700)
 
     // #then
     expect(result).toMatchObject({success: false, error: {kind: 'credential-provision-failed'}})
-  })
-
-  it('stops when the service aborts', async () => {
-    // #given
-    const controller = new AbortController()
-    controller.abort()
-    const handle = handleWith(async () => new Promise<Response>(() => undefined))
-
-    // #when
-    const result = await provisionCredentials({
-      handle,
-      entries: [entries[0]],
-      requestTimeoutMs: 5000,
-      signal: controller.signal,
-      logger: capturingLogger().logger,
-    })
-
-    // #then
-    expect(result.success).toBe(false)
+    expect(JSON.stringify(result)).not.toContain(root)
+    expect(readdirSync(root)).toEqual([])
   })
 })
 
@@ -477,8 +485,6 @@ describe('verifyCredentialGate with inline authentication', () => {
 })
 
 describe('request bounds after the headers arrive', () => {
-  const entry = [{providerId: 'anthropic', key: KEY}] as const
-
   /** Headers now, a body that never produces a byte and never closes. */
   const stalledBody = (): Response =>
     new Response(new ReadableStream<Uint8Array>({start: () => undefined}), {status: 200})
@@ -494,41 +500,5 @@ describe('request bounds after the headers arrive', () => {
     // #then it gave up at the whole-request bound and refused, instead of waiting on the body
     expect(result).toMatchObject({success: false, error: {kind: 'credential-missing'}})
     expect(Date.now() - started).toBeLessThan(2000)
-  })
-
-  it('bounds a credential response whose body cancellation never settles', async () => {
-    // #given a created response whose body ignores cancel(): the transport honours neither the signal nor the cancel
-    const body = new ReadableStream<Uint8Array>({
-      start: () => undefined,
-      cancel: async () => new Promise<void>(() => undefined),
-    })
-    const handle = handleWith(() => new Response(body, {status: 200}))
-    const started = Date.now()
-
-    // #when
-    const result = await provisionCredentials({
-      handle,
-      entries: entry,
-      requestTimeoutMs: 40,
-      logger: capturingLogger().logger,
-    })
-
-    // #then the whole-request bound ended it: a provisioning failure naming the provider, not a hang
-    expect(result).toMatchObject({
-      success: false,
-      error: {kind: 'credential-provision-failed', providers: ['anthropic']},
-    })
-    expect(Date.now() - started).toBeLessThan(2000)
-  })
-
-  it('bounds a credential response whose headers never arrive', async () => {
-    const handle = handleWith(async () => new Promise<Response>(() => undefined))
-    const result = await provisionCredentials({
-      handle,
-      entries: entry,
-      requestTimeoutMs: 40,
-      logger: capturingLogger().logger,
-    })
-    expect(result).toMatchObject({success: false, error: {kind: 'credential-provision-failed'}})
   })
 })

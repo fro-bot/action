@@ -1,9 +1,10 @@
 import type {Result} from '@bfra.me/es/result'
+import type {ProviderKeyEntryV2} from '@fro-bot/runtime'
 import type {AuthConfig, Logger} from './types.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
-import * as path from 'node:path'
 import {err, ok} from '@bfra.me/es/result'
+import {writeProviderKeyFilesV2} from '@fro-bot/runtime'
 
 /**
  * Provider credentials for an OpenCode V2 Action run (fro-bot/agent#1992, #1993).
@@ -21,10 +22,7 @@ import {err, ok} from '@bfra.me/es/result'
  * - A provider id names a file only after it passes `PROVIDER_ID_PATTERN`; anything else is refused without echoing it.
  */
 
-export interface ProviderKeyEntryV2 {
-  readonly providerId: string
-  readonly key: string
-}
+export type {ProviderKeyEntryV2}
 
 export type CredentialFilesErrorKind =
   'invalid-credential' | 'invalid-provider-id' | 'unsafe-directory' | 'unsupported-credential-type' | 'write-failed'
@@ -48,12 +46,6 @@ export interface CredentialFilesV2 {
  * characters, dots and hyphens (no separator, no `}` that would end a `{file:...}` reference early).
  */
 export const PROVIDER_ID_PATTERN = /^[A-Z0-9][\w.-]*$/i
-
-/**
- * The directory path ends up inside a `{file:<path>}` reference in JSON text, and the server's substitution ends the
- * reference at the first `}`. Keep to a conservative alphabet so nothing needs escaping in either layer.
- */
-const SAFE_DIRECTORY_PATTERN = /^\/[\w./ -]+$/
 
 function fail(kind: CredentialFilesErrorKind, message: string, providerId?: string): CredentialFilesError {
   return {kind, message, ...(providerId === undefined ? {} : {providerId})}
@@ -115,37 +107,21 @@ export async function writeCredentialFilesV2(options: {
     return ok({directory: null, keyFiles: {}})
   }
 
-  const resolvedBase = path.resolve(baseDir)
-  if (!path.isAbsolute(baseDir) || !SAFE_DIRECTORY_PATTERN.test(resolvedBase)) {
+  const written = await writeProviderKeyFilesV2({entries, baseDir, prefix: 'fro-bot-credentials-'})
+  if (!written.success) {
     return err(
-      fail(
-        'unsafe-directory',
-        'The credential directory root must be an absolute path of word characters, dots, hyphens, slashes and spaces',
-      ),
+      written.error.kind === 'unsafe-directory'
+        ? fail(
+            'unsafe-directory',
+            'The credential directory root must be an absolute path of word characters, dots, hyphens, slashes and spaces',
+          )
+        : fail('write-failed', `Could not write the OpenCode V2 credential files (${written.error.code})`),
     )
   }
 
-  let directory: string
-  const keyFiles: Record<string, string> = {}
-  try {
-    await fs.mkdir(resolvedBase, {recursive: true})
-    // `mkdtemp` creates the directory 0700, whatever the umask.
-    directory = await fs.mkdtemp(path.join(resolvedBase, 'fro-bot-credentials-'))
-    for (const {providerId, key} of entries) {
-      const file = path.join(directory, `${providerId}.key`)
-      // `wx`: never follow or overwrite anything already there. The mode is applied at creation, so the key is
-      // never readable by another user, not even for an instant.
-      await fs.writeFile(file, key, {mode: 0o600, flag: 'wx'})
-      keyFiles[providerId] = file
-    }
-  } catch (error) {
-    // The error text of a failed write names a path; only the code is reported.
-    const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'unknown'
-    return err(fail('write-failed', `Could not write the OpenCode V2 credential files (${code})`))
-  }
-
+  const {keyFiles} = written.data
   logger.info('Wrote OpenCode V2 credential files', {providers: Object.keys(keyFiles), count: entries.length})
-  return ok({directory, keyFiles})
+  return ok(written.data)
 }
 
 /**
