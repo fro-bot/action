@@ -4,9 +4,9 @@
  *
  * V2 reads `auth.json` in exactly one place, the legacy-import migration, and a fresh database bootstraps by marking
  * that migration applied without running it. So a spawn that is given no other credential resolves its model with no
- * auth and every request answers 401. Each surface gives the spawn a credential its own way (the workspace provisions
- * it over REST; the Action points the config at a key file with `{file:...}`). This module is the part they share: it
- * decides whether the provider a run needs can authenticate, and refuses when it cannot.
+ * auth and every request answers 401. Both surfaces point the config at key files with `{file:...}`
+ * (`provider-key-files-v2.ts`). This module decides whether the provider a run needs can authenticate, and refuses when
+ * it cannot.
  *
  * - `spawnConfigFromConfig` reads which providers the config already carries an inline credential for. A `{file:...}`
  *   or `{env:...}` reference with a non-empty target counts, because the server substitutes it before it resolves
