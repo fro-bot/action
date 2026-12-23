@@ -519,22 +519,20 @@ describe('startActionOpenCodeV2', () => {
       const OFF_LAUNCHER = '{"version":1,"host":"action","tracing":"off"}'
 
       /**
-       * Starts the Action's server start against the recording binary with the REAL runtime start. `relayDownDuringPort` makes the
-       * source go off while the runtime is picking the port: a microtask queued by the password registration (the first thing the
-       * start does, before its port allocation yields) runs at that yield.
+       * Starts the Action's server start against the recording binary with the REAL runtime start. `relayDownAfterPreparing`
+       * makes the source go off once the Action has prepared the start and before the runtime reads its decision.
        */
       async function spawnChild(spec: {
         readonly tracing: (relay: {down: boolean}) => ActionTracingSource
-        readonly relayDownDuringPort?: boolean
+        readonly relayDownAfterPreparing?: boolean
         readonly relayDownBeforeStart?: boolean
       }) {
         const binary = recordingBinary(root)
         const relay = {down: spec.relayDownBeforeStart === true}
-        let spawning = false
         const {startOpenCodeV2Server} = await import('@fro-bot/runtime')
         const deps = recordingDeps(fakeServer(), {
           startServer: async (spawnOptions, spawnLogger) => {
-            spawning = true
+            if (spec.relayDownAfterPreparing === true) relay.down = true
             return startOpenCodeV2Server({...spawnOptions, timeouts: {agentReadyTimeoutMs: 2000}}, spawnLogger)
           },
         })
@@ -545,13 +543,6 @@ describe('startActionOpenCodeV2', () => {
             workspacePath: root,
             opencodeConfig: OPERATOR_CONFIG,
             tracing: spec.tracing(relay),
-            maskSecret: () => {
-              if (spawning && spec.relayDownDuringPort === true) {
-                queueMicrotask(() => {
-                  relay.down = true
-                })
-              }
-            },
           }),
         )
         if (!fs.existsSync(path.join(root, 'child-launcher.txt')))
@@ -582,12 +573,12 @@ describe('startActionOpenCodeV2', () => {
         ])
       })
 
-      it('gives the child the tracing-off document AND the tracing-off plugin list when the relay goes down while the port is being allocated', async () => {
+      it('gives the child the tracing-off document AND the tracing-off plugin list when the relay goes down after the start is prepared', async () => {
         // #given the child a run with tracing off gets, as the baseline
         const baseline = await spawnChild({tracing: () => ACTION_TRACING_OFF})
 
-        // #when the relay is up while the start is prepared and goes down while the runtime picks the port
-        const child = await spawnChild({tracing: liveSource, relayDownDuringPort: true})
+        // #when the relay is up while the start is prepared and down by the time the runtime spawns
+        const child = await spawnChild({tracing: liveSource, relayDownAfterPreparing: true})
 
         // #then the child holds exactly what a tracing-off run gives it: the off document and the off config, byte for byte
         expect(child.launcher).toBe(OFF_LAUNCHER)

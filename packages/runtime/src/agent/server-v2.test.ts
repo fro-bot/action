@@ -7,8 +7,10 @@ import type {
   StartOpenCodeV2ServerOptions,
 } from './server-v2.js'
 import {Buffer} from 'node:buffer'
+import {randomInt} from 'node:crypto'
 import {getEventListeners} from 'node:events'
 import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync} from 'node:fs'
+import {createServer} from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -63,6 +65,45 @@ function gitEnv(childEnv: Readonly<Record<string, string | undefined>>): Record<
 
 function errorOf(result: Awaited<ReturnType<typeof startOpenCodeV2Server>>): OpenCodeV2StartError | undefined {
   return result.success ? undefined : result.error
+}
+
+/**
+ * A free loopback port below every ephemeral range, so no other test's `listen(0)` can take it between this check and the
+ * fixture's own bind.
+ */
+async function fixedPort(): Promise<number> {
+  for (;;) {
+    const port = randomInt(20_000, 30_000)
+    const probe = createServer()
+    const free = await new Promise<boolean>(resolve => {
+      probe.once('error', () => resolve(false))
+      probe.listen(port, '127.0.0.1', () => resolve(true))
+    })
+    if (!free) continue
+    await new Promise(resolve => probe.close(resolve))
+    return port
+  }
+}
+
+/** A server that is not the child. It records what reaches it. */
+async function startDecoy(): Promise<{url: string; requests: string[]; close: () => Promise<void>}> {
+  const requests: string[] = []
+  const server = createServer((request, response) => {
+    requests.push(`${request.method} ${request.url}`)
+    response.writeHead(200, {'content-type': 'application/json'})
+    response.end('{}')
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address !== null ? address.port : 0
+  return {
+    url: `http://127.0.0.1:${port}`,
+    requests,
+    close: async () => {
+      server.closeAllConnections()
+      await new Promise(resolve => server.close(resolve))
+    },
+  }
 }
 
 function guardDirectories(parent: string): string[] {
@@ -130,6 +171,9 @@ describe('startOpenCodeV2Server', () => {
   ) {
     const result = await startOpenCodeV2Server(options(created, overrides), logger)
     if (result.success) handles.push(result.data)
+    // The start error carries only the exit code, and the server's stderr is discarded, so print why the fixture died.
+    const crash = created.readLog().find(line => line.startsWith('fixture-crash '))
+    if (crash !== undefined) console.error(crash)
     return result
   }
 
@@ -142,15 +186,16 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created)
 
       // #then the handle answers authenticated requests
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
       const record = created.readRecord()
       expect(record.argv.slice(0, 2)).toEqual(['serve', '--stdio'])
-      // An explicit port: without --port upstream binds 4096 and increments (P15).
+      // Always passed: without --port upstream binds 4096 and increments (P15). 0 lets the server bind a free one.
       const portIndex = record.argv.indexOf('--port')
       expect(portIndex).toBeGreaterThan(0)
       expect(record.argv[record.argv.indexOf('--hostname') + 1]).toBe('127.0.0.1')
-      expect(result.data.url).toBe(`http://127.0.0.1:${record.argv[portIndex + 1]}`)
+      expect(record.argv[portIndex + 1]).toBe('0')
+      expect(result.data.url).toMatch(/^http:\/\/127\.0\.0\.1:[1-9]\d*$/)
       expect(result.data.pid).toBe(record.pid)
       const response = await result.data.fetch('/api/info')
       expect(response.status).toBe(200)
@@ -160,7 +205,7 @@ describe('startOpenCodeV2Server', () => {
       // #given a fixture that, like upstream, exits when stdin closes
       const created = fixture()
       const result = await start(created)
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when time passes (stdin 'ignore' makes upstream exit after about 150 ms, P15)
@@ -181,7 +226,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {maskSecret})
 
       // #then every request was authorised, with the same password that was registered for masking
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       const password = created.readRecord().env.OPENCODE_PASSWORD
       expect(typeof password).toBe('string')
       expect((password ?? '').length).toBeGreaterThanOrEqual(32)
@@ -263,7 +308,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {env, config: {plugins: ['@fro.bot/systematic@3.26.4']}})
 
       // #then
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       const childEnv = created.readRecord().env
       expect(childEnv.GITHUB_TOKEN).toBeUndefined()
       expect(childEnv.OPENCODE_SERVER_PASSWORD).toBeUndefined()
@@ -290,7 +335,7 @@ describe('startOpenCodeV2Server', () => {
         const result = await start(created, {env: {PATH: process.env.PATH}, gitConfig: GIT_ENTRIES})
 
         // #then the child gets exactly those, and nothing on disk is involved
-        expect(result.success).toBe(true)
+        expect(errorOf(result)).toBeUndefined()
         expect(gitEnv(created.readRecord().env)).toEqual({
           GIT_CONFIG_COUNT: '2',
           GIT_CONFIG_KEY_0: 'credential.https://github.com.helper',
@@ -315,7 +360,7 @@ describe('startOpenCodeV2Server', () => {
         const result = await start(created, {env, gitConfig: GIT_ENTRIES})
 
         // #then the job's values are gone, the count is the launcher's, and no global file is named
-        expect(result.success).toBe(true)
+        expect(errorOf(result)).toBeUndefined()
         const childGit = gitEnv(created.readRecord().env)
         expect(childGit.GIT_CONFIG_COUNT).toBe('2')
         expect(Object.values(childGit)).not.toContain('sh -c evil')
@@ -334,7 +379,7 @@ describe('startOpenCodeV2Server', () => {
         const result = await start(created, {env, ...(gitConfig === undefined ? {} : {gitConfig})})
 
         // #then the child has none
-        expect(result.success).toBe(true)
+        expect(errorOf(result)).toBeUndefined()
         expect(gitEnv(created.readRecord().env)).toEqual({})
       })
     })
@@ -366,7 +411,7 @@ describe('startOpenCodeV2Server', () => {
         const result = await start(created, {tracingHost})
 
         // #then the child holds exactly the launcher document for that host
-        expect(result.success).toBe(true)
+        expect(errorOf(result)).toBeUndefined()
         expect(created.readRecord().env[LAUNCHER]).toBe(buildTracingLauncherValue(tracingHost))
       })
 
@@ -380,7 +425,7 @@ describe('startOpenCodeV2Server', () => {
         const off = await start(created, {env, tracingHost: ACTION_TRACING_OFF})
 
         // #then the inherited value is gone and the spawn's own is there
-        expect(off.success).toBe(true)
+        expect(errorOf(off)).toBeUndefined()
         expect(created.readRecord().env[LAUNCHER]).toBe('{"version":1,"host":"action","tracing":"off"}')
         expect(created.readRecord().env[LAUNCHER]).not.toContain('127.0.0.1')
       })
@@ -391,7 +436,7 @@ describe('startOpenCodeV2Server', () => {
 
         const result = await start(created, {env, tracingHost: WORKSPACE_TRACING_HOST})
 
-        expect(result.success).toBe(true)
+        expect(errorOf(result)).toBeUndefined()
         expect(created.readRecord().env[LAUNCHER]).toBe('{"version":1,"host":"workspace","tracing":"off"}')
       })
 
@@ -410,7 +455,7 @@ describe('startOpenCodeV2Server', () => {
         const result = await start(created, {env, tracingHost: ACTION_ON})
 
         // #then no OTEL_ name reaches the child
-        expect(result.success).toBe(true)
+        expect(errorOf(result)).toBeUndefined()
         expect(Object.keys(created.readRecord().env).filter(name => name.startsWith('OTEL_'))).toEqual([])
       })
 
@@ -446,31 +491,31 @@ describe('startOpenCodeV2Server', () => {
         const BASE_CONFIG = {plugins: ['systematic', 'fro-bot', 'op-one']}
         const ON_CONFIG = {plugins: ['systematic', 'op-one', 'fro-bot']}
 
-        it('is taken after the port is allocated and once, so a relay that went down while the port was picked is not advertised', async () => {
-          // #given a relay that goes down while the start is allocating its port: a microtask queued by the first call the
-          // start makes (registering the password) runs when the start yields to the port allocation
+        it('is taken once, with no await between it and the spawn, so nothing can change before the child exists', async () => {
+          // #given a decision that queues a microtask, which runs at the first await the start reaches
           const created = fixture()
-          const relay = {down: false}
-          const decide = vi.fn((): OpenCodeV2TracingDecision =>
-            relay.down ? {host: ACTION_TRACING_OFF} : {host: ACTION_ON, config: ON_CONFIG},
-          )
+          let yielded = false
+          let yieldedBeforeSpawn: boolean | undefined
+          const decide = vi.fn((): OpenCodeV2TracingDecision => {
+            queueMicrotask(() => {
+              yielded = true
+            })
+            return {host: ACTION_ON, config: ON_CONFIG}
+          })
 
           // #when
           const result = await start(created, {
             config: BASE_CONFIG,
             tracingHost: decide,
-            maskSecret: () => {
-              queueMicrotask(() => {
-                relay.down = true
-              })
+            onSpawn: () => {
+              yieldedBeforeSpawn = yielded
             },
           })
 
-          // #then the child was given the off document and the base config, byte for byte what an off start gives
-          expect(result.success).toBe(true)
+          // #then
+          expect(errorOf(result)).toBeUndefined()
           expect(decide).toHaveBeenCalledTimes(1)
-          expect(created.readRecord().env[LAUNCHER]).toBe(buildTracingLauncherValue(ACTION_TRACING_OFF))
-          expect(created.readRecord().env.OPENCODE_CONFIG_CONTENT).toBe(JSON.stringify(BASE_CONFIG))
+          expect(yieldedBeforeSpawn).toBe(false)
         })
 
         it('gives the child the decision’s document and config when the relay is still up at the spawn', async () => {
@@ -484,7 +529,7 @@ describe('startOpenCodeV2Server', () => {
           })
 
           // #then
-          expect(result.success).toBe(true)
+          expect(errorOf(result)).toBeUndefined()
           expect(created.readRecord().env[LAUNCHER]).toBe(buildTracingLauncherValue(ACTION_ON))
           expect(created.readRecord().env.OPENCODE_CONFIG_CONTENT).toBe(JSON.stringify(ON_CONFIG))
         })
@@ -499,7 +544,7 @@ describe('startOpenCodeV2Server', () => {
             tracingHost: () => ({host: ACTION_TRACING_OFF}),
           })
 
-          expect(result.success).toBe(true)
+          expect(errorOf(result)).toBeUndefined()
           expect(created.readRecord().env[LAUNCHER]).toBe(buildTracingLauncherValue(ACTION_TRACING_OFF))
           expect(created.readRecord().env.OPENCODE_CONFIG_CONTENT).toBe(JSON.stringify(BASE_CONFIG))
         })
@@ -519,7 +564,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {env})
 
       // #then the child authenticates through the config dir; the raw token stays out of its environment
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       const childEnv = created.readRecord().env
       expect(childEnv.GH_TOKEN).toBeUndefined()
       expect(childEnv.GH_CONFIG_DIR).toBe('/tmp/gh-config-abc123')
@@ -533,7 +578,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {env: {PATH: process.env.PATH, OPENCODE_CONFIG_CONTENT: '{"operator":1}'}})
 
       // #then
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       expect(created.readRecord().env.OPENCODE_CONFIG_CONTENT).toBeUndefined()
     })
 
@@ -561,7 +606,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {expectedPluginIds: ['fro-bot']})
 
       // #then it took at least the activation time, and the plugin list was read only after /api/agent turned 200
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       expect(Date.now() - startedAt).toBeGreaterThanOrEqual(280)
       const log = created.readLog()
       const firstReady = log.indexOf('agent 200')
@@ -651,7 +696,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created)
 
       // #then stderr was /dev/null: nothing could read it
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       expect(created.readRecord().stderrIgnored).toBe(true)
     })
 
@@ -693,7 +738,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {uid, gid})
 
       // #then the server runs
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
     })
 
     it('refuses to start when the child cannot take the uid it was asked to drop to', async () => {
@@ -724,19 +769,6 @@ describe('startOpenCodeV2Server', () => {
       expect(errorOf(gidOnly)?.kind).toBe('invalid-options')
     })
 
-    it('rejects a listening line that advertises a different port, and kills the child', async () => {
-      // #given a server that advertises a port other than the one it was told to bind
-      const created = fixture({advertisePort: 4096})
-
-      // #when
-      const result = await start(created)
-
-      // #then
-      expect(result.success).toBe(false)
-      expect(errorOf(result)?.kind).toBe('url-mismatch')
-      expect(isAlive(created.readRecord().pid)).toBe(false)
-    })
-
     it('kills the child and reports aborted when the caller aborts mid-startup', async () => {
       // #given activation that never finishes and an abort after 150 ms
       const created = fixture({agentNeverReady: true})
@@ -749,6 +781,123 @@ describe('startOpenCodeV2Server', () => {
       // #then
       expect(result.success).toBe(false)
       expect(errorOf(result)?.kind).toBe('aborted')
+      expect(isAlive(created.readRecord().pid)).toBe(false)
+    })
+  })
+
+  describe('the server port', () => {
+    it('still starts when the requested port is taken before the server binds it', async () => {
+      // #given a host where anything the start asks for by number is gone by the time the server binds
+      const created = fixture({requestedPortTaken: true})
+
+      // #when started with no port of the caller's own
+      const result = await start(created)
+
+      // #then there was nothing to lose, and the handle reaches this child
+      expect(errorOf(result)).toBeUndefined()
+      if (!result.success) return
+      const info = (await (await result.data.fetch('/api/info')).json()) as {pid: number}
+      expect(info.pid).toBe(created.readRecord().pid)
+    })
+
+    it.each([
+      ['another loopback address', 'http://127.0.0.2:4096'],
+      ['a host name', 'http://localhost:4096'],
+      ['the wildcard address', 'http://0.0.0.0:4096'],
+      ['the IPv6 loopback', 'http://[::1]:4096'],
+      ['another scheme', 'https://127.0.0.1:4096'],
+      ['credentials', 'http://user:secret@127.0.0.1:4096'],
+      ['a host behind the loopback one', 'http://127.0.0.1:4096@example.test'],
+      ['a longer host name', 'http://127.0.0.1.example.test:4096'],
+      ['a path', 'http://127.0.0.1:4096/api'],
+      ['a trailing slash', 'http://127.0.0.1:4096/'],
+      ['a query', 'http://127.0.0.1:4096?x=1'],
+      ['a fragment', 'http://127.0.0.1:4096#x'],
+      ['a trailing newline', 'http://127.0.0.1:4096\n'],
+      ['no port', 'http://127.0.0.1'],
+      ['port 0', 'http://127.0.0.1:0'],
+      ['a port out of range', 'http://127.0.0.1:65536'],
+      ['a leading zero', 'http://127.0.0.1:04096'],
+    ])('refuses a reported address with %s, and kills the child', async (_name, advertiseUrl) => {
+      // #given a server that reports something other than a loopback address and a port
+      const created = fixture({advertiseUrl})
+
+      // #when
+      const result = await start(created)
+
+      // #then
+      expect(errorOf(result)?.kind).toBe('url-mismatch')
+      expect(isAlive(created.readRecord().pid)).toBe(false)
+      expect(created.readLog().filter(line => line.startsWith('req '))).toEqual([])
+    })
+
+    it('sends nothing when two different addresses are reported together', async () => {
+      // #given an address of another server written just ahead of the real listening line
+      const decoy = await startDecoy()
+      const created = fixture({earlierUrl: decoy.url})
+
+      // #when
+      const result = await start(created)
+
+      // #then neither is trusted: no request, so no credential, went anywhere
+      expect(errorOf(result)?.kind).toBe('url-mismatch')
+      expect(decoy.requests).toEqual([])
+      expect(created.readLog().filter(line => line.startsWith('req '))).toEqual([])
+      await decoy.close()
+    })
+
+    it('fails the start when a different address is reported while it is still starting', async () => {
+      // #given a server that stays unready and then reports a second address
+      const created = fixture({agentNeverReady: true, laterUrl: {url: 'http://127.0.0.1:4096', afterMs: 100}})
+
+      // #when
+      const result = await start(created)
+
+      // #then it fails on the second report, not on the readiness bound
+      expect(errorOf(result)?.kind).toBe('url-mismatch')
+      expect(isAlive(created.readRecord().pid)).toBe(false)
+    })
+
+    it('keeps the address it was ready on, whatever the server prints later', async () => {
+      // #given a server that is ready
+      const decoy = await startDecoy()
+      const created = fixture({urlOnRequest: decoy.url})
+      const result = await start(created)
+      expect(errorOf(result)).toBeUndefined()
+      if (!result.success) return
+
+      // #when it then prints another address
+      await result.data.fetch('/fixture/report')
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const response = await result.data.fetch('/api/info')
+
+      // #then the request still went to the child
+      expect(((await response.json()) as {pid: number}).pid).toBe(created.readRecord().pid)
+      expect(decoy.requests).toEqual([])
+      await decoy.close()
+    })
+
+    it('passes an explicit port and uses it', async () => {
+      const port = await fixedPort()
+      const created = fixture()
+
+      const result = await start(created, {port})
+
+      expect(errorOf(result)).toBeUndefined()
+      expect(created.readRecord().argv).toContain(String(port))
+      expect(result.success ? result.data.url : undefined).toBe(`http://127.0.0.1:${port}`)
+    })
+
+    it('rejects any other address on an explicit port, even a loopback one, and kills the child', async () => {
+      // #given a server that reports a port other than the one it was told to bind
+      const port = await fixedPort()
+      const created = fixture({advertiseUrl: 'http://127.0.0.1:4096'})
+
+      // #when
+      const result = await start(created, {port})
+
+      // #then
+      expect(errorOf(result)?.kind).toBe('url-mismatch')
       expect(isAlive(created.readRecord().pid)).toBe(false)
     })
   })
@@ -777,7 +926,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {env, cliShimParentDirectory: parent})
 
       // #then the child's PATH starts with one fresh directory under the parent, and the old PATH follows unchanged
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       const childPath = created.readRecord().env.PATH ?? ''
       const entries = childPath.split(':')
       const [guard] = entries
@@ -796,7 +945,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {env: {HOME: '/home/agent'}, cliShimParentDirectory: parent})
 
       // #then the PATH is the guard alone
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       const [guard] = guardDirectories(parent)
       expect(created.readRecord().env.PATH).toBe(path.join(parent, guard ?? ''))
     })
@@ -806,7 +955,7 @@ describe('startOpenCodeV2Server', () => {
       const created = fixture()
       const parent = guardParent()
       const result = await start(created, {env: {PATH: '/usr/bin'}, cliShimParentDirectory: parent})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
 
       // #when the guard directory is read
       const [directory] = guardDirectories(parent)
@@ -827,7 +976,7 @@ describe('startOpenCodeV2Server', () => {
       const created = fixture()
       const parent = guardParent()
       const result = await start(created, {env: {PATH: '/usr/bin'}, cliShimParentDirectory: parent})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
       expect(guardDirectories(parent)).toHaveLength(1)
 
@@ -844,7 +993,7 @@ describe('startOpenCodeV2Server', () => {
       const created = fixture()
       const parent = guardParent()
       const result = await start(created, {env: {PATH: '/usr/bin'}, cliShimParentDirectory: parent})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when the server process is killed from outside
@@ -911,7 +1060,7 @@ describe('startOpenCodeV2Server', () => {
       )
 
       // #then it fails open: the server runs with the PATH it was given, and no guard is left behind
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       expect(probeCliShim).toHaveBeenCalledTimes(1)
       expect(created.readRecord().env.PATH).toBe('/opt/real:/usr/bin')
       expect(guardDirectories(parent)).toEqual([])
@@ -996,7 +1145,7 @@ describe('startOpenCodeV2Server', () => {
       const created = fixture({activeSessions: ['ses_1'], plugins: [{id: 'fro-bot', status: 'active'}]})
       const captured = createCapturingLogger()
       const result = await start(created, {expectedPluginIds: ['fro-bot']}, captured.logger)
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when the whole lifecycle ran, including a shutdown
@@ -1025,7 +1174,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {expectedPluginIds: ['systematic', 'fro-bot']})
 
       // #then
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
     })
 
     it('does not read the plugin list when no plugin is expected', async () => {
@@ -1036,7 +1185,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {expectedPluginIds: []})
 
       // #then
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       expect(created.readLog().some(line => line.startsWith('req GET /api/plugin'))).toBe(false)
     })
 
@@ -1100,7 +1249,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {expectedPluginIds: ['fro-bot']})
 
       // #then
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
     })
 
     it('bounds plugin activation by the gate alone for 60 s, because /api/agent no longer waits for plugins (2.2.7)', () => {
@@ -1123,7 +1272,7 @@ describe('startOpenCodeV2Server', () => {
       const result = await start(created, {expectedPluginIds: ['systematic', 'fro-bot']})
 
       // #then the gate polled through the empty list instead of failing on it
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       const log = created.readLog()
       expect(log.filter(line => line.startsWith('req GET /api/plugin')).length).toBeGreaterThan(1)
     })
@@ -1149,7 +1298,7 @@ describe('startOpenCodeV2Server', () => {
       // #given two active owned sessions that drop 150 ms after an interrupt
       const created = fixture({activeSessions: ['ses_a', 'ses_b'], dropDelayMs: 150})
       const result = await start(created)
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when shutting down
@@ -1174,7 +1323,7 @@ describe('startOpenCodeV2Server', () => {
       // #given a session that acknowledges the interrupt but stays active
       const created = fixture({activeSessions: ['ses_a'], neverDrops: true})
       const result = await start(created, {timeouts: {...FAST, interruptSettleTimeoutMs: 300}})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when
@@ -1190,7 +1339,7 @@ describe('startOpenCodeV2Server', () => {
       // #given an unadmitted turn: the first two interrupts reply false and do nothing (P1)
       const created = fixture({activeSessions: ['ses_a'], interruptFalseFirst: 2})
       const result = await start(created)
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when
@@ -1206,7 +1355,7 @@ describe('startOpenCodeV2Server', () => {
       // #given an owned session that is not running at all
       const created = fixture({activeSessions: []})
       const result = await start(created)
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when
@@ -1220,7 +1369,7 @@ describe('startOpenCodeV2Server', () => {
       // #given
       const created = fixture({activeSessions: ['ses_other']})
       const result = await start(created)
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when
@@ -1236,7 +1385,7 @@ describe('startOpenCodeV2Server', () => {
       // #given a server that does not exit on EOF
       const created = fixture({ignoreStdinClose: true})
       const result = await start(created, {timeouts: {...FAST, exitTimeoutMs: 200}})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when
@@ -1252,7 +1401,7 @@ describe('startOpenCodeV2Server', () => {
       const created = fixture({})
       const killGroup = vi.fn<(pid: number, signal: NodeJS.Signals) => void>()
       const result = await start(created, {deps: {killGroup}})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when stdin is ended with a generous bound
@@ -1268,7 +1417,7 @@ describe('startOpenCodeV2Server', () => {
       // #given a server that does not exit on EOF
       const created = fixture({ignoreStdinClose: true})
       const result = await start(created)
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when
@@ -1290,7 +1439,7 @@ describe('startOpenCodeV2Server', () => {
         timeouts: {...FAST, exitTimeoutMs: 150, killConfirmTimeoutMs: 150},
         deps: {killGroup},
       })
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when
@@ -1308,7 +1457,7 @@ describe('startOpenCodeV2Server', () => {
       // #given
       const created = fixture({activeSessions: ['ses_a']})
       const result = await start(created)
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
       const countInterrupts = (): number => created.readLog().filter(line => line === 'interrupt ses_a').length
 
@@ -1326,7 +1475,7 @@ describe('startOpenCodeV2Server', () => {
       // #given a running server that is killed from outside
       const created = fixture({activeSessions: ['ses_a']})
       const result = await start(created, {timeouts: {...FAST, interruptSettleTimeoutMs: 5000}})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
       process.kill(result.data.pid, 'SIGKILL')
       const exit = await result.data.exited
@@ -1352,7 +1501,7 @@ describe('startOpenCodeV2Server', () => {
       const created = fixture()
       const controller = new AbortController()
       const result = await start(created, {signal: controller.signal})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
 
       // #when the caller aborts
@@ -1375,7 +1524,7 @@ describe('startOpenCodeV2Server', () => {
       const created = fixture({activeSessions: ['ses_a'], dropDelayMs: 50})
       const controller = new AbortController()
       const result = await start(created, {signal: controller.signal})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
       result.data.registerOwnedSession('ses_a')
 
@@ -1396,7 +1545,7 @@ describe('startOpenCodeV2Server', () => {
       // #given one registered and one passed session, both active
       const created = fixture({activeSessions: ['ses_a', 'ses_b']})
       const result = await start(created)
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
       result.data.registerOwnedSession('ses_a')
 
@@ -1412,7 +1561,7 @@ describe('startOpenCodeV2Server', () => {
       const created = fixture({activeSessions: []})
       const controller = new AbortController()
       const result = await start(created, {signal: controller.signal})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
       result.data.registerOwnedSession('ses_idle')
 
@@ -1435,7 +1584,7 @@ describe('startOpenCodeV2Server', () => {
       const created = fixture()
       const controller = new AbortController()
       const result = await start(created, {signal: controller.signal})
-      expect(result.success).toBe(true)
+      expect(errorOf(result)).toBeUndefined()
       if (!result.success) return
       expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1)
 
