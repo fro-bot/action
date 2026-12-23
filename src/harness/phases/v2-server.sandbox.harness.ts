@@ -301,7 +301,7 @@ export interface ScriptedSessionOptions extends ScriptedServerInput {
  */
 export async function startScriptedSession(options: ScriptedSessionOptions): Promise<OpenCodeV2ServerHandle> {
   const {provider, workspace} = options
-  // Through the lifecycle's launch, as the Action does: the attempt is registered before port allocation, and a teardown
+  // Through the lifecycle's launch, as the Action does: the attempt is registered before any other event runs, and a teardown
   // that begins waits for it. Starting the server directly would bypass what the suite is meant to prove.
   const launched = await options.lifecycle.launch(async context => {
     const result = await startOpenCodeV2Server(
