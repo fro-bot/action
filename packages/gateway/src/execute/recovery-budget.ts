@@ -13,7 +13,7 @@ export const REPO_QUIESCENCE_TIMEOUT_MS = 4_000
 /**
  * Worst-case wall-clock cost of one whole automatic-recovery attempt: the quiescence check, TWO token
  * mints (one for `/recover`, one for the follow-up `update`, which mints its own), then every workspace
- * call (`totalRecoveryCeilingMs`: preview, recover with its dispose, the backup lookup, the follow-up
+ * call (`totalRecoveryCeilingMs`: preview, recover, the backup lookup, the follow-up
  * `update`), each at the ceiling the client is configured with (else the defaults). A run with less
  * budget left than this must not start one it could not finish.
  */

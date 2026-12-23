@@ -746,7 +746,7 @@ describe('checkout preparation: automatic recovery is gated', () => {
     vi.clearAllMocks()
   })
 
-  it("keeps today's refusal, calling nothing, when the run budget is one below the required sum (574s by default)", async () => {
+  it("keeps today's refusal, calling nothing, when the run budget is one below the required sum (569s by default)", async () => {
     // #given a run budget one millisecond under quiescence + two token mints + preview + recover + dispose + lookup + update
     // #when
     const run = await launchRecoveryRun({updates: [DIRTY], runTimeoutMs: totalRecoveryBudgetMs() - 1})

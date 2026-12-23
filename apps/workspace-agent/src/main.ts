@@ -3,19 +3,19 @@
  *
  * Starts the Hono HTTP server on 0.0.0.0:9100.
  * Starts the bearer-token proxy on 0.0.0.0:9200 (sandbox-net reachable).
- * Supervises the stock OpenCode V2 server bound to 127.0.0.1:54321 (loopback only).
+ * Runs no OpenCode server by itself: the gateway starts and stops one per run through :9100, each bound to its own
+ * loopback port and reachable only through the :9200 proxy.
  * Handles SIGTERM gracefully with a 25s drain window.
  *
  * The module top level is a thin entrypoint guard — all startup work lives in
- * the exported `startWorkspaceAgent(deps)` function so the env → supervisor
- * readiness-timeout wiring is assertable without binding real ports.
+ * the exported `startWorkspaceAgent(deps)` function so the startup wiring is
+ * assertable without binding real ports.
  */
 
 import type {AddressInfo} from 'node:net'
 import type {ServerType} from '@hono/node-server'
-import type {CreateInstanceDisposerV2Options, InstanceDisposer} from './opencode-instance-v2.js'
 import type {OpencodeProxyHandle, OpencodeProxyV2Options} from './opencode-proxy-v2.js'
-import type {RunSupervisedOpencodeV2Options} from './opencode-server-v2.js'
+import type {OpencodeRunsV2, OpencodeRunsV2Options} from './opencode-server-v2.js'
 import type {ReconcileRecoveryJournalsOnStartupDeps} from './recover.js'
 import type {ProxyListeningRef, ServerDeps} from './server.js'
 import type {JournalReconciliationLogger, ReconcileUpdateJournalsOnStartupDeps} from './update.js'
@@ -28,9 +28,8 @@ import {serve} from '@hono/node-server'
 import {asyncCleanupAllAskpassDirs} from './clone.js'
 import {readReadyTimeoutMs, readSecret, readUpdateNetworkConfig} from './config.js'
 import {readImageOpencodeVersion} from './opencode-generation.js'
-import {createInstanceDisposerV2} from './opencode-instance-v2.js'
 import {createOpencodeProxyV2} from './opencode-proxy-v2.js'
-import {createUpstreamCredentials, runSupervisedOpencodeV2} from './opencode-server-v2.js'
+import {createOpencodeRunsV2} from './opencode-server-v2.js'
 import {reconcileRecoveryJournalsOnStartup} from './recover.js'
 import {createApp} from './server.js'
 import {reconcileUpdateJournalsOnStartup} from './update.js'
@@ -38,10 +37,6 @@ import {reconcileUpdateJournalsOnStartup} from './update.js'
 const PORT = 9100
 const HOST = '0.0.0.0'
 const DRAIN_MS = 25_000
-const OPENCODE_PORT = 54321
-const OPENCODE_HOSTNAME = '127.0.0.1'
-/** Loopback URL of the OpenCode server: the :9200 proxy's upstream, and where instance disposal is sent. */
-const OPENCODE_UPSTREAM_URL = `http://${OPENCODE_HOSTNAME}:${OPENCODE_PORT}`
 const PROXY_PORT = 9200
 const WORKSPACE_REPOS_ROOT = '/workspace/repos'
 
@@ -80,14 +75,11 @@ export type ServeFn = (
   listeningListener?: (info: AddressInfo) => void,
 ) => ServerType
 
-/** Factory for the OpenCode proxy: bearer in, the current server's Basic credential out. */
+/** Factory for the OpenCode proxy: bearer and run id in, that run's server and Basic credential out. */
 export type CreateOpencodeProxyFn = (options: OpencodeProxyV2Options) => OpencodeProxyHandle
 
-/** Supervisor runner function. */
-export type RunSupervisedOpencodeFn = (options: RunSupervisedOpencodeV2Options) => Promise<void>
-
-/** Factory for the best-effort OpenCode location evictor. */
-export type CreateInstanceDisposerFn = (options: CreateInstanceDisposerV2Options) => InstanceDisposer
+/** Factory for the holder of the per-run OpenCode servers. */
+export type CreateOpencodeRunsFn = (options: OpencodeRunsV2Options) => OpencodeRunsV2
 
 /** Secret reader function. */
 export type ReadSecretFn = (name: string) => string
@@ -123,10 +115,10 @@ export interface WorkspaceAgentDeps {
    */
   readonly serveFn?: ServeFn
   /**
-   * Supervised OpenCode runner. Defaults to the real `runSupervisedOpencodeV2`.
+   * Per-run OpenCode holder. Defaults to the real `createOpencodeRunsV2`.
    * Injected for testing to avoid spawning real processes.
    */
-  readonly runSupervisedOpencodeFn?: RunSupervisedOpencodeFn
+  readonly createOpencodeRunsFn?: CreateOpencodeRunsFn
   /**
    * OpenCode proxy factory. Defaults to the real `createOpencodeProxyV2`.
    * Injected for testing to avoid binding real ports.
@@ -158,20 +150,15 @@ export interface WorkspaceAgentDeps {
    * derived once from env — without needing to drive a real HTTP request through the bound app.
    */
   readonly createAppFn?: CreateAppFn
-  /**
-   * Instance-disposer factory. Defaults to the real `createInstanceDisposerV2`. Injected so a test can
-   * assert which upstream and readiness predicate startup wires, without a real OpenCode.
-   */
-  readonly createInstanceDisposerFn?: CreateInstanceDisposerFn
 }
 
 /**
- * Start the workspace-agent: Hono server, bearer proxy, then supervised OpenCode.
+ * Start the workspace-agent: Hono server, bearer proxy, then accept OpenCode starts.
  *
  * All startup work that was previously at module top-level lives here so the
- * env → supervisor readiness-timeout wiring is assertable via injected deps.
+ * startup wiring is assertable via injected deps.
  *
- * **Startup order (reordered so OpenCode is never spawned before the control ports are bound):**
+ * **Startup order (no OpenCode is ever spawned before the control ports are bound):**
  * 1. Read env (readReadyTimeoutMs, readSecret) — BEFORE any server bind
  * 2. serve() — Hono HTTP server on :9100, AWAITED until actually listening, a bind 'error', or
  *    SERVER_LISTEN_TIMEOUT_MS elapses (whichever comes first) — the latter two exit(1)
@@ -179,10 +166,9 @@ export interface WorkspaceAgentDeps {
  *    A failed bind is FATAL (exitFn(1), same as the :9100 failure below): once OpenCode runs
  *    unprivileged (uid 10001) a control port nobody holds is a port it can take, including the
  *    gateway's bearer token headed for :9200.
- * 4. runSupervisedOpencode() — supervised OpenCode lifecycle (fire-and-forget), spawned as the
- *    unprivileged agent uid ONLY once both control ports above are already bound — once OpenCode
- *    runs unprivileged it is just another process on the box, and must never have a window where
- *    it could win a race to bind 9100 or 9200 before the real listeners do
+ * 4. opencodeRuns.open() — boot checks (fire-and-forget), ONLY once both control ports above are
+ *    already bound. A start is refused until it is done, so an OpenCode process (the unprivileged
+ *    agent uid) never exists while it could win a race to bind 9100 or 9200 first
  * 5. Wire SIGTERM/SIGINT shutdown handlers
  */
 /**
@@ -229,25 +215,20 @@ export async function startWorkspaceAgent(deps: WorkspaceAgentDeps = {}): Promis
   const {
     env = process.env,
     serveFn = serve,
-    runSupervisedOpencodeFn = runSupervisedOpencodeV2,
+    createOpencodeRunsFn = createOpencodeRunsV2,
     createOpencodeProxyFn = createOpencodeProxyV2,
     readSecretFn = readSecret,
     exitFn = code => process.exit(code),
     reconcileUpdateJournalsFn = reconcileUpdateJournalsOnStartup,
     reconcileRecoveryJournalsFn = reconcileRecoveryJournalsOnStartup,
     createAppFn = createApp,
-    createInstanceDisposerFn = createInstanceDisposerV2,
   } = deps
 
-  // Supervisor writes all status transitions here; /healthz and /readyz read it.
+  // The run holder writes all status transitions here; /healthz and /readyz read it.
   const opencodeStatus = {status: 'starting' as 'starting' | 'ready' | 'down' | 'degraded'}
 
   // /readyz requires BOTH opencodeStatus === 'ready' AND proxyListening.listening === true.
   const proxyListeningRef: ProxyListeningRef = {listening: false}
-
-  // detached:true puts the child in its own process group — it does NOT inherit SIGTERM
-  // from the parent on container stop, so we must abort explicitly to avoid orphaning it.
-  const opencodeController = new AbortController()
 
   // Hoisted above every use (including startup journal reconciliation, below, which runs before
   // the :9100 bind) so there is exactly one logger object for the whole process, not one built
@@ -262,16 +243,13 @@ export async function startWorkspaceAgent(deps: WorkspaceAgentDeps = {}): Promis
   const opencodeReadyTimeoutMs = readReadyTimeoutMs(env)
 
   // The OpenCode version the image carries, reported on /healthz and /readyz: the gateway admits a run only when it
-  // is a V2 version. An image that does not bake a V2 version is fatal: the supervisor spawns a stock V2 server.
+  // is a V2 version. An image that does not bake a V2 version is fatal: the service spawns stock V2 servers.
   const image = readImageOpencodeVersion(env)
   if (!image.success) {
     console.error('workspace-agent: cannot start — invalid OpenCode image version', {message: image.error})
     return exitFn(1)
   }
   const opencodeVersion = image.data.version
-  // One holder for the whole process: the runner publishes the ready server's credential, the proxy and the
-  // disposer read it.
-  const upstreamCredentials = createUpstreamCredentials()
 
   // Read the control-API bearer once, before any server bind, and reuse it for both the Hono
   // app's auth middleware (every route but /healthz and /readyz) and the 9200 OpenCode proxy
@@ -319,19 +297,22 @@ export async function startWorkspaceAgent(deps: WorkspaceAgentDeps = {}): Promis
   // doc comment has the full rationale) — never read again per-request.
   const updateNetworkConfig = readUpdateNetworkConfig(env)
 
+  // One holder for the whole process: the control API starts and stops servers through it, the proxy asks it where a
+  // run's requests go. It spawns nothing until a start.
+  const opencodeRuns = createOpencodeRunsFn({
+    rootDir: WORKSPACE_REPOS_ROOT,
+    logger: opencodeLogger,
+    statusRef: opencodeStatus,
+    readyTimeoutMs: opencodeReadyTimeoutMs,
+  })
+
   const app = createAppFn({
     opencodeStatus,
     proxyListening: proxyListeningRef,
     auth: {kind: 'bearer', token},
     updateNetworkConfig,
     logger: opencodeLogger,
-    // After a successful recovery, drop OpenCode's cached instance for the replaced checkout. Only
-    // while the supervisor reports it ready: before that (or while it is down) there is no instance.
-    instanceDisposer: createInstanceDisposerFn({
-      upstreamUrl: OPENCODE_UPSTREAM_URL,
-      credentials: upstreamCredentials,
-      isRunning: () => opencodeStatus.status === 'ready',
-    }),
+    opencodeRuns,
     opencodeVersion,
   })
 
@@ -398,9 +379,8 @@ export async function startWorkspaceAgent(deps: WorkspaceAgentDeps = {}): Promis
     // Reuses the `token` read once, above, before any server bind — see that comment.
     proxy = createOpencodeProxyFn({
       token,
-      upstreamUrl: OPENCODE_UPSTREAM_URL,
       logger: opencodeLogger,
-      credentials: upstreamCredentials,
+      resolveRun: runId => opencodeRuns.target(runId),
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
@@ -435,9 +415,9 @@ export async function startWorkspaceAgent(deps: WorkspaceAgentDeps = {}): Promis
     }
   })
 
-  // AWAIT the :9200 bind attempt to SETTLE (success or failure) before spawning OpenCode. A
+  // AWAIT the :9200 bind attempt to SETTLE (success or failure) before any start is accepted. A
   // failed bind is FATAL, the same as the :9100 failure above — log and exitFn(1) WITHOUT ever
-  // calling runSupervisedOpencodeFn. This predates the uid split: it used to leave the process in
+  // opening the run holder. This predates the uid split: it used to leave the process in
   // a "degraded mode" (clone API on :9100 still serving) because a stuck bind was only an
   // availability problem. Now that OpenCode runs unprivileged (uid 10001), an unbound :9200 is a
   // free port the agent can bind itself and receive the gateway's bearer token on — degraded mode
@@ -455,25 +435,14 @@ export async function startWorkspaceAgent(deps: WorkspaceAgentDeps = {}): Promis
       return exitFn(1)
     })
 
-  // Fire-and-forget: supervisor writes status transitions to opencodeStatus.
-  // On respawn exhaustion it lands in 'degraded' (clone API still alive; /readyz → 503).
-  // Spawned only now — AFTER :9100 is confirmed listening and the :9200 bind attempt has
-  // settled — so an unprivileged OpenCode process (uid 10001) can never win a race to bind
-  // either control port first.
-  const opencodeRun = runSupervisedOpencodeFn({
-    rootDir: WORKSPACE_REPOS_ROOT,
-    logger: opencodeLogger,
-    statusRef: opencodeStatus,
-    credentials: upstreamCredentials,
-    signal: opencodeController.signal,
-    port: OPENCODE_PORT,
-    readyTimeoutMs: opencodeReadyTimeoutMs,
-  })
-  const opencodeServerPromise = opencodeRun.catch((error: unknown) => {
-    // Unexpected supervisor crash (should not happen — supervisor catches internally).
+  // Fire-and-forget: opens the run holder, which writes status transitions to opencodeStatus. Only now — AFTER :9100
+  // is confirmed listening and the :9200 bind has settled — so an unprivileged OpenCode process (uid 10001) can never
+  // win a race to bind either control port first.
+  opencodeRuns.open().catch((error: unknown) => {
+    // Unexpected (boot reports a broken config or blob through the status).
     opencodeStatus.status = 'down'
     const message = error instanceof Error ? error.message : String(error)
-    console.error('workspace-agent: opencode supervisor crashed unexpectedly', {message})
+    console.error('workspace-agent: opencode boot failed unexpectedly', {message})
   })
 
   function shutdown(signal: string): void {
@@ -487,9 +456,13 @@ export async function startWorkspaceAgent(deps: WorkspaceAgentDeps = {}): Promis
       process.exit(1)
     }, DRAIN_MS)
 
-    // Explicit abort required: detached child is in its own process group and
-    // does not inherit SIGTERM from the parent; abort reaps it via the runtime's killProcessGroup.
-    opencodeController.abort()
+    // Each server is a detached child in its own process group, so it does not inherit SIGTERM from the parent. This
+    // interrupts, stops and reaps every one, so the service waits for it (inside the drain window) before it closes
+    // the proxy and exits.
+    const opencodeStopped = opencodeRuns.close().catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      console.error('workspace-agent: stopping the OpenCode servers failed', {message})
+    })
 
     const cleanupProxy = async (): Promise<void> => {
       if (proxy !== undefined) {
@@ -499,10 +472,6 @@ export async function startWorkspaceAgent(deps: WorkspaceAgentDeps = {}): Promis
       }
       return Promise.resolve()
     }
-
-    // The abort starts an interrupt-then-close teardown that outlives the abort call, so the service waits for it
-    // (inside the drain window) before it closes the proxy and exits.
-    const opencodeStopped: Promise<void> = opencodeServerPromise
 
     asyncCleanupAllAskpassDirs()
       .catch(() => {
@@ -530,12 +499,6 @@ export async function startWorkspaceAgent(deps: WorkspaceAgentDeps = {}): Promis
 
   process.on('SIGTERM', () => shutdown('SIGTERM'))
   process.on('SIGINT', () => shutdown('SIGINT'))
-
-  // Suppress unused-variable warning — the promise is fire-and-forget.
-  // Errors are already handled in the .catch() above (which sets status to 'down').
-  opencodeServerPromise.catch(() => {
-    // Already handled above; this suppresses the linter.
-  })
 }
 
 // ── Entrypoint guard ──────────────────────────────────────────────────────────

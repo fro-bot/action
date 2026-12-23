@@ -179,7 +179,7 @@ function makeRunMentionDeps(): MentionDeps['run'] {
     previewRecovery: vi.fn(),
     recover: vi.fn(),
     listBackups: vi.fn(),
-    recoveryBudgetMs: 574_000,
+    recoveryBudgetMs: 569_000,
   }
 }
 

@@ -339,7 +339,7 @@ services:
     # Port model:
     #   9100 — Hono API (/healthz, /clone) — sandbox-net only, no host mapping
     #   9200 — OpenCode bearer-token proxy — sandbox-net only, no host mapping
-    #   54321 — raw OpenCode SDK server — loopback (127.0.0.1) ONLY, not published
+    #   per-run raw OpenCode servers — loopback (127.0.0.1) ONLY, a free port each, not published
     # No `ports:` entries: all access is container-to-container on sandbox-net.
     networks:
       - sandbox-net
@@ -350,8 +350,9 @@ services:
         max-size: 10m
         max-file: '3'
     healthcheck:
-      # /healthz returns 200 once the Hono clone API is up, independently of
-      # OpenCode readiness (it reports opencode: ready|starting|down in the body).
+      # /healthz returns 200 once the Hono clone API is up. No OpenCode server runs
+      # until a run starts one; the body reports whether a start can be accepted
+      # (opencode: ready|starting|down|degraded).
       # localhost is in NO_PROXY so this probe does not traverse mitmproxy.
       test: [CMD-SHELL, 'curl -fsS http://127.0.0.1:9100/healthz || exit 1']
       interval: 10s

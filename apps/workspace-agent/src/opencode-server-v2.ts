@@ -1,34 +1,33 @@
 /**
- * OpenCode V2 server lifecycle for the workspace-agent: `main.ts` supervises the stock OpenCode the image carries.
+ * OpenCode V2 servers for the workspace-agent: one server per run, started and stopped on the gateway's request.
  *
  * Spawn, password, readiness, plugin gate and shutdown come from `@fro-bot/runtime/workspace-v2`
  * (`startOpenCodeV2Server`). This module adds what only the workspace needs:
  *
  * - the child runs as the unprivileged agent identity with an environment built from an allowlist;
- * - every spawn gets a fresh database directory, so nothing a session wrote survives a respawn and V2 has no
- *   execution claim to resume after a restart;
- * - the per-spawn Basic credential is published to the proxy through a holder, before readiness flips to ready;
- * - the effective permission rules are checked after the plugin gate, and a server that fails the check never serves;
- * - each spawn gets the provider keys as private files its config references, never through the database, and a
- *   server whose model provider has no credential never serves (opencode-credentials-v2.ts, fro-bot/agent#1992);
- * - on shutdown every session still active is interrupted (reason `user`) before stdin closes.
+ * - each run has its own database directory, key files and loopback port, and its server's working directory is the
+ *   run's repository checkout. A repository has at most one server at a time, and no server exists without a run;
+ * - a server is offered to the proxy only after the plugin, permission and credential gates have passed, and one that
+ *   fails a gate never serves (opencode-credentials-v2.ts, fro-bot/agent#1992);
+ * - stopping a run interrupts what is active (reason `user`) before stdin closes, and answers once the process has
+ *   exited;
+ * - a server that dies is reported and not restarted.
  *
  * SECURITY INVARIANTS:
- * 1. The server binds 127.0.0.1 only. The :9200 bearer proxy is the sole externally reachable surface.
- * 2. The server password lives inside the runtime handle and the holder's provider function. It is never logged,
- *    never put in the environment of anything but the spawn, and never serialised with the holder.
- * 3. A failed start, a failed gate or an unexpected exit clears the credential at once, so the proxy fails closed
- *    instead of forwarding with a password the next server does not hold.
- * 4. Bounded respawn: max attempts, with a stable-run reset.
+ * 1. Each server binds 127.0.0.1 only. The :9200 bearer proxy is the sole externally reachable surface.
+ * 2. A server password lives inside its runtime handle. It is never logged and never put in the environment of anything
+ *    but its own spawn.
+ * 3. `target` hands out a server's address and credential only while that server is ready: a stop or an unexpected exit
+ *    withdraws it at once, so the proxy never sends a credential to a process this service did not start.
+ * 4. The service is root and a database directory is agent-writable, so it is removed entry by entry, never walked.
  */
 
 import type {OpenCodeV2ServerHandle, Logger as RuntimeLogger} from '@fro-bot/runtime/workspace-v2'
 import type {CredentialResult, PreparedKeyFiles, ProviderKeyEntry, SpawnConfig} from './opencode-credentials-v2.js'
-import type {Logger} from './types.js'
-import {chmod, mkdir, mkdtemp, chown as nodeChown, rm} from 'node:fs/promises'
+import type {Logger, RunTarget, StartRunRequest, StartRunResult, StopRunResult} from './types.js'
+import {chmod, mkdir, mkdtemp, chown as nodeChown, readdir, rm, rmdir, stat, unlink} from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
-import {setTimeout as sleep} from 'node:timers/promises'
 
 import {
   buildWorkspaceConfigV2,
@@ -63,24 +62,28 @@ import {
   prepareKeyFiles,
   spawnConfigFromMergedConfig,
   verifyCredentialGate,
+  WORKSPACE_OPENCODE_V2_KEY_DIR,
 } from './opencode-credentials-v2.js'
 
-/** OpenCode status values (mirrors server.ts OpencodeStatus + degraded). */
+/**
+ * `ready` means a start can be accepted; `starting` that boot is not finished; `degraded` that the config or the
+ * credential blob is broken; `down` that the service is stopping.
+ */
 export type SupervisedOpencodeStatus = 'starting' | 'ready' | 'down' | 'degraded'
 
-/** Mutable status reference updated by the supervisor. */
+/** Mutable status reference updated by the run holder. */
 export interface SupervisedStatusRef {
   status: SupervisedOpencodeStatus
 }
 
 /**
- * Where per-spawn database directories live. Root-owned and never agent-writable: the service creates it, so a
- * path the agent can influence is never the target of a root-privileged `rm` or `chown`. The parent
+ * Where the runs' database directories live. Root-owned and never agent-writable: the service creates it, so a
+ * path the agent can influence is never the target of a root-privileged `chown`. The parent
  * `/var/lib/workspace-agent` is created by deploy/workspace.Dockerfile next to the service's own home.
  */
 export const WORKSPACE_OPENCODE_V2_DB_DIR = '/var/lib/workspace-agent/opencode-v2-db'
 
-/** The file name inside a spawn directory (probe P15: V2 names it `opencode.db` on the release channel). */
+/** The file name inside a run directory (probe P15: V2 names it `opencode.db` on the release channel). */
 const DATABASE_FILE_NAME = 'opencode.db'
 
 /** The plugin specs the image installs at build time, in the order the config lists them. */
@@ -91,8 +94,6 @@ export const WORKSPACE_V2_PLUGIN_SPECS: readonly string[] = [
 
 /** The ids `GET /api/plugin` must list active after spawn (probe P13: matched by id, never by presence). */
 export const WORKSPACE_V2_EXPECTED_PLUGIN_IDS: readonly string[] = [SYSTEMATIC_V2_PLUGIN_ID, FRO_BOT_PLUGIN_ID]
-
-const OPENCODE_PORT = 54_321
 
 /** Where the entrypoint reads the root-only provider credential blob from when `WORKSPACE_OPENCODE_AUTH_FILE` is unset. */
 export const DEFAULT_WORKSPACE_AUTH_FILE = '/run/workspace-agent/secrets/workspace_opencode_auth'
@@ -142,9 +143,9 @@ export function buildOpencodeV2Env(parentEnv: NodeJS.ProcessEnv, databasePath: s
   return env
 }
 
-// ── Fresh database per spawn ───────────────────────────────────────────────────
+// ── Run directories ────────────────────────────────────────────────────────────
 
-export interface PrepareFreshDatabaseOptions {
+export interface PrepareRunDatabaseOptions {
   /** Defaults to `WORKSPACE_OPENCODE_V2_DB_DIR`. */
   readonly baseDir?: string
   /** Defaults to the agent uid (identity.ts). */
@@ -156,97 +157,95 @@ export interface PrepareFreshDatabaseOptions {
 }
 
 /**
- * Gives the next spawn an empty database directory and returns the database path inside it.
+ * Gives one run an empty database directory and returns the database path inside it.
  *
- * Everything under `baseDir` is removed first, so no spawn inherits what an earlier one wrote. The base directory
- * is recreated root-owned and mode 0711: the agent can traverse it to reach its own directory but can neither list
- * nor modify it. The per-spawn directory is created by `mkdtemp` under that root-owned parent, so the path the
- * `chown` acts on cannot be swapped for a symlink by the agent.
+ * The base directory is root-owned and mode 0711: the agent can traverse it to reach a run's directory but can neither
+ * list nor modify it. The run directory is created by `mkdtemp` under that root-owned parent, so the path the `chown`
+ * acts on cannot be swapped for a symlink by the agent.
  */
-export async function prepareFreshDatabase(options: PrepareFreshDatabaseOptions = {}): Promise<string> {
+export async function prepareRunDatabase(options: PrepareRunDatabaseOptions = {}): Promise<string> {
   const {baseDir = WORKSPACE_OPENCODE_V2_DB_DIR, uid = AGENT_UID, gid = AGENT_GID, chown = nodeChown} = options
-  await rm(baseDir, {recursive: true, force: true})
   await mkdir(baseDir, {recursive: true, mode: 0o711})
   // `mkdir` applies the umask; the mode the agent needs is exact.
   await chmod(baseDir, 0o711)
-  const spawnDir = await mkdtemp(path.join(baseDir, 'spawn-'))
-  await chown(spawnDir, uid, gid)
-  await chmod(spawnDir, 0o700)
-  return path.join(spawnDir, DATABASE_FILE_NAME)
+  const runDir = await mkdtemp(path.join(baseDir, 'run-'))
+  await chown(runDir, uid, gid)
+  await chmod(runDir, 0o700)
+  return path.join(runDir, DATABASE_FILE_NAME)
 }
 
-// ── Credential holder ──────────────────────────────────────────────────────────
+function errorCode(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'unknown'
+}
 
 /**
- * The Basic credential of the server that is currently ready, read by the proxy on every request. It stores a
- * provider function, not a string, so serialising the holder (or a log line that includes it) cannot leak it, and
- * a rotated value is picked up without re-wiring the proxy.
+ * Removes a run's database directory. Its owner is the agent, which can plant links and directories in it (also from
+ * another run's server), so the root service never walks it: each entry is unlinked by name, which removes a link and
+ * never follows one. A planted directory stays until the boot sweep, when no agent process exists.
  */
-export interface UpstreamCredentials {
-  /** The `Authorization` header value to inject, or undefined while no server is ready. */
-  readonly authorization: () => string | undefined
-  readonly set: (provider: () => string) => void
-  readonly clear: () => void
-}
-
-export function createUpstreamCredentials(): UpstreamCredentials {
-  let provider: (() => string) | undefined
-  return {
-    authorization: () => provider?.(),
-    set: next => {
-      provider = next
-    },
-    clear: () => {
-      provider = undefined
-    },
+export async function removeRunDirectory(databasePath: string, logger: Logger): Promise<void> {
+  const runDir = path.dirname(databasePath)
+  try {
+    for (const name of await readdir(runDir)) await unlink(path.join(runDir, name)).catch(() => undefined)
+    await rmdir(runDir)
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return
+    logger.warn('opencode-server-v2: could not remove a run directory', {code: errorCode(error)})
   }
 }
 
-// ── Supervisor ─────────────────────────────────────────────────────────────────
+/** Removes what a killed service left behind. Only for boot: no server, and so no agent process, exists then. */
+export async function clearRunLeftovers(directories: readonly string[], logger: Logger): Promise<void> {
+  for (const directory of directories) {
+    try {
+      await rm(directory, {recursive: true, force: true})
+    } catch (error) {
+      logger.warn('opencode-server-v2: could not remove leftover run files', {code: errorCode(error)})
+    }
+  }
+}
+
+// ── Runs ───────────────────────────────────────────────────────────────────────
 
 type StartServerFn = typeof startOpenCodeV2Server
 type VerifyRulesFn = typeof verifyPermissionRules
 
-export interface RunSupervisedOpencodeV2Deps {
+export interface OpencodeRunsV2Deps {
   readonly startServer: StartServerFn
   readonly verifyRules: VerifyRulesFn
-  /** Returns the database path for the next spawn. Default: `prepareFreshDatabase()`. */
+  /** Returns the database path for the next run, in a directory of its own. Default: `prepareRunDatabase()`. */
   readonly prepareDatabase: () => Promise<string>
+  /** Removes every run directory, once, at boot. Default: both base directories. */
+  readonly clearLeftovers: () => Promise<void>
   /**
    * Returns the raw provider credential blob, or null when none is provisioned (a clone-only deployment). May throw
    * for an unreadable file. Default: the hardened root-only secret read of `WORKSPACE_OPENCODE_AUTH_FILE`.
    */
   readonly readAuthBlob: () => string | null
-  /** Writes the key files of the next spawn, removing any earlier ones. Default: `prepareKeyFiles()`. */
+  /** Writes the key files of one server start. Default: `prepareKeyFiles()`. */
   readonly prepareKeyFiles: (entries: readonly ProviderKeyEntry[]) => Promise<CredentialResult<PreparedKeyFiles>>
   /**
-   * The model and the inline-authenticated providers the NEXT spawn will see. Called once per spawn, after the server
-   * is up, because the file is agent-writable and a later spawn may load a different one. May throw for an unreadable
+   * The model and the inline-authenticated providers the NEXT server will see. Called once per start, after the server
+   * is up, because the file is agent-writable and a later server may load a different one. May throw for an unreadable
    * or malformed config. Default: the merged `opencode.json` the entrypoint wrote.
    */
   readonly readSpawnConfig: () => SpawnConfig
   /**
-   * The installed Systematic `skills/` directory the image baked, or none when it is not on disk. Called once, before the
-   * config is built. Default: the cache the image build filled, at the pinned Systematic version.
+   * The installed Systematic `skills/` directory the image baked, or none when it is not on disk. Called once, at boot.
+   * Default: the cache the image build filled, at the pinned Systematic version.
    */
   readonly resolveBundledSkillsDirs: (logger: RuntimeLogger) => Promise<readonly string[]>
 }
 
-export interface RunSupervisedOpencodeV2Options {
-  /** The repos root, used as the server's working directory and the location the gates ask about. */
+export interface OpencodeRunsV2Options {
+  /** The repos root: a run's checkout is `<rootDir>/<owner>/<repo>`. */
   readonly rootDir: string
   readonly logger: Logger
-  /** Mutable status reference: the supervisor writes transitions here. */
+  /** Mutable status reference: boot and shutdown write transitions here. */
   readonly statusRef: SupervisedStatusRef
-  /** Published to the proxy on every spawn, before `statusRef` flips to ready. */
-  readonly credentials: UpstreamCredentials
-  /** Aborting stops the supervisor and runs the interrupt-then-close shutdown. */
-  readonly signal?: AbortSignal
   /** Service environment the allowlisted child environment is sourced from. Default: `process.env`. */
   readonly parentEnv?: NodeJS.ProcessEnv
-  /** Default: 54321, where the :9200 proxy expects the upstream. */
-  readonly port?: number
-  /** Per-phase readiness bound for each attempt (listen, `/api/info`, plugin activation). Default 60000. */
+  /** Per-phase readiness bound for each start (listen, `/api/info`, plugin activation). Default 60000. */
   readonly readyTimeoutMs?: number
   /** Bound on each runtime request and on the permission-gate read, headers and body together. Default 5000. */
   readonly requestTimeoutMs?: number
@@ -254,13 +253,42 @@ export interface RunSupervisedOpencodeV2Options {
   readonly binaryPath?: string
   /** Literal absolute directories outside the checkout that stay reachable without a prompt. Default none. */
   readonly allowedExternalDirectories?: readonly string[]
-  /** Maximum spawn attempts (initial plus respawns). Default 4. */
-  readonly maxAttempts?: number
-  readonly initialBackoffMs?: number
-  readonly maxBackoffMs?: number
-  /** Uptime after ready that counts as a stable run and resets the attempt budget. Default 60000. */
-  readonly stableReadyResetMs?: number
-  readonly deps?: Partial<RunSupervisedOpencodeV2Deps>
+  readonly deps?: Partial<OpencodeRunsV2Deps>
+}
+
+export interface OpencodeRunsV2 {
+  /** Boot: clears leftovers and checks what can be checked without a server. Starts are refused until it is done. */
+  readonly open: () => Promise<void>
+  /** Starts the run's server and answers when it is ready. Safe to repeat. */
+  readonly start: (request: StartRunRequest) => Promise<StartRunResult>
+  /** Interrupts, stops and confirms the exit of the run's server, also one still starting. Safe to repeat. */
+  readonly stop: (runId: string) => Promise<StopRunResult>
+  /** Where the proxy sends the run's requests. Read on every request. */
+  readonly target: (runId: string) => RunTarget
+  /** Service shutdown: refuses new starts and stops every server. */
+  readonly close: () => Promise<void>
+}
+
+interface RunningServer {
+  readonly handle: OpenCodeV2ServerHandle
+  /** Removes the run's files. Call only once the process is gone. */
+  readonly release: () => Promise<void>
+}
+
+/** One registered run. Its mutable fields are the lifecycle; only this module writes them. */
+interface Run {
+  readonly runId: string
+  /** `owner/repo`. */
+  readonly repository: string
+  readonly directory: string
+  /** Aborted by a stop: it cancels a start in flight and the gates. */
+  readonly abort: AbortController
+  /** `unconfirmed`: the process may still be alive, so the repository stays held. */
+  phase: 'starting' | 'ready' | 'exited' | 'stopping' | 'unconfirmed'
+  /** Settles when the start has finished either way, never rejects. */
+  started?: Promise<StartRunResult>
+  server?: RunningServer
+  stopping?: Promise<StopRunResult>
 }
 
 /** The merged config the entrypoint writes and the server loads as its global config. */
@@ -321,9 +349,9 @@ async function untilAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T
 }
 
 /**
- * Every session still active on this spawn. The database is fresh per spawn, so every session on the server belongs
- * to this run. Fail-soft: a listing that cannot be read leaves the shutdown with nothing to interrupt, and the
- * process is still stopped.
+ * Every session still active on this server. A server runs one run, so every active session on it belongs to that run.
+ * Fail-soft: a listing that cannot be read leaves the shutdown with nothing to interrupt, and the process is still
+ * stopped.
  */
 async function listActiveSessionIds(handle: OpenCodeV2ServerHandle, logger: Logger): Promise<readonly string[]> {
   try {
@@ -352,28 +380,30 @@ function configWithKeyFiles(
   return {...content, provider: provider.data}
 }
 
-export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Options): Promise<void> {
+/** What every server shares, decided once at boot. */
+interface Boot {
+  readonly config: Readonly<Record<string, unknown>>
+  readonly expectations: Parameters<VerifyRulesFn>[1]
+  readonly keyEntries: readonly ProviderKeyEntry[]
+}
+
+export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRunsV2 {
   const {
     rootDir,
     logger,
     statusRef,
-    credentials,
-    signal,
     parentEnv = process.env,
-    port = OPENCODE_PORT,
     readyTimeoutMs = 60_000,
     requestTimeoutMs = REQUEST_TIMEOUT_MS,
     binaryPath = OPENCODE_EXECUTABLE_PATH,
     allowedExternalDirectories = [],
-    maxAttempts = 4,
-    initialBackoffMs = 1000,
-    maxBackoffMs = 10_000,
-    stableReadyResetMs = 60_000,
   } = options
   const {
     startServer = startOpenCodeV2Server,
     verifyRules = verifyPermissionRules,
-    prepareDatabase = async () => prepareFreshDatabase(),
+    prepareDatabase = async () => prepareRunDatabase(),
+    clearLeftovers = async () =>
+      clearRunLeftovers([WORKSPACE_OPENCODE_V2_DB_DIR, WORKSPACE_OPENCODE_V2_KEY_DIR], logger),
     readAuthBlob = () => readOptionalSecretBlob(authFilePath(parentEnv)),
     readSpawnConfig = () => readSpawnConfigFromFile(),
     prepareKeyFiles: prepareKeys = async (entries: readonly ProviderKeyEntry[]) => prepareKeyFiles({entries, logger}),
@@ -382,88 +412,56 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
   } = options.deps ?? {}
 
   const runtimeLogger = toRuntimeLogger(logger)
+  const runs = new Map<string, Run>()
+  let boot: Boot | undefined
+  let closed = false
 
-  // Clears the keys a killed service left behind, before anything can return. A failure is not fatal here: it is logged
-  // with its errno code where it happens.
-  await prepareKeys([])
-
-  // A skill reads its own references and runs its own scripts from the Systematic package the image installed. That
-  // directory is outside the checkout, so without an exception every read raises a Discord approval. The exact
-  // directory (the installer's generation directory is a timestamp) is read from the cache the image build filled.
-  //
-  // The exception also lets the agent write there during its run: the cache is owned by uid 10001, who installed it
-  // (deploy/scripts/install-opencode-v2-plugins.sh drops to that uid), so the directory is writable by the agent and a
-  // change persists until the container is recreated. The `edit`/`write`/`patch` tools are denied for it
-  // (permission-rules-v2.ts `bundledSkillsDirectories`); a shell command is not, and nothing but the agent's own
-  // container reads what it writes. Not found (a harness-only image, a cache that was cleared): the ask stays.
-  const bundledSkillsDirectories = await resolveBundledSkillsDirs(runtimeLogger)
-  if (bundledSkillsDirectories.length === 0) {
-    logger.warn('opencode-server-v2: the bundled Systematic skills directory was not found; skill reads will ask', {
-      systematicVersion: DEFAULT_SYSTEMATIC_VERSION,
-    })
-  }
-
-  // The config is the same for every attempt, and a config that cannot be built is not a transient failure.
-  const built = buildWorkspaceConfigV2(
-    {plugins: WORKSPACE_V2_PLUGIN_SPECS, allowedExternalDirectories, bundledSkillsDirectories},
-    runtimeLogger,
-  )
-  if (!built.success) {
-    credentials.clear()
-    statusRef.status = 'degraded'
-    logger.error('opencode-server-v2: cannot build the workspace config', {message: built.error})
-    return
-  }
-
-  // The credential blob is a static root-only secret, so an unreadable or malformed one is not a transient failure
-  // either: nothing is spawned, and the status says why. Errors name the provider id or the file path, never a key.
-  let keyEntries: readonly ProviderKeyEntry[] = []
-  try {
-    const rawBlob = readAuthBlob()
-    if (rawBlob !== null) {
-      const parsed = parseAuthBlob(rawBlob)
-      if (!parsed.success) {
-        credentials.clear()
-        statusRef.status = 'degraded'
-        logger.error('opencode-server-v2: provider credential blob is unusable', {
-          kind: parsed.error.kind,
-          message: parsed.error.message,
-        })
-        return
-      }
-      keyEntries = parsed.data
+  /** The config and the credential blob are static, so a failure here is final: no start is ever accepted. */
+  const readBoot = async (): Promise<Boot | undefined> => {
+    // A skill reads its own references and runs its own scripts from the Systematic package the image installed. That
+    // directory is outside the checkout, so without an exception every read raises a Discord approval. The exact
+    // directory (the installer's generation directory is a timestamp) is read from the cache the image build filled.
+    //
+    // The exception also lets the agent write there during its run: the cache is owned by uid 10001, who installed it
+    // (deploy/scripts/install-opencode-v2-plugins.sh drops to that uid), so the directory is writable by the agent and a
+    // change persists until the container is recreated. The `edit`/`write`/`patch` tools are denied for it
+    // (permission-rules-v2.ts `bundledSkillsDirectories`); a shell command is not, and nothing but the agent's own
+    // container reads what it writes. Not found (a harness-only image, a cache that was cleared): the ask stays.
+    const bundledSkillsDirectories = await resolveBundledSkillsDirs(runtimeLogger)
+    if (bundledSkillsDirectories.length === 0) {
+      logger.warn('opencode-server-v2: the bundled Systematic skills directory was not found; skill reads will ask', {
+        systematicVersion: DEFAULT_SYSTEMATIC_VERSION,
+      })
     }
-  } catch (error) {
-    credentials.clear()
-    statusRef.status = 'degraded'
-    logger.error('opencode-server-v2: cannot read the provider credential blob', {
-      message: error instanceof Error ? error.message : 'unknown',
-    })
-    return
+    const built = buildWorkspaceConfigV2(
+      {plugins: WORKSPACE_V2_PLUGIN_SPECS, allowedExternalDirectories, bundledSkillsDirectories},
+      runtimeLogger,
+    )
+    if (!built.success) {
+      logger.error('opencode-server-v2: cannot build the workspace config', {message: built.error})
+      return undefined
+    }
+    const shared = {config: built.data.content, expectations: built.data.expectations}
+    // Errors name the provider id or the file path, never a key.
+    try {
+      const rawBlob = readAuthBlob()
+      if (rawBlob === null) return {...shared, keyEntries: []}
+      const parsed = parseAuthBlob(rawBlob)
+      if (parsed.success) return {...shared, keyEntries: parsed.data}
+      logger.error('opencode-server-v2: provider credential blob is unusable', {
+        kind: parsed.error.kind,
+        message: parsed.error.message,
+      })
+    } catch (error) {
+      logger.error('opencode-server-v2: cannot read the provider credential blob', {
+        message: error instanceof Error ? error.message : 'unknown',
+      })
+    }
+    return undefined
   }
-  let attempt = 1
-  let backoffMs = initialBackoffMs
-  /** Deletes the current spawn's key files. Called as soon as its server is gone. */
-  let removeKeyFiles: () => Promise<void> = async () => undefined
-  // One listener for the whole lifetime, however many respawns: it aborts a start in flight and wakes a ready wait.
-  // `startAbort` exists ONLY while a start is in flight. The signal given to the runtime spawn governs the server for
-  // its whole life, and aborting it after the start runs the handle's own shutdown with no sessions to interrupt;
-  // that shutdown is memoized, so it would win over the supervisor's interrupt-then-close. Once the server is
-  // running, only the supervisor stops it.
-  let startAbort: AbortController | undefined
-  let wake: () => void = () => undefined
-  const aborted = new Promise<void>(resolve => {
-    wake = resolve
-  })
-  const onAbort = (): void => {
-    startAbort?.abort()
-    wake()
-  }
-  signal?.addEventListener('abort', onAbort, {once: true})
 
-  /** Interrupt what is running, then close stdin and confirm the exit. Never throws. */
-  const stopServer = async (handle: OpenCodeV2ServerHandle): Promise<void> => {
-    credentials.clear()
+  /** Interrupt what is running, then close stdin and confirm the exit. False when the exit was not confirmed. */
+  const stopServer = async (handle: OpenCodeV2ServerHandle): Promise<boolean> => {
     const ownedSessionIds = await listActiveSessionIds(handle, logger)
     try {
       const result = await handle.shutdown({ownedSessionIds})
@@ -472,35 +470,27 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
         interrupted: result.interrupts.stopped.length,
         unconfirmed: result.interrupts.unconfirmed.length,
       })
+      return result.exit.outcome !== 'unconfirmed'
     } catch (error) {
       logger.error('opencode-server-v2: shutdown failed', {message: error instanceof Error ? error.message : 'unknown'})
+      return false
     }
-  }
-
-  // A function, not a repeated property read: TypeScript would otherwise narrow `signal.aborted` across the awaits.
-  const isAborted = (): boolean => signal?.aborted === true
-
-  /** Waits out the backoff, abortably. Returns false when the supervisor was aborted. */
-  const backoff = async (): Promise<boolean> => {
-    if (backoffMs > 0 && !isAborted()) {
-      await sleep(backoffMs, undefined, {signal}).catch(() => undefined)
-    }
-    if (isAborted()) return false
-    backoffMs = Math.min(backoffMs * 2, maxBackoffMs)
-    return true
   }
 
   /**
-   * Gates on the model this spawn will use. Runs once per spawn, after the server is up, and reads the merged config
-   * fresh each time: the file is agent-writable, so a replacement spawn can load a different model than the one before
-   * it, and the gate must check the one this server loaded.
+   * Gates on the model this server will use, reading the merged config fresh: the file is agent-writable, so a later
+   * server can load a different model than an earlier one, and the gate must check the one this server loaded.
    *
    * The gate checks the provider of the effective model (from the overlay or the env, whichever the merge chose). With
    * no model (a clone-only deployment) there is no request it could fail, so it checks the providers in the blob
-   * instead, and with neither it has nothing to check and does not block readiness. A provider with a key file, or
-   * whose merged config carries an inline credential setting, needs no stored connection.
+   * instead, and with neither it has nothing to check. A provider with a key file, or whose merged config carries an
+   * inline credential setting, needs no stored connection.
    */
-  const credentialStep = async (serving: OpenCodeV2ServerHandle): Promise<CredentialResult<unknown>> => {
+  const credentialStep = async (
+    serving: OpenCodeV2ServerHandle,
+    keyEntries: readonly ProviderKeyEntry[],
+    signal: AbortSignal,
+  ): Promise<CredentialResult<unknown>> => {
     let spawnConfig: SpawnConfig
     try {
       spawnConfig = readSpawnConfig()
@@ -519,55 +509,97 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
       logger.info('opencode-server-v2: no model or provider credentials configured, credential gate skipped')
       return {success: true, data: []}
     }
-    const request = {handle: serving, requestTimeoutMs, ...(signal === undefined ? {} : {signal})}
     return verifyCredentialGate({
-      ...request,
+      handle: serving,
+      requestTimeoutMs,
+      signal,
       providers: requiredProviders,
       configuredAuth: [...spawnConfig.authenticatedProviders, ...keyEntries.map(entry => entry.providerId)],
     })
   }
 
-  try {
-    while (attempt <= maxAttempts) {
-      if (isAborted()) return
+  /** Spawns the run's server and passes it through the gates. A failure leaves no process and no file. */
+  const launch = async (
+    run: Run,
+    {config, expectations, keyEntries}: Boot,
+  ): Promise<{readonly server: RunningServer} | {readonly failure: StartRunResult}> => {
+    const {signal} = run.abort
+    const context = {runId: run.runId, repository: run.repository}
+    let handle: OpenCodeV2ServerHandle | undefined
+    let databasePath: string | undefined
+    let removeKeys = async (): Promise<void> => undefined
+    let died = false
+    // Once, however many callers: the exit handler and a stop can both ask. Runs after the server's exit, so a database
+    // that has to outlive the run is read before this.
+    let released: Promise<void> | undefined
+    const removeFiles = async (): Promise<void> => {
+      await removeKeys()
+      if (databasePath !== undefined) await removeRunDirectory(databasePath, logger)
+    }
+    const release = async (): Promise<void> => {
+      released ??= removeFiles()
+      return released
+    }
+    const abandon = async (failure: StartRunResult): Promise<{readonly failure: StartRunResult}> => {
+      // Read before `stopServer`, whose own shutdown ends the process.
+      const exitedByItself = died
+      if (handle !== undefined && !(await stopServer(handle))) run.phase = 'unconfirmed'
+      await release()
+      if (signal.aborted) return {failure: {ok: false, error: 'stopped'}}
+      return {failure: exitedByItself ? {ok: false, error: 'server-exited'} : failure}
+    }
+    // A function, not a repeated property read: TypeScript would otherwise narrow `signal.aborted` across the awaits.
+    const isStopped = (): boolean => signal.aborted
+    const stopped = async (): Promise<{readonly failure: StartRunResult}> => abandon({ok: false, error: 'stopped'})
 
-      // Fail closed before every spawn: not ready, and no credential for the proxy to forward with.
-      statusRef.status = 'starting'
-      credentials.clear()
-      logger.info('opencode-server-v2: supervisor spawning', {rootDir, attempt, maxAttempts})
+    try {
+      const isCheckout = await stat(run.directory).then(
+        entry => entry.isDirectory(),
+        () => false,
+      )
+      if (!isCheckout) return await abandon({ok: false, error: 'no-checkout'})
 
-      let handle: OpenCodeV2ServerHandle | undefined
+      databasePath = await prepareDatabase()
+      const keys = await prepareKeys(keyEntries)
+      if (!keys.success) {
+        logger.error('opencode-server-v2: cannot write the provider key files', {
+          ...context,
+          message: keys.error.message,
+        })
+        return await abandon({ok: false, error: 'prepare-failed'})
+      }
+      removeKeys = keys.data.remove
+      if (keyEntries.length > 0) {
+        logger.info('opencode-server-v2: provider credentials provisioned', {
+          providers: Object.keys(keys.data.keyFiles),
+          count: keyEntries.length,
+        })
+      }
+      // A stop during preparation found no start in flight to cancel, so nothing else ends this one.
+      if (isStopped()) return await stopped()
+
+      // The signal given to the runtime spawn governs the server for its whole life, and aborting it after the start
+      // runs the handle's own shutdown with no sessions to interrupt; that shutdown is memoized, so it would win over
+      // `stopServer`. So the spawn gets its own signal, forwarded only while the start is in flight.
+      const startAbort = new AbortController()
+      const cancelStart = (): void => startAbort.abort()
+      signal.addEventListener('abort', cancelStart, {once: true})
+      let started: Awaited<ReturnType<StartServerFn>>
       try {
-        const databasePath = await prepareDatabase()
-        // An abort during preparation found no start in flight to cancel, so nothing else stops this attempt.
-        if (isAborted()) return
-        const keys = await prepareKeys(keyEntries)
-        if (!keys.success) throw new Error(keys.error.message)
-        removeKeyFiles = keys.data.remove
-        const config = configWithKeyFiles(built.data.content, keys.data.keyFiles)
-        if (keyEntries.length > 0) {
-          logger.info('opencode-server-v2: provider credentials provisioned', {
-            providers: Object.keys(keys.data.keyFiles),
-            count: keyEntries.length,
-          })
-        }
-        if (isAborted()) return
-        const startController = new AbortController()
-        startAbort = startController
-        const started = await startServer(
+        started = await startServer(
           {
             binaryPath,
-            directory: rootDir,
+            // The server's working directory is also the location of a request that names none, so it is the run's own
+            // checkout. 2.6.6 loads neither `.env` nor `bunfig.toml` from it, and project config is off.
+            directory: run.directory,
             expectedPluginIds: WORKSPACE_V2_EXPECTED_PLUGIN_IDS,
             // The plugin stays off in the workspace; the spawn writes the launcher variable that says so.
             tracingHost: WORKSPACE_TRACING_HOST,
-            config,
+            config: configWithKeyFiles(config, keys.data.keyFiles),
             env: buildOpencodeV2Env(parentEnv, databasePath),
-            // The guard for the agent's `opencode` command (#2369) goes beside the database: `<base>/spawn-x/opencode.db`
-            // names the root-owned base directory, which the agent can traverse but not write and which every spawn
-            // empties first, so a guard a crashed service left is gone at the next start.
+            // The guard for the agent's `opencode` command (#2369) goes in the root-owned base directory
+            // (`<base>/run-x/opencode.db`), which the agent can traverse but not write.
             cliShimParentDirectory: path.dirname(path.dirname(databasePath)),
-            port,
             uid: AGENT_UID,
             gid: AGENT_GID,
             timeouts: {
@@ -580,142 +612,200 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
               exitTimeoutMs: 5000,
               killConfirmTimeoutMs: 2000,
             },
-            signal: startController.signal,
+            signal: startAbort.signal,
           },
           runtimeLogger,
         )
-        startAbort = undefined
-        if (started.success) {
-          handle = started.data
-        } else if (isAborted()) {
-          return
-        } else {
+      } finally {
+        signal.removeEventListener('abort', cancelStart)
+      }
+      if (!started.success) {
+        if (started.error.cleanup === 'unconfirmed') run.phase = 'unconfirmed'
+        if (!isStopped()) {
           logger.warn('opencode-server-v2: start failed', {
-            attempt,
+            ...context,
             kind: started.error.kind,
             message: started.error.message,
             ...(started.error.plugins === undefined ? {} : {plugins: started.error.plugins}),
           })
         }
-      } catch (error) {
-        startAbort = undefined
-        logger.error('opencode-server-v2: start threw', {
-          attempt,
-          message: error instanceof Error ? error.message : 'unknown',
-        })
+        return await abandon({ok: false, error: 'server-start-failed', reason: started.error.kind})
       }
+      const serving = started.data
+      handle = serving
+      serving.exited.then(
+        () => {
+          died = true
+        },
+        () => undefined,
+      )
 
-      if (handle !== undefined) {
-        const serving = handle
-        // The effective rules are the source of truth: a server whose rules do not hold never serves.
-        const gate = await verifyRules(
-          {
-            listAgents: async () => {
-              // One bound for headers and body, joined with service cancellation: the handle's raw fetch has none.
-              const bound = AbortSignal.timeout(requestTimeoutMs)
-              const gateSignal = signal === undefined ? bound : AbortSignal.any([signal, bound])
-              const read = async (): Promise<unknown> => {
-                const response = await serving.fetch('/api/agent', {signal: gateSignal})
-                if (!response.ok) throw new Error(`HTTP ${response.status}`)
-                return response.json()
-              }
-              return untilAborted(gateSignal, read())
-            },
+      // The effective rules are the source of truth: a server whose rules do not hold never serves.
+      const gate = await verifyRules(
+        {
+          listAgents: async () => {
+            // One bound for headers and body, joined with the stop signal: the handle's raw fetch has none.
+            const gateSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)])
+            const read = async (): Promise<unknown> => {
+              const response = await serving.fetch('/api/agent', {signal: gateSignal})
+              if (!response.ok) throw new Error(`HTTP ${response.status}`)
+              return response.json()
+            }
+            return untilAborted(gateSignal, read())
           },
-          built.data.expectations,
-          runtimeLogger,
-        )
-        if (!gate.success) {
-          logger.error('opencode-server-v2: permission gate failed', {
-            attempt,
-            kind: gate.error.kind,
-            message: gate.error.message,
-          })
-          await stopServer(handle)
-          handle = undefined
-        }
-      }
-
-      if (handle !== undefined) {
-        const serving = handle
-        const gated = await credentialStep(serving)
-        if (!gated.success && isAborted()) {
-          // The service is stopping: the request was cut short by the abort, not refused. A clean stop, not a failure.
-          await stopServer(handle)
-          return
-        }
-        if (!gated.success) {
-          logger.error('opencode-server-v2: credential gate failed', {
-            attempt,
-            kind: gated.error.kind,
-            message: gated.error.message,
-            ...(gated.error.providers === undefined ? {} : {providers: gated.error.providers}),
-          })
-          await stopServer(handle)
-          handle = undefined
-        }
-      }
-
-      if (handle !== undefined) {
-        if (isAborted()) {
-          await stopServer(handle)
-          return
-        }
-        // Credential first, status second: a request admitted the moment /readyz reports ready must carry it.
-        credentials.set(handle.authorizationHeader)
-        statusRef.status = 'ready'
-        const readyAt = Date.now()
-        logger.info('opencode-server-v2: ready', {attempt, pid: handle.pid})
-
-        const outcome = await Promise.race([
-          handle.exited.then(() => 'exited' as const),
-          aborted.then(() => 'aborted' as const),
-        ])
-        if (outcome === 'aborted') {
-          await stopServer(handle)
-          return
-        }
-
-        // Unexpected exit: not ready, and the dead server's password and key files go with it.
-        credentials.clear()
-        statusRef.status = 'starting'
-        await removeKeyFiles()
-        const wasStable = Date.now() - readyAt >= stableReadyResetMs
-        if (wasStable) {
-          logger.info('opencode-server-v2: stable run detected — resetting respawn budget', {attempt})
-          attempt = 1
-          backoffMs = initialBackoffMs
-        }
-        if (attempt < maxAttempts) {
-          logger.warn('opencode-server-v2: server exited after becoming ready — respawning', {attempt, maxAttempts})
-          if (!(await backoff())) return
-          attempt++
-          continue
-        }
-        statusRef.status = 'degraded'
-        logger.error('opencode-server-v2: supervisor exhausted attempts after post-ready exit', {attempt, maxAttempts})
-        return
-      }
-
-      // This attempt did not produce a serving server.
-      await removeKeyFiles()
-      if (attempt < maxAttempts) {
-        logger.warn('opencode-server-v2: attempt failed, will respawn', {
-          attempt,
-          nextAttempt: attempt + 1,
-          maxAttempts,
+        },
+        expectations,
+        runtimeLogger,
+      )
+      if (isStopped()) return await stopped()
+      if (!gate.success) {
+        logger.error('opencode-server-v2: permission gate failed', {
+          ...context,
+          kind: gate.error.kind,
+          message: gate.error.message,
         })
-        if (!(await backoff())) return
-        attempt++
-        continue
+        return await abandon({ok: false, error: 'permission-gate'})
       }
-      statusRef.status = 'degraded'
-      logger.error('opencode-server-v2: supervisor exhausted all attempts', {attempt, maxAttempts})
-      return
+
+      const gated = await credentialStep(serving, keyEntries, signal)
+      // A request cut short by a stop was not refused.
+      if (isStopped()) return await stopped()
+      if (!gated.success) {
+        logger.error('opencode-server-v2: credential gate failed', {
+          ...context,
+          kind: gated.error.kind,
+          message: gated.error.message,
+          ...(gated.error.providers === undefined ? {} : {providers: gated.error.providers}),
+        })
+        const error = gated.error.kind === 'model-config-invalid' ? 'model-config-invalid' : 'credential-missing'
+        return await abandon({ok: false, error})
+      }
+      if (died) return await abandon({ok: false, error: 'server-exited'})
+      logger.info('opencode-server-v2: ready', {...context, pid: serving.pid})
+      return {server: {handle: serving, release}}
+    } catch (error) {
+      logger.error('opencode-server-v2: start threw', {
+        ...context,
+        message: error instanceof Error ? error.message : 'unknown',
+      })
+      return abandon({ok: false, error: 'prepare-failed'})
     }
-  } finally {
-    signal?.removeEventListener('abort', onAbort)
-    // Every return above has stopped its server.
-    await removeKeyFiles()
+  }
+
+  const begin = async (run: Run, shared: Boot): Promise<StartRunResult> => {
+    const launched = await launch(run, shared)
+    if ('failure' in launched) {
+      if (run.phase !== 'unconfirmed') runs.delete(run.runId)
+      return launched.failure
+    }
+    const {server} = launched
+    run.server = server
+    server.handle.exited.then(
+      async () => {
+        // A stop in progress owns the cleanup.
+        if (run.phase === 'starting' || run.phase === 'stopping') return
+        logger.error('opencode-server-v2: server exited unexpectedly', {
+          runId: run.runId,
+          repository: run.repository,
+        })
+        run.phase = 'exited'
+        await server.release()
+      },
+      () => undefined,
+    )
+    // A stop that arrived with the last gate shuts this server down; the start it cut short does not report success.
+    if (run.abort.signal.aborted) return {ok: false, error: 'stopped'}
+    run.phase = 'ready'
+    return {ok: true}
+  }
+
+  const teardown = async (run: Run): Promise<StopRunResult> => {
+    const hadExited = run.phase === 'exited'
+    if (run.phase !== 'unconfirmed') run.phase = 'stopping'
+    run.abort.abort()
+    await run.started
+    // A function, not a property read: TypeScript would otherwise keep the phase assigned above across the await.
+    const phase = (): Run['phase'] => run.phase
+    if (phase() === 'unconfirmed') return {ok: false, error: 'exit-unconfirmed'}
+    // A start that was cut short has stopped its own server and removed its files.
+    const {server} = run
+    if (server === undefined) return {ok: true, server: 'stopped'}
+    if (!hadExited && !(await stopServer(server.handle))) {
+      run.phase = 'unconfirmed'
+      return {ok: false, error: 'exit-unconfirmed'}
+    }
+    await server.release()
+    runs.delete(run.runId)
+    return {ok: true, server: hadExited ? 'exited' : 'stopped'}
+  }
+
+  const stop = async (runId: string): Promise<StopRunResult> => {
+    const run = runs.get(runId)
+    if (run === undefined) return {ok: true, server: 'none'}
+    run.stopping ??= teardown(run).finally(() => {
+      run.stopping = undefined
+    })
+    return run.stopping
+  }
+
+  const start = async ({owner, repo, runId}: StartRunRequest): Promise<StartRunResult> => {
+    if (closed) return {ok: false, error: 'shutting-down'}
+    if (boot === undefined) return {ok: false, error: 'not-ready'}
+    const repository = `${owner}/${repo}`
+    const existing = runs.get(runId)
+    if (existing !== undefined) {
+      if (existing.repository !== repository) return {ok: false, error: 'run-mismatch'}
+      if (existing.phase === 'ready') return {ok: true}
+      if (existing.phase === 'exited') return {ok: false, error: 'server-exited'}
+      if (existing.phase === 'stopping') return {ok: false, error: 'stopped'}
+      if (existing.phase === 'unconfirmed') return {ok: false, error: 'exit-unconfirmed'}
+      return existing.started ?? {ok: false, error: 'not-ready'}
+    }
+    for (const other of runs.values()) {
+      if (other.repository !== repository) continue
+      if (other.phase !== 'exited') return {ok: false, error: 'repository-busy', runId: other.runId}
+      // Its server is gone, so the new run replaces it.
+      runs.delete(other.runId)
+    }
+    // Registered before the first await, so a second start for this run or repository finds it.
+    const run: Run = {
+      runId,
+      repository,
+      directory: path.join(rootDir, owner, repo),
+      abort: new AbortController(),
+      phase: 'starting',
+    }
+    runs.set(runId, run)
+    run.started = begin(run, boot)
+    return run.started
+  }
+
+  return {
+    start,
+    stop,
+
+    async open(): Promise<void> {
+      await clearLeftovers()
+      const read = await readBoot()
+      // A shutdown that arrived meanwhile wins: the status stays as it set it.
+      if (closed) return
+      boot = read
+      statusRef.status = read === undefined ? 'degraded' : 'ready'
+    },
+
+    target(runId: string): RunTarget {
+      const run = runs.get(runId)
+      if (run?.phase === 'starting') return {kind: 'starting'}
+      if (run?.phase === 'exited') return {kind: 'exited'}
+      if (run?.phase !== 'ready' || run.server === undefined) return {kind: 'unknown'}
+      const {handle} = run.server
+      return {kind: 'ready', url: handle.url, authorization: handle.authorizationHeader(), directory: run.directory}
+    },
+
+    async close(): Promise<void> {
+      closed = true
+      statusRef.status = 'down'
+      await Promise.all([...runs.keys()].map(stop))
+    },
   }
 }

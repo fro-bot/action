@@ -1,5 +1,5 @@
 /**
- * The V2 supervised runner against the real stock OpenCode V2 binary. Skipped unless `FRO_BOT_OPENCODE_V2_BIN` names an
+ * The per-run V2 servers against the real stock OpenCode V2 binary. Skipped unless `FRO_BOT_OPENCODE_V2_BIN` names an
  * executable. The binary must be the pinned stock release, verified against `packages/runtime/src/shared/
  * opencode-v2-pin.json` before use (this test checks the version it reports; the digest check belongs to the download):
  *
@@ -12,31 +12,34 @@
  * is then given a registry that refuses connections, so a plugin that loads was found in the cache and installed
  * nothing at boot.
  *
- * What it proves that the fake-server tests cannot: with the plugins installed that way, the real runner passes both
- * the plugin gate and the permission gate; the proxy turns the gateway bearer into the live credential; a new spawn
- * starts on an empty database; and a shutdown with a turn in flight leaves no execution claim in the database.
+ * What it proves that the fake-server tests cannot: with the plugins installed that way, a real start passes both the
+ * plugin gate and the permission gate; the proxy turns the gateway bearer into that run's live credential; two
+ * repositories have servers at once that cannot see each other's sessions; a new run starts on an empty database; a
+ * stop with a turn in flight leaves no execution claim in the database; and no server process outlives its run.
  *
  * It also pins fro-bot/agent#1992. The provider credential reaches the model request only through the production path:
- * a root-only auth blob read by the supervisor and written to a private key file the spawn config references, with the
+ * a root-only auth blob read by the service and written to a private key file the spawn config references, with the
  * config overlay carrying a `baseURL` and no key. A fresh database never imports `auth.json`, so without that file the
- * fake Anthropic-compatible provider sees no `x-api-key`, and with no credential at all readiness never turns ready.
+ * fake Anthropic-compatible provider sees no `x-api-key`, and with no credential at all the start is refused.
  * The key never enters the database, and the files are gone once the server is.
  */
 
 import type {AddressInfo} from 'node:net'
 import type {OpenCodeV2StartError, StartOpenCodeV2ServerOptions} from '@fro-bot/runtime/workspace-v2'
-import type {SupervisedStatusRef} from './opencode-server-v2.js'
-import type {Logger} from './types.js'
+import type {OpencodeRunsV2, SupervisedStatusRef} from './opencode-server-v2.js'
+import type {Logger, StartRunResult} from './types.js'
 
 import {Buffer} from 'node:buffer'
 import {execFileSync, spawnSync} from 'node:child_process'
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -60,13 +63,12 @@ import {
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 
 import {prepareKeyFiles} from './opencode-credentials-v2.js'
-import {createInstanceDisposerV2} from './opencode-instance-v2.js'
-import {createOpencodeProxyV2} from './opencode-proxy-v2.js'
+import {createOpencodeProxyV2, RUN_ID_HEADER} from './opencode-proxy-v2.js'
 import {
-  createUpstreamCredentials,
-  prepareFreshDatabase,
+  clearRunLeftovers,
+  createOpencodeRunsV2,
+  prepareRunDatabase,
   readSpawnConfigFromFile,
-  runSupervisedOpencodeV2,
   WORKSPACE_V2_PLUGIN_SPECS,
 } from './opencode-server-v2.js'
 
@@ -81,7 +83,7 @@ const PIN = JSON.parse(
 const INSTALL_SCRIPT = fileURLToPath(new URL('../../../deploy/scripts/install-opencode-v2-plugins.sh', import.meta.url))
 
 const GATEWAY_BEARER = 'integration-gateway-bearer'
-/** The provider key. From the blob it reaches the fake provider only through the supervisor's key file. */
+/** The provider key. From the blob it reaches the fake provider only through the service's key file. */
 const PROVIDER_KEY = 'sk-integration-FIXTURE-KEY-not-a-credential'
 const MODEL = 'anthropic/claude-sonnet-4-6'
 const RUNNER_TIMEOUT_MS = 180_000
@@ -98,10 +100,14 @@ interface Sandbox {
   readonly home: string
   readonly reposRoot: string
   readonly repo: string
+  /** A second repository, `acme/gadget`. */
+  readonly otherRepo: string
   readonly dbBase: string
-  /** Where the supervisor writes the blob's key files. */
+  /** Where the service writes the blob's key files. */
   readonly keyBase: string
-  /** The root-only credential blob the supervisor reads (`WORKSPACE_OPENCODE_AUTH_FILE`). */
+  /** Where each stopped server's database directory is copied, since the stop removes the original. */
+  readonly savedBase: string
+  /** The root-only credential blob the service reads (`WORKSPACE_OPENCODE_AUTH_FILE`). */
   readonly authFile: string
   /** A key file the child can read, for `{file:}` references. A trailing newline is trimmed by the server. */
   readonly keyFile: string
@@ -225,17 +231,6 @@ async function startFakeProvider(expectedKey: string): Promise<FakeProvider> {
   }
 }
 
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer()
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => {
-      const {port} = server.address() as AddressInfo
-      server.close(() => resolve(port))
-    })
-  })
-}
-
 function createSandbox(): Sandbox {
   const root = mkdtempSync(path.join(os.tmpdir(), 'workspace-v2-it-'))
   const home = path.join(root, 'home')
@@ -244,24 +239,29 @@ function createSandbox(): Sandbox {
     mkdirSync(path.join(home, dir), {recursive: true})
   }
   const reposRoot = path.join(root, 'repos')
-  const repo = path.join(reposRoot, 'acme', 'widget')
-  mkdirSync(repo, {recursive: true})
-  const git = (...args: string[]): void => {
-    execFileSync('git', args, {
-      cwd: repo,
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: 't',
-        GIT_AUTHOR_EMAIL: 't@x',
-        GIT_COMMITTER_NAME: 't',
-        GIT_COMMITTER_EMAIL: 't@x',
-      },
-    })
+  const createRepo = (name: string): string => {
+    const repo = path.join(reposRoot, 'acme', name)
+    mkdirSync(repo, {recursive: true})
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, {
+        cwd: repo,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 't',
+          GIT_AUTHOR_EMAIL: 't@x',
+          GIT_COMMITTER_NAME: 't',
+          GIT_COMMITTER_EMAIL: 't@x',
+        },
+      })
+    }
+    git('init', '-q', '-b', 'main')
+    writeFileSync(path.join(repo, 'a.txt'), `${name}\n`)
+    git('add', '.')
+    git('commit', '-qm', 'init')
+    return repo
   }
-  git('init', '-q', '-b', 'main')
-  writeFileSync(path.join(repo, 'a.txt'), 'hello\n')
-  git('add', '.')
-  git('commit', '-qm', 'init')
+  const repo = createRepo('widget')
+  const otherRepo = createRepo('gadget')
   const authFile = path.join(root, 'workspace_opencode_auth')
   writeFileSync(authFile, JSON.stringify({anthropic: {type: 'api', key: PROVIDER_KEY}}), {mode: 0o600})
   const keyFile = path.join(root, 'provider-key')
@@ -271,8 +271,10 @@ function createSandbox(): Sandbox {
     home,
     reposRoot,
     repo,
+    otherRepo,
     dbBase: path.join(root, 'db'),
     keyBase: path.join(root, 'keys'),
+    savedBase: path.join(root, 'saved'),
     authFile,
     keyFile,
   }
@@ -356,59 +358,63 @@ function sandboxEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   }
 }
 
+interface Server {
+  readonly pid: number
+  readonly url: string
+  readonly authorization: string
+}
+
 interface RunningWorkspace {
+  readonly runs: OpencodeRunsV2
   readonly statusRef: SupervisedStatusRef
-  /** Every status the supervisor wrote, in order. */
-  readonly statuses: readonly SupervisedStatusRef['status'][]
-  readonly credentials: ReturnType<typeof createUpstreamCredentials>
+  /** The first run, on `acme/widget`. */
+  readonly runId: string
+  readonly started: StartRunResult
   readonly proxyUrl: string
-  readonly upstreamUrl: string
+  /** Every server process started, in order, ready or not. */
+  readonly servers: Server[]
   readonly databasePaths: string[]
+  /** A copy of each database directory taken after its server exited, by the order of `databasePaths`. */
+  readonly savedDatabases: string[]
   readonly startErrors: OpenCodeV2StartError[]
   readonly stop: () => Promise<void>
 }
 
-interface StartWorkspaceOptions {
-  /** Give the supervisor the blob like production does. False leaves the model configured and no credential anywhere. */
-  readonly withCredential?: boolean
-  /** The outcome the caller expects: `ready` (default) or a supervisor that gave up without ever being ready. */
-  readonly expect?: 'ready' | 'refused'
+let runCounter = 0
+
+/** A process that is gone cannot be signalled. */
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
 }
 
-/** Runs the real supervisor and the real V2 proxy on loopback ports, against the real binary. */
-async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<RunningWorkspace> {
-  const {withCredential = true, expect: outcome = 'ready'} = options
-  // Records every transition, so a test can prove readiness was never reported, not merely absent at the end.
-  const seen: SupervisedStatusRef['status'][] = []
-  let current: SupervisedStatusRef['status'] = 'starting'
-  const statusRef: SupervisedStatusRef = {
-    get status() {
-      return current
-    },
-    set status(value) {
-      current = value
-      seen.push(value)
-    },
-  }
-  const credentials = createUpstreamCredentials()
-  const controller = new AbortController()
+/**
+ * Runs the real run holder and the real V2 proxy on loopback ports, against the real binary, and starts one run on
+ * `acme/widget`. `withCredential: false` leaves the model configured and no blob.
+ */
+async function startWorkspace(options: {readonly withCredential?: boolean} = {}): Promise<RunningWorkspace> {
+  const {withCredential = true} = options
+  const statusRef: SupervisedStatusRef = {status: 'starting'}
+  const servers: Server[] = []
   const databasePaths: string[] = []
+  const savedDatabases: string[] = []
   const startErrors: OpenCodeV2StartError[] = []
   // The last 4 KiB of the newest server's stderr. Unscrubbed on purpose: this test's credentials are fake. Production passes no
   // `onStderr` and discards stderr.
   let stderrTail = ''
-  const port = await freePort()
+  const uid = process.getuid?.() ?? 0
+  const gid = process.getgid?.() ?? 0
 
-  const run = runSupervisedOpencodeV2({
+  const runs = createOpencodeRunsV2({
     rootDir: box.reposRoot,
     logger,
     statusRef,
-    credentials,
-    signal: controller.signal,
     binaryPath: BINARY,
-    port,
     readyTimeoutMs: 90_000,
-    maxAttempts: 1,
     // What the service gets from compose: the model, and the path of the root-only credential blob.
     parentEnv: {
       WORKSPACE_OPENCODE_AUTH_FILE: withCredential
@@ -417,22 +423,12 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
     },
     deps: {
       // The real writer. This process cannot hand files to the agent uid, so they stay its own.
-      prepareKeyFiles: async entries =>
-        prepareKeyFiles({
-          entries,
-          logger,
-          baseDir: box.keyBase,
-          uid: process.getuid?.() ?? 0,
-          gid: process.getgid?.() ?? 0,
-        }),
+      prepareKeyFiles: async entries => prepareKeyFiles({entries, logger, baseDir: box.keyBase, uid, gid}),
       // The model comes from the merged config the sandbox wrote (installPlugins), as in production.
       readSpawnConfig: () => readSpawnConfigFromFile(path.join(box.home, '.config', 'opencode', 'opencode.json')),
+      clearLeftovers: async () => clearRunLeftovers([box.dbBase, box.keyBase], logger),
       prepareDatabase: async () => {
-        const dbPath = await prepareFreshDatabase({
-          baseDir: box.dbBase,
-          uid: process.getuid?.() ?? 0,
-          gid: process.getgid?.() ?? 0,
-        })
+        const dbPath = await prepareRunDatabase({baseDir: box.dbBase, uid, gid})
         databasePaths.push(dbPath)
         return dbPath
       },
@@ -451,64 +447,67 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
         delete (sandboxed as {uid?: number}).uid
         delete (sandboxed as {gid?: number}).gid
         const started = await startOpenCodeV2Server(sandboxed, log)
-        if (!started.success) startErrors.push(started.error)
-        return started
+        if (!started.success) {
+          startErrors.push(started.error)
+          return started
+        }
+        const handle = started.data
+        const databasePath = options.env?.OPENCODE_DB as string
+        servers.push({pid: handle.pid, url: handle.url, authorization: handle.authorizationHeader()})
+        return {
+          ...started,
+          data: {
+            ...handle,
+            shutdown: async shutdownOptions => {
+              const result = await handle.shutdown(shutdownOptions)
+              const saved = path.join(box.savedBase, path.basename(path.dirname(databasePath)))
+              cpSync(path.dirname(databasePath), saved, {recursive: true})
+              savedDatabases[databasePaths.indexOf(databasePath)] = path.join(saved, 'opencode.db')
+              return result
+            },
+          },
+        }
       },
     },
   })
 
-  const proxy = createOpencodeProxyV2({
-    token: GATEWAY_BEARER,
-    upstreamUrl: `http://127.0.0.1:${port}`,
-    logger,
-    credentials,
-  })
+  const proxy = createOpencodeProxyV2({token: GATEWAY_BEARER, logger, resolveRun: runId => runs.target(runId)})
   await proxy.listen(0, '127.0.0.1')
   const proxyUrl = `http://127.0.0.1:${(proxy.server.address() as AddressInfo).port}`
 
   const stop = async (): Promise<void> => {
-    controller.abort()
-    await run
+    await runs.close()
     proxy.server.closeAllConnections()
     await proxy.close()
   }
 
-  // `vi.waitFor` retries every thrown error until its timeout, so a callback that throws on `degraded` reports a server
-  // that died within seconds only after the full timeout. `degraded` is terminal (the supervisor gave up): end the wait
-  // on it by returning, and raise the failure after the wait.
-  await vi.waitFor(
-    () => {
-      if (statusRef.status === 'degraded') return
-      expect(statusRef.status).toBe(outcome === 'refused' ? 'degraded' : 'ready')
-    },
-    {timeout: 120_000, interval: 250},
-  )
-
-  if (outcome === 'ready' && statusRef.status !== 'ready') {
-    // The caller never gets a handle to stop the supervisor and the proxy, so stop them here.
+  await runs.open()
+  runCounter += 1
+  const runId = `it-run-${runCounter}`
+  const started = await runs.start({owner: 'acme', repo: 'widget', runId})
+  if (!started.ok && withCredential) {
+    // The caller never gets a handle to stop the servers and the proxy, so stop them here.
     await stop()
     const stderr = stderrTail === '' ? '' : `\nserver stderr (last 4 KiB): ${stderrTail}`
-    throw new Error(`supervisor degraded before it was ready: ${JSON.stringify(startErrors)}${stderr}`)
+    throw new Error(`the start failed: ${JSON.stringify(started)} ${JSON.stringify(startErrors)}${stderr}`)
   }
 
-  return {
-    statusRef,
-    statuses: seen,
-    credentials,
-    proxyUrl,
-    upstreamUrl: `http://127.0.0.1:${port}`,
-    databasePaths,
-    startErrors,
-    stop,
-  }
+  return {runs, statusRef, runId, started, proxyUrl, servers, databasePaths, savedDatabases, startErrors, stop}
 }
 
-async function viaProxy(workspace: RunningWorkspace, pathname: string, init: RequestInit = {}): Promise<Response> {
+/** A request as the gateway sends it: its bearer, the run and the run's repository directory. */
+async function viaProxy(
+  workspace: RunningWorkspace,
+  pathname: string,
+  init: RequestInit = {},
+  run: {readonly runId: string; readonly directory: string} = {runId: workspace.runId, directory: box.repo},
+): Promise<Response> {
   return fetch(`${workspace.proxyUrl}${pathname}`, {
     ...init,
     headers: {
       authorization: `Bearer ${GATEWAY_BEARER}`,
-      'x-opencode-directory': encodeURIComponent(box.repo),
+      [RUN_ID_HEADER]: run.runId,
+      'x-opencode-directory': encodeURIComponent(run.directory),
       'content-type': 'application/json',
       ...init.headers,
     },
@@ -524,7 +523,7 @@ async function viaProxy(workspace: RunningWorkspace, pathname: string, init: Req
 async function expectLiveEventFrames(workspace: RunningWorkspace): Promise<void> {
   const client = createRemoteOpenCodeV2Client({
     baseUrl: workspace.proxyUrl,
-    headers: {authorization: `Bearer ${GATEWAY_BEARER}`},
+    headers: {authorization: `Bearer ${GATEWAY_BEARER}`, [RUN_ID_HEADER]: workspace.runId},
   })
   const subscription = new AbortController()
   const subscribed = await client.subscribeEvents({directory: box.repo, signal: subscription.signal})
@@ -569,28 +568,45 @@ function databaseFilesHolding(dbPath: string, needle: string): {readonly names: 
   return {names, holding: names.filter(name => readFileSync(path.join(directory, name)).includes(needle))}
 }
 
-/** Creates a session, sends one prompt and waits until its turn has ended. */
-async function runTurn(workspace: RunningWorkspace): Promise<void> {
+/** Creates a session, sends one prompt and waits until its turn has ended. Returns the session id. */
+async function runTurn(
+  workspace: RunningWorkspace,
+  run: {readonly runId: string; readonly directory: string} = {runId: workspace.runId, directory: box.repo},
+): Promise<string> {
   const created = (await (
-    await viaProxy(workspace, '/api/session', {
-      method: 'POST',
-      body: JSON.stringify({location: {directory: box.repo}}),
-    })
+    await viaProxy(
+      workspace,
+      '/api/session',
+      {method: 'POST', body: JSON.stringify({location: {directory: run.directory}})},
+      run,
+    )
   ).json()) as {data: {id: string}}
   const before = provider?.hits().length ?? 0
-  const prompt = await viaProxy(workspace, `/api/session/${created.data.id}/prompt`, {
-    method: 'POST',
-    body: JSON.stringify({text: 'ping'}),
-  })
+  const prompt = await viaProxy(
+    workspace,
+    `/api/session/${created.data.id}/prompt`,
+    {method: 'POST', body: JSON.stringify({text: 'ping'})},
+    run,
+  )
   expect(prompt.status).toBeLessThan(300)
   await vi.waitFor(() => expect(provider?.hits().length).toBeGreaterThan(before), {timeout: 30_000, interval: 100})
   await vi.waitFor(
     async () => {
-      const active = (await (await viaProxy(workspace, '/api/session/active')).json()) as {data: object}
-      expect(Object.keys(active.data)).toEqual([])
+      const response = await viaProxy(workspace, '/api/session/active', {}, run)
+      expect(Object.keys(((await response.json()) as {data: object}).data)).toEqual([])
     },
     {timeout: 30_000, interval: 100},
   )
+  return created.data.id
+}
+
+/** The ids `GET /api/session` lists for a run. */
+async function listSessionIds(
+  workspace: RunningWorkspace,
+  run: {readonly runId: string; readonly directory: string},
+): Promise<readonly string[]> {
+  const body = (await (await viaProxy(workspace, '/api/session', {}, run)).json()) as {data: {id: string}[]}
+  return body.data.map(session => session.id)
 }
 
 function readClaim(dbPath: string, id: string): number | null | undefined {
@@ -603,7 +619,7 @@ function readClaim(dbPath: string, id: string): number | null | undefined {
   }
 }
 
-describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock binary', () => {
+describe.skipIf(!hasBinary)('the workspace V2 servers against the real stock binary', () => {
   beforeAll(async () => {
     const reported = execFileSync(BINARY as string, ['--version'], {encoding: 'utf8'}).trim()
     if (!reported.includes(PIN.version)) {
@@ -626,22 +642,20 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
       // #given the plugins installed by the image's script and a registry that refuses connections
       const workspace = await startWorkspace()
       try {
-        // #then the supervisor only reports ready after the plugin gate and the permission gate passed
-        expect(workspace.statusRef.status).toBe('ready')
+        // #then the start only answers after the plugin gate and the permission gate passed
+        expect(workspace.started).toEqual({ok: true})
         expect(workspace.startErrors).toEqual([])
         expect(lines).not.toContain('error opencode-server-v2: permission gate failed')
+        const [server] = workspace.servers as [Server]
 
         // #and both plugins are listed active under the ids the workspace expects
         // (plugins activate per location, so up to 2.2.6 a location the gates did not ask about answers /api/agent 503
-        // until its own activation finishes, and from 2.2.7 lists no plugins until then; the supervisor's location is
-        // box.reposRoot)
+        // until its own activation finishes, and from 2.2.7 lists no plugins until then; the server's location is
+        // box.repo)
         // (read straight from the loopback server: /api/plugin is not a route the gateway calls, so the proxy refuses it)
         const listPlugins = async (): Promise<string[]> => {
-          const response = await fetch(`${workspace.upstreamUrl}/api/plugin`, {
-            headers: {
-              authorization: workspace.credentials.authorization() as string,
-              'x-opencode-directory': encodeURIComponent(box.reposRoot),
-            },
+          const response = await fetch(`${server.url}/api/plugin`, {
+            headers: {authorization: server.authorization, 'x-opencode-directory': encodeURIComponent(box.repo)},
           })
           const body = (await response.json()) as {data: {id?: string; state: {status: string}}[]}
           return body.data.filter(entry => entry.state.status === 'active').map(entry => entry.id ?? '')
@@ -654,24 +668,105 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
 
         // #and the bearer is the only door: no bearer is refused by the proxy, and the server itself refuses anonymous callers
         expect((await fetch(`${workspace.proxyUrl}/api/info`)).status).toBe(401)
-        expect((await fetch(`${workspace.upstreamUrl}/api/info`)).status).toBe(401)
+        expect((await fetch(`${server.url}/api/info`)).status).toBe(401)
         // #and the proxy forwards only the gateway's routes: the server's own info route is not one of them
         expect((await viaProxy(workspace, '/api/info')).status).toBe(404)
         expect((await viaProxy(workspace, '/api/session/active')).status).toBe(200)
 
+        // #and a session create that names no location lands in the run's repository, not the repos root
+        const unnamed = await fetch(`${workspace.proxyUrl}/api/session`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${GATEWAY_BEARER}`,
+            [RUN_ID_HEADER]: workspace.runId,
+            'content-type': 'application/json',
+          },
+          body: '{}',
+        })
+        const created = (await unnamed.json()) as {data: {location: {directory: string}}}
+        expect(created.data.location.directory).toBe(realpathSync(box.repo))
+
         // #and the gateway's own client reads the event stream through the proxy, each frame as it happens
         await expectLiveEventFrames(workspace)
 
-        // #and the evict endpoint accepts the narrow location call with the live credential
-        const dispose = createInstanceDisposerV2({
-          upstreamUrl: workspace.upstreamUrl,
-          credentials: workspace.credentials,
-        })
-        expect(await dispose(box.repo)).toEqual({kind: 'disposed'})
-
-        // #and the database is the fresh one the supervisor made
+        // #and the database is the one the service made for this run
         expect(workspace.databasePaths).toHaveLength(1)
         expect(existsSync(workspace.databasePaths[0] as string)).toBe(true)
+      } finally {
+        await workspace.stop()
+      }
+    },
+  )
+
+  it(
+    'serves two repositories at once, neither seeing the other, and stopping one leaves the other working',
+    {timeout: RUNNER_TIMEOUT_MS},
+    async () => {
+      // #given a server for each repository
+      provider?.setHold(false)
+      const workspace = await startWorkspace()
+      try {
+        const widget = {runId: workspace.runId, directory: box.repo}
+        const gadget = {runId: `${workspace.runId}-gadget`, directory: box.otherRepo}
+        expect(await workspace.runs.start({owner: 'acme', repo: 'gadget', runId: gadget.runId})).toEqual({ok: true})
+        const [first, second] = workspace.servers as [Server, Server]
+        expect(second.url).not.toBe(first.url)
+
+        // #when each runs a turn
+        const widgetSession = await runTurn(workspace, widget)
+        const gadgetSession = await runTurn(workspace, gadget)
+
+        // #then neither lists the other's session
+        expect(await listSessionIds(workspace, widget)).toEqual([widgetSession])
+        expect(await listSessionIds(workspace, gadget)).toEqual([gadgetSession])
+        expect((await viaProxy(workspace, `/api/session/${gadgetSession}`, {}, widget)).status).toBe(404)
+        // #and a run cannot name the other repository
+        const crossed = {runId: widget.runId, directory: box.otherRepo}
+        expect((await viaProxy(workspace, '/api/shell', {}, crossed)).status).toBe(400)
+
+        // #when one is stopped
+        expect(await workspace.runs.stop(widget.runId)).toEqual({ok: true, server: 'stopped'})
+
+        // #then its process is gone, its requests are refused, and the other still runs turns
+        expect(isAlive(first.pid)).toBe(false)
+        expect((await viaProxy(workspace, '/api/session/active', {}, widget)).status).toBe(410)
+        expect(isAlive(second.pid)).toBe(true)
+        await runTurn(workspace, gadget)
+      } finally {
+        await workspace.stop()
+      }
+      // #and after shutdown no server process is left
+      expect(workspace.servers.filter(server => isAlive(server.pid))).toEqual([])
+      expect(readdirSync(box.dbBase)).toEqual([])
+    },
+  )
+
+  it(
+    'reports a server that was killed mid-run, and serves a new run for the same repository',
+    {timeout: RUNNER_TIMEOUT_MS},
+    async () => {
+      // #given a ready server
+      provider?.setHold(false)
+      const workspace = await startWorkspace()
+      try {
+        const [first] = workspace.servers as [Server]
+
+        // #when it dies
+        process.kill(first.pid, 'SIGKILL')
+        await vi.waitFor(() => expect(workspace.runs.target(workspace.runId).kind).toBe('exited'), {timeout: 10_000})
+
+        // #then the caller can tell it from an unreachable workspace, and its files are gone
+        const reply = await viaProxy(workspace, '/api/session/active')
+        expect(reply.status).toBe(502)
+        expect(reply.headers.get('x-fro-bot-proxy-error')).toBe('server-exited')
+        await vi.waitFor(() => expect(readdirSync(box.dbBase).filter(name => name.startsWith('run-'))).toEqual([]))
+        await vi.waitFor(() => expect(readdirSync(box.keyBase)).toEqual([]))
+
+        // #and a new run works, while the earlier run id is refused
+        const next = {runId: `${workspace.runId}-next`, directory: box.repo}
+        expect(await workspace.runs.start({owner: 'acme', repo: 'widget', runId: next.runId})).toEqual({ok: true})
+        await runTurn(workspace, next)
+        expect((await viaProxy(workspace, '/api/session/active')).status).toBe(410)
       } finally {
         await workspace.stop()
       }
@@ -728,24 +823,23 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
   )
 
   it(
-    'starts the next spawn on an empty database, and leaves no claim after a shutdown with a turn in flight',
+    'stops a run with a turn in flight leaving no claim, and starts the next run on an empty database',
     {timeout: RUNNER_TIMEOUT_MS},
     async () => {
-      // #given a first spawn with a session and a turn held at the provider
+      // #given a first run with a session and a turn held at the provider
       provider?.setHold(true)
       const authorizedBefore = provider?.authorizedRequests() ?? 0
-      const first = await startWorkspace()
-      const firstDb = first.databasePaths[0] as string
-      let sessionId: string
+      const workspace = await startWorkspace()
       try {
+        const firstDb = workspace.databasePaths[0] as string
         const created = (await (
-          await viaProxy(first, '/api/session', {
+          await viaProxy(workspace, '/api/session', {
             method: 'POST',
             body: JSON.stringify({location: {directory: box.repo}}),
           })
         ).json()) as {data: {id: string}}
-        sessionId = created.data.id
-        const prompt = await viaProxy(first, `/api/session/${sessionId}/prompt`, {
+        const sessionId = created.data.id
+        const prompt = await viaProxy(workspace, `/api/session/${sessionId}/prompt`, {
           method: 'POST',
           body: JSON.stringify({text: 'go'}),
         })
@@ -755,29 +849,64 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
           interval: 100,
         })
         await vi.waitFor(() => expect(readClaim(firstDb, sessionId)).not.toBeNull(), {timeout: 15_000, interval: 100})
-      } finally {
-        // #when the service stops: the supervisor interrupts the active session before it closes stdin
-        await first.stop()
-      }
 
-      // #then the saved database holds no execution claim, so nothing is left for a later server to resume
-      expect(readClaim(firstDb, sessionId)).toBeNull()
+        // #when the run is stopped: the service interrupts the active session before it closes stdin
+        expect(await workspace.runs.stop(workspace.runId)).toEqual({ok: true, server: 'stopped'})
 
-      // #when the next spawn starts
-      const second = await startWorkspace()
-      try {
-        // #then it is on a different database, and the first spawn's session is not there
-        const secondDb = second.databasePaths[0] as string
-        expect(secondDb).not.toBe(firstDb)
+        // #then the database it left holds no execution claim, the database is deleted and no process is left
+        expect(readClaim(workspace.savedDatabases[0] as string, sessionId)).toBeNull()
         expect(existsSync(firstDb)).toBe(false)
-        const old = await viaProxy(second, `/api/session/${sessionId}`)
-        expect(old.status).toBe(404)
+        expect(isAlive((workspace.servers[0] as Server).pid)).toBe(false)
+
+        // #when another run starts for the same repository
+        provider?.setHold(false)
+        const next = {runId: `${workspace.runId}-next`, directory: box.repo}
+        expect(await workspace.runs.start({owner: 'acme', repo: 'widget', runId: next.runId})).toEqual({ok: true})
+
+        // #then it is on a different database, and the first run's session is not there
+        expect(workspace.databasePaths[1]).not.toBe(firstDb)
+        expect((await viaProxy(workspace, `/api/session/${sessionId}`, {}, next)).status).toBe(404)
+        await runTurn(workspace, next)
       } finally {
-        await second.stop()
+        await workspace.stop()
         provider?.setHold(false)
       }
     },
   )
+
+  it('leaves no background shell running after a stop', {timeout: RUNNER_TIMEOUT_MS}, async () => {
+    // #given a run whose agent started a background shell that outlives its turn
+    provider?.setHold(false)
+    const pidFile = path.join(box.root, 'shell.pid')
+    provider?.callTool('shell', {command: `echo $$ > '${pidFile}'; exec sleep 300`, background: true})
+    const workspace = await startWorkspace()
+    try {
+      const created = (await (
+        await viaProxy(workspace, '/api/session', {
+          method: 'POST',
+          body: JSON.stringify({location: {directory: box.repo}}),
+        })
+      ).json()) as {data: {id: string}}
+      await viaProxy(workspace, `/api/session/${created.data.id}/prompt`, {
+        method: 'POST',
+        body: JSON.stringify({text: 'start it'}),
+      })
+      await vi.waitFor(() => expect(readFileSync(pidFile, 'utf8').trim()).not.toBe(''), {
+        timeout: 30_000,
+        interval: 100,
+      })
+      const shell = Number(readFileSync(pidFile, 'utf8'))
+      expect(isAlive(shell)).toBe(true)
+
+      // #when
+      expect(await workspace.runs.stop(workspace.runId)).toEqual({ok: true, server: 'stopped'})
+
+      // #then
+      await vi.waitFor(() => expect(isAlive(shell)).toBe(false), {timeout: 5_000, interval: 100})
+    } finally {
+      await workspace.stop()
+    }
+  })
 
   it(
     'sends the blob key from a key file, and writes it to no database file (fro-bot/agent#1992)',
@@ -790,9 +919,10 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
       const dbPath = workspace.databasePaths[0] as string
       let keyDirectory: string
       try {
-        // #then the key is in one read-only file of this spawn, outside the database directory
-        const [spawn] = readdirSync(box.keyBase)
-        keyDirectory = path.join(box.keyBase, spawn as string)
+        // #then the key is in one read-only file of this run, outside the database directory
+        const [run] = readdirSync(box.keyBase)
+        const [spawn] = readdirSync(path.join(box.keyBase, run as string))
+        keyDirectory = path.join(box.keyBase, run as string, spawn as string)
         expect(readFileSync(path.join(keyDirectory, 'anthropic.key'), 'utf8')).toBe(PROVIDER_KEY)
         expect(statSync(path.join(keyDirectory, 'anthropic.key')).mode & 0o777).toBe(0o400)
 
@@ -824,9 +954,9 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
       }
 
       // #and after the stop the database still holds no key, the key files are gone, and no log line had it
-      expect(databaseFilesHolding(dbPath, PROVIDER_KEY).holding).toEqual([])
+      expect(databaseFilesHolding(workspace.savedDatabases[0] as string, PROVIDER_KEY).holding).toEqual([])
       expect(existsSync(keyDirectory)).toBe(false)
-      expect(existsSync(box.keyBase)).toBe(false)
+      expect(readdirSync(box.keyBase)).toEqual([])
       expect(lines.join('\n')).not.toContain(PROVIDER_KEY)
     },
   )
@@ -859,22 +989,25 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
   )
 
   it(
-    'never turns ready when the model provider has no credential, and the provider sees no request',
+    'refuses the start when the model provider has no credential, and the provider sees no request',
     {timeout: RUNNER_TIMEOUT_MS},
     async () => {
       // #given a configured model and no credential blob
       provider?.setHold(false)
       const hitsBefore = provider?.hits().length ?? 0
 
-      // #when the supervisor runs to its verdict
-      const workspace = await startWorkspace({withCredential: false, expect: 'refused'})
+      // #when a run is started
+      const workspace = await startWorkspace({withCredential: false})
       try {
-        // #then readiness was never reported, the proxy holds no credential, and the failure is named in the log
-        expect(workspace.statuses).not.toContain('ready')
-        expect(workspace.statusRef.status).toBe('degraded')
-        expect(workspace.credentials.authorization()).toBeUndefined()
+        // #then the start is refused and named, the run gets nothing and its server is gone
+        expect(workspace.started).toEqual({ok: false, error: 'credential-missing'})
+        expect((await viaProxy(workspace, '/api/session/active')).status).toBe(410)
+        expect(workspace.servers).toHaveLength(1)
+        expect(isAlive((workspace.servers[0] as Server).pid)).toBe(false)
         expect(lines).toContain('error opencode-server-v2: credential gate failed')
         expect(provider?.hits().length).toBe(hitsBefore)
+        // #and the service still accepts starts
+        expect(workspace.statusRef.status).toBe('ready')
       } finally {
         await workspace.stop()
       }
@@ -897,7 +1030,8 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
                   `${method} ${target} HTTP/1.1`,
                   `host: ${proxy.host}`,
                   `authorization: Bearer ${GATEWAY_BEARER}`,
-                  `x-opencode-directory: ${encodeURIComponent(box.reposRoot)}`,
+                  `${RUN_ID_HEADER}: ${workspace.runId}`,
+                  `x-opencode-directory: ${encodeURIComponent(box.repo)}`,
                   'connection: close',
                   '',
                   '',
@@ -918,11 +1052,9 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
           })
 
         // #and the control: the loopback server really does return the key at /api/provider
-        const direct = await fetch(`${workspace.upstreamUrl}/api/provider`, {
-          headers: {
-            authorization: workspace.credentials.authorization() as string,
-            'x-opencode-directory': encodeURIComponent(box.reposRoot),
-          },
+        const [server] = workspace.servers as [Server]
+        const direct = await fetch(`${server.url}/api/provider`, {
+          headers: {authorization: server.authorization, 'x-opencode-directory': encodeURIComponent(box.repo)},
         })
         expect(await direct.text()).toContain(PROVIDER_KEY)
 
@@ -1012,7 +1144,7 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
         } finally {
           db.close()
         }
-        expect(workspace.statuses).toContain('ready')
+        expect(workspace.started).toEqual({ok: true})
 
         // #when a prompt is sent
         const created = (await (

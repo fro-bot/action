@@ -1,13 +1,11 @@
 /**
  * Tests for the image-version gate in main.ts. The image bakes WORKSPACE_IMAGE_OPENCODE_VERSION; startup wires the V2
- * supervised runner, proxy and disposer from a V2 version, and exits before it binds anything for an unset, V1 or
- * malformed one.
+ * run holder and proxy from a V2 version, and exits before it binds anything for an unset, V1 or malformed one.
  */
 
 import type {CreateAppFn, ExitFn} from './main.js'
-import type {CreateInstanceDisposerV2Options} from './opencode-instance-v2.js'
 import type {OpencodeProxyHandle, OpencodeProxyV2Options} from './opencode-proxy-v2.js'
-import type {RunSupervisedOpencodeV2Options} from './opencode-server-v2.js'
+import type {OpencodeRunsV2, OpencodeRunsV2Options} from './opencode-server-v2.js'
 import type {ServerDeps} from './server.js'
 
 import http from 'node:http'
@@ -52,9 +50,9 @@ function makeExitFn(exitLog: string[]): ExitFn {
 
 interface Harness {
   readonly callLog: string[]
-  readonly runner: ReturnType<typeof vi.fn>
+  readonly runs: ReturnType<typeof vi.fn>
+  readonly holder: OpencodeRunsV2
   readonly proxy: ReturnType<typeof vi.fn>
-  readonly disposer: ReturnType<typeof vi.fn>
   readonly appDeps: {value?: ServerDeps}
   readonly deps: Parameters<typeof startWorkspaceAgent>[0]
 }
@@ -65,23 +63,31 @@ function harness(
 ): Harness {
   const callLog: string[] = []
   const appDeps: {value?: ServerDeps} = {}
-  const runner = vi.fn(async (_options: RunSupervisedOpencodeV2Options) => {
-    callLog.push('runV2')
-  })
+  const holder: OpencodeRunsV2 = {
+    open: async () => {
+      callLog.push('runs.open')
+    },
+    start: async () => ({ok: true}),
+    stop: async () => ({ok: true, server: 'none'}),
+    target: () => ({kind: 'unknown'}),
+    close: async () => {
+      callLog.push('runs.close')
+    },
+  }
+  const runs = vi.fn((_options: OpencodeRunsV2Options) => holder)
   const proxy = vi.fn((_options: OpencodeProxyV2Options) => {
     callLog.push('proxyV2')
     return makeFakeProxy(callLog)
   })
-  const disposer = vi.fn((_options: CreateInstanceDisposerV2Options) => async () => ({kind: 'skipped' as const}))
   const createAppFn: CreateAppFn = deps => {
     appDeps.value = deps
     return new Hono()
   }
   return {
     callLog,
-    runner,
+    runs,
+    holder,
     proxy,
-    disposer,
     appDeps,
     deps: {
       env,
@@ -90,9 +96,8 @@ function harness(
       reconcileUpdateJournalsFn: noopReconcile,
       reconcileRecoveryJournalsFn: noopReconcile,
       createAppFn,
-      runSupervisedOpencodeFn: runner,
+      createOpencodeRunsFn: runs,
       createOpencodeProxyFn: proxy,
-      createInstanceDisposerFn: disposer,
       ...extra,
     },
   }
@@ -115,7 +120,7 @@ describe('startWorkspaceAgent — OpenCode image version', () => {
   })
 
   describe('a V2 image version', () => {
-    it('wires the runner, proxy and disposer, and reports the version', async () => {
+    it('wires the run holder and the proxy, and reports the version', async () => {
       // #given an image that installed stock 2.2.6
       const h = harness({WORKSPACE_IMAGE_OPENCODE_VERSION: '2.2.6', WORKSPACE_OPENCODE_READY_TIMEOUT_MS: '7000'})
 
@@ -123,56 +128,23 @@ describe('startWorkspaceAgent — OpenCode image version', () => {
       await startWorkspaceAgent(h.deps)
 
       // #then
-      expect(h.runner).toHaveBeenCalledTimes(1)
+      expect(h.runs).toHaveBeenCalledTimes(1)
       expect(h.proxy).toHaveBeenCalledTimes(1)
-      expect(h.disposer).toHaveBeenCalledTimes(1)
       expect(h.appDeps.value?.opencodeVersion).toBe('2.2.6')
-      expect(h.runner.mock.calls[0]?.[0]).toMatchObject({rootDir: '/workspace/repos', readyTimeoutMs: 7000})
-      expect(h.proxy.mock.calls[0]?.[0]).toMatchObject({
-        token: 'gateway-bearer',
-        upstreamUrl: 'http://127.0.0.1:54321',
-      })
-      expect(h.disposer.mock.calls[0]?.[0]).toMatchObject({upstreamUrl: 'http://127.0.0.1:54321'})
+      expect(h.appDeps.value?.opencodeRuns).toBe(h.holder)
+      expect(h.runs.mock.calls[0]?.[0]).toMatchObject({rootDir: '/workspace/repos', readyTimeoutMs: 7000})
+      expect(h.proxy.mock.calls[0]?.[0]).toMatchObject({token: 'gateway-bearer'})
     })
 
-    it('hands the runner, the proxy and the disposer the same credential holder', async () => {
+    it('keeps the startup order: serve, proxy created, proxy listening, and only then accepts starts', async () => {
       // #given
       const h = harness({WORKSPACE_IMAGE_OPENCODE_VERSION: '2.2.6'})
 
       // #when
       await startWorkspaceAgent(h.deps)
 
-      // #then one holder: what the runner publishes is what the proxy and the disposer read
-      const runnerHolder = (h.runner.mock.calls[0]?.[0] as RunSupervisedOpencodeV2Options).credentials
-      const proxyHolder = (h.proxy.mock.calls[0]?.[0] as OpencodeProxyV2Options).credentials
-      const disposerHolder = (h.disposer.mock.calls[0]?.[0] as CreateInstanceDisposerV2Options).credentials
-      expect(proxyHolder).toBe(runnerHolder)
-      expect(disposerHolder).toBe(runnerHolder)
-    })
-
-    it('keeps the startup order: serve, proxy created, proxy listening, and only then the runner', async () => {
-      // #given
-      const h = harness({WORKSPACE_IMAGE_OPENCODE_VERSION: '2.2.6'})
-
-      // #when
-      await startWorkspaceAgent(h.deps)
-
-      // #then the unprivileged server never runs before both control ports are bound
-      expect(h.callLog).toEqual(['serve', 'proxyV2', 'proxy.listen', 'runV2'])
-    })
-
-    it('lets the V2 disposer run only while the supervisor reports ready', async () => {
-      // #given
-      const h = harness({WORKSPACE_IMAGE_OPENCODE_VERSION: '2.2.6'})
-      await startWorkspaceAgent(h.deps)
-      const options = h.disposer.mock.calls[0]?.[0] as CreateInstanceDisposerV2Options
-
-      // #then the readiness predicate follows the status ref the app and the runner share
-      const statusRef = (h.runner.mock.calls[0]?.[0] as RunSupervisedOpencodeV2Options).statusRef
-      statusRef.status = 'starting'
-      expect(options.isRunning?.()).toBe(false)
-      statusRef.status = 'ready'
-      expect(options.isRunning?.()).toBe(true)
+      // #then no unprivileged server can run before both control ports are bound
+      expect(h.callLog).toEqual(['serve', 'proxyV2', 'proxy.listen', 'runs.open'])
     })
   })
 
@@ -193,7 +165,7 @@ describe('startWorkspaceAgent — OpenCode image version', () => {
       await expect(startWorkspaceAgent(h.deps)).rejects.toThrow('exitFn(1)')
       expect(exitLog).toEqual(['exit(1)'])
       expect(h.callLog).toEqual([])
-      expect(h.runner).not.toHaveBeenCalled()
+      expect(h.runs).not.toHaveBeenCalled()
       expect(errorSpy).toHaveBeenCalledWith(
         'workspace-agent: cannot start — invalid OpenCode image version',
         expect.objectContaining({message: expect.stringContaining(expected) as string}),
@@ -202,21 +174,22 @@ describe('startWorkspaceAgent — OpenCode image version', () => {
   })
 
   describe('shutdown', () => {
-    it('waits for the V2 supervisor to finish its teardown before it closes the proxy and exits', async () => {
-      // #given a V2 supervisor whose teardown takes a moment after the abort, and main.ts as the only SIGTERM handler
+    it('waits for every server to stop before it closes the proxy and exits', async () => {
+      // #given a holder whose teardown takes a moment, and main.ts as the only SIGTERM handler
       process.removeAllListeners('SIGTERM')
       let finishTeardown: () => void = () => undefined
       const h = harness({WORKSPACE_IMAGE_OPENCODE_VERSION: '2.2.6'})
-      const slowRunner = vi.fn(async (options: RunSupervisedOpencodeV2Options): Promise<void> => {
-        h.callLog.push('runV2')
-        await new Promise<void>(resolve => options.signal?.addEventListener('abort', () => resolve(), {once: true}))
-        h.callLog.push('teardown.start')
-        await new Promise<void>(resolve => {
-          finishTeardown = resolve
-        })
-        h.callLog.push('teardown.done')
-      })
-      await startWorkspaceAgent({...h.deps, runSupervisedOpencodeFn: slowRunner})
+      const holder: OpencodeRunsV2 = {
+        ...h.holder,
+        close: async () => {
+          h.callLog.push('teardown.start')
+          await new Promise<void>(resolve => {
+            finishTeardown = resolve
+          })
+          h.callLog.push('teardown.done')
+        },
+      }
+      await startWorkspaceAgent({...h.deps, createOpencodeRunsFn: () => holder})
 
       // #when SIGTERM arrives
       const pending = terminate(h)

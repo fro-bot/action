@@ -1,18 +1,9 @@
 import type {Logger} from './types.js'
 
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs'
+import {chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
@@ -282,7 +273,8 @@ describe('prepareKeyFiles', () => {
     const {keyFiles} = result.data
     expect(Object.keys(keyFiles)).toEqual(['anthropic', 'openai'])
     const directory = path.dirname(keyFiles.anthropic as string)
-    expect(path.dirname(directory)).toBe(baseDir)
+    // `<base>/run-x/spawn-y`: the run's own directory, so removing it touches no other run.
+    expect(path.dirname(path.dirname(directory))).toBe(baseDir)
     for (const {providerId, key} of entries) {
       const file = keyFiles[providerId] as string
       expect(path.dirname(file)).toBe(directory)
@@ -291,6 +283,7 @@ describe('prepareKeyFiles', () => {
     }
     // Traverse only, so the agent can open a file it knows but cannot list, add, remove or replace one.
     expect(statSync(baseDir).mode & 0o777).toBe(0o711)
+    expect(statSync(path.dirname(directory)).mode & 0o777).toBe(0o711)
     expect(statSync(directory).mode & 0o777).toBe(0o711)
     expect(chown.mock.calls).toEqual([
       [keyFiles.anthropic, 10_001, 10_001],
@@ -302,33 +295,30 @@ describe('prepareKeyFiles', () => {
     expect(path.relative(WORKSPACE_OPENCODE_V2_DB_DIR, WORKSPACE_OPENCODE_V2_KEY_DIR).startsWith('..')).toBe(true)
   })
 
-  it('removes what an earlier service left behind, also when there is nothing to write', async () => {
-    for (const next of [entries, []]) {
-      // #given a key file from a service that was killed
-      const stale = path.join(baseDir, 'spawn-stale')
-      mkdirSync(stale, {recursive: true})
-      writeFileSync(path.join(stale, 'anthropic.key'), KEY)
+  it('writes nothing and creates nothing when there is nothing to write', async () => {
+    // #when
+    const result = await prepare({entries: []})
 
-      // #when
-      const result = await prepare({entries: next})
-
-      // #then
-      expect(result.success).toBe(true)
-      expect(existsSync(stale)).toBe(false)
-    }
+    // #then
+    expect(result).toMatchObject({success: true, data: {keyFiles: {}}})
     expect(existsSync(baseDir)).toBe(false)
   })
 
-  it('removes the files it wrote, and a second call is harmless', async () => {
-    const result = await prepare()
-    expect(result.success).toBe(true)
-    if (!result.success) return
-    const file = result.data.keyFiles.anthropic as string
+  it('removes only the files it wrote, and a second call is harmless', async () => {
+    // #given two runs with key files at once
+    const first = await prepare()
+    const second = await prepare()
+    if (!first.success || !second.success) throw new Error('expected both to be written')
+    const firstFile = first.data.keyFiles.anthropic as string
+    const secondFile = second.data.keyFiles.anthropic as string
 
-    await result.data.remove()
-    await result.data.remove()
+    // #when
+    await first.data.remove()
+    await first.data.remove()
 
-    expect(existsSync(path.dirname(file))).toBe(false)
+    // #then
+    expect(existsSync(path.dirname(path.dirname(firstFile)))).toBe(false)
+    expect(readFileSync(secondFile, 'utf8')).toBe(KEY)
   })
 
   it('fails without naming a key or a path, and leaves no file behind, when a file cannot be handed over', async () => {
@@ -348,7 +338,7 @@ describe('prepareKeyFiles', () => {
       success: false,
       error: {kind: 'credential-provision-failed', message: 'Could not write the provider key files (EPERM)'},
     })
-    expect(existsSync(baseDir)).toBe(false)
+    expect(readdirSync(baseDir)).toEqual([])
     expect(capture.serialized()).not.toContain('SUPERSECRET')
   })
 

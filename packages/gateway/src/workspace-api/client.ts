@@ -223,16 +223,8 @@ const DEFAULT_LIST_BACKUPS_TIMEOUT_MS = 60_000 // 60 seconds
 const DEFAULT_DELETE_BACKUP_TIMEOUT_MS = 30_000 // 30 seconds
 
 /**
- * The workspace's own timeout for the best-effort OpenCode instance dispose it runs inside every
- * successful `/recover` (`DEFAULT_INSTANCE_DISPOSE_TIMEOUT_MS_V2` in apps/workspace-agent
- * `opencode-instance-v2.ts`). Copied, not imported, because the workspace is a separate container; a
- * test reads the workspace source and fails when the two drift.
- */
-export const WORKSPACE_INSTANCE_DISPOSE_CEILING_MS = 5_000
-
-/**
  * Worst-case wall-clock cost of the workspace calls one automatic dirty-checkout recovery makes:
- * preview, recover (including the dispose that runs inside it), the lookup of this run's backup after
+ * preview, recover, the lookup of this run's backup after
  * an ambiguous outcome, and the follow-up `update`, each at its configured ceiling (the options the
  * client was built with, else the defaults above). The caller adds the quiescence check; see
  * `totalRecoveryBudgetMs` in execute/checkout-recovery.ts.
@@ -249,13 +241,7 @@ export function totalRecoveryCeilingMs(
     recoverTimeoutMs = DEFAULT_RECOVER_TIMEOUT_MS,
     listBackupsTimeoutMs = DEFAULT_LIST_BACKUPS_TIMEOUT_MS,
   } = options
-  return (
-    previewRecoveryTimeoutMs +
-    recoverTimeoutMs +
-    WORKSPACE_INSTANCE_DISPOSE_CEILING_MS +
-    listBackupsTimeoutMs +
-    updateTimeoutMs
-  )
+  return previewRecoveryTimeoutMs + recoverTimeoutMs + listBackupsTimeoutMs + updateTimeoutMs
 }
 
 // Mirrors WORKSPACE_REPOS_ROOT in apps/workspace-agent/src/clone.ts (separate

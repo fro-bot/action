@@ -153,12 +153,12 @@ describe('tryAutoRecoverDirtyCheckout: budget gate', () => {
 })
 
 describe('totalRecoveryBudgetMs', () => {
-  it('is the quiescence check, TWO token mints and every workspace call (default sum 574s)', () => {
+  it('is the quiescence check, TWO token mints and every workspace call (default sum 569s)', () => {
     // #given the default ceilings: 4s quiescence + 30s mint for /recover + 30s mint for the follow-up
-    // /update + 45s preview + 300s recover + 5s dispose + 60s backup lookup + 100s update
+    // /update + 45s preview + 300s recover + 60s backup lookup + 100s update
     // #when / #then
-    expect(totalRecoveryBudgetMs()).toBe(4_000 + 30_000 + 30_000 + 45_000 + 300_000 + 5_000 + 60_000 + 100_000)
-    expect(totalRecoveryBudgetMs()).toBe(574_000)
+    expect(totalRecoveryBudgetMs()).toBe(4_000 + 30_000 + 30_000 + 45_000 + 300_000 + 60_000 + 100_000)
+    expect(totalRecoveryBudgetMs()).toBe(569_000)
   })
 
   it('counts the mint twice: recovery mints for /recover and again for the follow-up /update', () => {
@@ -170,10 +170,8 @@ describe('totalRecoveryBudgetMs', () => {
       listBackupsTimeoutMs: 0,
     }
 
-    // #when / #then what is left is the quiescence check, the instance dispose and exactly two mints
-    expect(totalRecoveryBudgetMs(zero)).toBe(
-      REPO_QUIESCENCE_TIMEOUT_MS + 5_000 + 2 * INSTALLATION_TOKEN_MINT_TIMEOUT_MS,
-    )
+    // #when / #then what is left is the quiescence check and exactly two mints
+    expect(totalRecoveryBudgetMs(zero)).toBe(REPO_QUIESCENCE_TIMEOUT_MS + 2 * INSTALLATION_TOKEN_MINT_TIMEOUT_MS)
     expect(totalRecoveryBudgetMs()).toBeGreaterThan(
       REPO_QUIESCENCE_TIMEOUT_MS + INSTALLATION_TOKEN_MINT_TIMEOUT_MS + totalRecoveryCeilingMs(),
     )
@@ -196,7 +194,7 @@ describe('totalRecoveryBudgetMs', () => {
 
     // #when / #then
     expect(totalRecoveryBudgetMs(options)).toBe(
-      REPO_QUIESCENCE_TIMEOUT_MS + 2 * INSTALLATION_TOKEN_MINT_TIMEOUT_MS + 10_000 + 5_000,
+      REPO_QUIESCENCE_TIMEOUT_MS + 2 * INSTALLATION_TOKEN_MINT_TIMEOUT_MS + 10_000,
     )
   })
 })
