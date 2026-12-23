@@ -60,7 +60,7 @@ The original gateway requirements promised one session per thread. Later plans d
 - F4. Turn an existing thread into a session
   - **Trigger:** A1 mentions the bot in a thread that has no session, under a bound channel.
   - **Actors:** A1, A3
-  - **Steps:** The bot reads the thread's earlier messages, creates the session with them as context, and replies in the thread.
+  - **Steps:** The bot reads the thread's earlier messages, creates the session with them as context and with the thread's name as its title, and replies in the thread.
   - **Outcome:** Later mentions in the thread resume that session. The thread keeps its name.
   - **Covered by:** R4, R15
 
@@ -73,7 +73,7 @@ The original gateway requirements promised one session per thread. Later plans d
 - R1. A thread and a session are one and the same. A mention in a bound channel creates a new session and its thread. A mention in a thread resumes its session and never creates a second one.
 - R2. In a thread, only a message with a typed mention of the bot is a follow-up. A Discord reply that only pings the bot is ignored, like every other message.
 - R3. Anyone allowed to start a run may continue a thread. Permission and the channel's repository binding are checked on every mention.
-- R4. A mention in a thread under a bound channel that has no session turns that thread into a session, with the thread's earlier messages included as context. This covers threads the bot did not start, threads from before this feature, sessions removed by retention, and channels now bound to a different repository.
+- R4. A mention in a thread under a bound channel that has no session turns that thread into a session, with the thread's earlier messages included as context. The session takes the thread's name as its title, and the thread keeps its name. This covers threads the bot did not start, threads from before this feature, sessions removed by retention, and channels now bound to a different repository.
 - R5. A mention in a thread whose run is active goes to that running session, and the bot acknowledges it. If the run finishes before the agent reads it, it starts the next turn.
 - R6. If the running session is waiting on a question or an approval, the mention skips the question or refuses the approval. The agent then reads the mention. A mention never counts as an approval.
 - R7. A mention that has not been read when its run is cancelled or interrupted is not run later. The same applies to a mention still waiting for its turn when the gateway restarts. The bot says in the thread that the message was not run.
@@ -115,7 +115,7 @@ The original gateway requirements promised one session per thread. Later plans d
 
 - AE1. **Covers R1, R2.** Given a thread with a finished run, when a requester writes "@fro-bot now add tests", the reply uses the earlier turns. When someone replies "nice" to the bot without typing a mention, nothing happens.
 - AE2. **Covers R3.** Given a thread started by one requester, when another requester mentions the bot, the session continues. When a bystander mentions it, the bot refuses, as it does in the channel today.
-- AE3. **Covers R4.** Given a thread where people discussed a bug without the bot, when a requester writes "@fro-bot fix this", the thread becomes a session and the answer uses the earlier messages. The next mention resumes that session.
+- AE3. **Covers R4.** Given a thread where people discussed a bug without the bot, when a requester writes "@fro-bot fix this", the thread becomes a session with the same name, and the answer uses the earlier messages. The next mention resumes that session.
 - AE4. **Covers R5.** Given a run in progress, when a requester writes "@fro-bot use the other approach", the bot acknowledges the message and the running agent receives it. No second run starts.
 - AE5. **Covers R5.** Given a run that is finishing, when a mention arrives too late to be read, the bot answers it in a new turn in the same session.
 - AE6. **Covers R6.** Given a run waiting for approval to run a command, when a requester writes "@fro-bot don't, use the script instead", the command is refused and the agent reads the message.
