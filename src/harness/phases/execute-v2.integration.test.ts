@@ -341,6 +341,29 @@ function undeliveredInboxRows(dbPath: string): readonly {session_id: string; typ
   }
 }
 
+function automationRows(dbPath: string): readonly {run_count: number}[] {
+  const db = new DatabaseSync(dbPath, {readOnly: true})
+  try {
+    return db.prepare('SELECT run_count FROM automation').all() as unknown as {run_count: number}[]
+  } finally {
+    db.close()
+  }
+}
+
+const AUTOMATION_PROMPT = 'AUTOMATION-FIRED 4f1a'
+
+/** A Code Mode call, the only way 2.6.6 offers `automation.create` to a model. */
+const CREATE_AUTOMATION: ScriptStep = {
+  tool: 'execute',
+  args: {
+    code: `return await tools.automation.create(${JSON.stringify({
+      name: 'later',
+      trigger: {type: 'at', at: 'in 1 hour'},
+      action: {type: 'prompt', prompt: AUTOMATION_PROMPT},
+    })})`,
+  },
+}
+
 /** A file's size, or 0 when it is not there. One call, so there is no check-then-use window on the path. */
 function sizeOrZero(file: string): number {
   try {
@@ -1523,6 +1546,55 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
     expect(JSON.stringify(diagnostics)).not.toContain('FINAL: all done.')
     expect(release.drain.expired).toBe(false)
   }, 300_000)
+
+  describe('OpenCode automations are off', () => {
+    it("fails the agent's create call and writes no row, though the operator config turns automations on", async () => {
+      // #given an operator config that asks for automations, and a model that schedules a prompt through Code Mode
+      const box = createSandbox()
+      sandboxes.push(box)
+      const provider = await startScriptedProvider([CREATE_AUTOMATION, {text: 'Done.'}])
+      providers.push(provider)
+      const real = await startRealServer(box, provider, [], {extra: {automations: true}})
+
+      // #when the execute phase runs that call
+      const result = await executePhase(real, box, 120_000)
+
+      // #then the call was made, the server knows no such tool, and nothing was saved
+      expect(result).toMatchObject({success: true, exitCode: 0})
+      expect(toolOutput(provider)).toContain("Unknown tool 'automation.create'")
+      expect(automationRows(box.dbPath)).toEqual([])
+    }, 300_000)
+
+    it('does not fire a due automation saved in a restored database', async () => {
+      // #given a database holding an automation, as a run before this setting could leave it
+      const box = createSandbox()
+      sandboxes.push(box)
+      const seedProvider = await startScriptedProvider([CREATE_AUTOMATION, {text: 'Done.'}])
+      providers.push(seedProvider)
+      const seed = await startRealServer(box, seedProvider, [], {contentOverrides: {automations: true}})
+      await executePhase(seed, box, 120_000)
+      await seed.shutdown()
+      await seed.exited
+      expect(automationRows(box.dbPath)).toEqual([{run_count: 0}])
+      const db = new DatabaseSync(box.dbPath)
+      try {
+        db.prepare('UPDATE automation SET next_due_at = ?').run(Date.now() - 60_000)
+      } finally {
+        db.close()
+      }
+
+      // #when the Action starts its server on that database
+      const provider = await startScriptedProvider([])
+      providers.push(provider)
+      await startRealServer(box, provider)
+      // The scheduler runs a due row within a couple of seconds of the start.
+      await new Promise(resolve => setTimeout(resolve, 10_000))
+
+      // #then no prompt reached the model and the row never ran
+      expect(provider.requests.filter(request => request.raw.includes(AUTOMATION_PROMPT))).toEqual([])
+      expect(automationRows(box.dbPath)).toEqual([{run_count: 0}])
+    }, 300_000)
+  })
 
   describe("the agent's opencode CLI cannot start or reach a server (#2369)", () => {
     const REFUSAL =

@@ -107,6 +107,10 @@ interface FakeProvider {
   readonly hits: () => readonly ProviderHit[]
   /** Model requests that carried the expected `x-api-key`. */
   readonly authorizedRequests: () => number
+  /** The next authorized request that offers the tool `name` is answered with one call of it. */
+  readonly callTool: (name: string, input: unknown) => void
+  /** The `tool_result` blocks of the model requests, serialized. */
+  readonly toolResults: () => readonly string[]
   /** When true, an authorized request gets its first frame and is then held open (a turn in flight). */
   readonly setHold: (hold: boolean) => void
   readonly stop: () => Promise<void>
@@ -119,8 +123,11 @@ interface FakeProvider {
 async function startFakeProvider(expectedKey: string): Promise<FakeProvider> {
   const hits: ProviderHit[] = []
   let hold = false
+  let pendingCall: {readonly name: string; readonly input: unknown} | undefined
+  const toolResults: string[] = []
   const server = http.createServer((req, res) => {
-    req.resume()
+    const chunks: Buffer[] = []
+    req.on('data', chunk => chunks.push(chunk as Buffer))
     if (req.method !== 'POST') {
       res.writeHead(404).end()
       return
@@ -149,12 +156,40 @@ async function startFakeProvider(expectedKey: string): Promise<FakeProvider> {
       },
     })
     if (hold) return
-    frame('content_block_start', {type: 'content_block_start', index: 0, content_block: {type: 'text', text: ''}})
-    frame('content_block_delta', {type: 'content_block_delta', index: 0, delta: {type: 'text_delta', text: 'pong'}})
-    frame('content_block_stop', {type: 'content_block_stop', index: 0})
-    frame('message_delta', {type: 'message_delta', delta: {stop_reason: 'end_turn'}, usage: {output_tokens: 1}})
-    frame('message_stop', {type: 'message_stop'})
-    res.end()
+    const finish = (stopReason: 'end_turn' | 'tool_use'): void => {
+      frame('content_block_stop', {type: 'content_block_stop', index: 0})
+      frame('message_delta', {type: 'message_delta', delta: {stop_reason: stopReason}, usage: {output_tokens: 1}})
+      frame('message_stop', {type: 'message_stop'})
+      res.end()
+    }
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        tools?: {name?: string}[]
+        messages?: {content?: unknown}[]
+      }
+      const last = body.messages?.at(-1)?.content
+      const blocks = Array.isArray(last) ? (last as {type?: string}[]) : []
+      toolResults.push(...blocks.filter(block => block.type === 'tool_result').map(block => JSON.stringify(block)))
+      const call = body.tools?.some(tool => tool.name === pendingCall?.name) === true ? pendingCall : undefined
+      if (call === undefined) {
+        frame('content_block_start', {type: 'content_block_start', index: 0, content_block: {type: 'text', text: ''}})
+        frame('content_block_delta', {type: 'content_block_delta', index: 0, delta: {type: 'text_delta', text: 'pong'}})
+        finish('end_turn')
+        return
+      }
+      pendingCall = undefined
+      frame('content_block_start', {
+        type: 'content_block_start',
+        index: 0,
+        content_block: {type: 'tool_use', id: 'toolu_1', name: call.name, input: {}},
+      })
+      frame('content_block_delta', {
+        type: 'content_block_delta',
+        index: 0,
+        delta: {type: 'input_json_delta', partial_json: JSON.stringify(call.input)},
+      })
+      finish('tool_use')
+    })
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const {port} = server.address() as AddressInfo
@@ -162,6 +197,10 @@ async function startFakeProvider(expectedKey: string): Promise<FakeProvider> {
     baseURL: `http://127.0.0.1:${port}/v1`,
     hits: () => hits,
     authorizedRequests: () => hits.filter(hit => hit.authorized).length,
+    callTool: (name, input) => {
+      pendingCall = {name, input}
+    },
+    toolResults: () => toolResults,
     setHold: next => {
       hold = next
     },
@@ -246,7 +285,7 @@ function installPlugins(sandbox: Sandbox): void {
  */
 function writeMergedConfig(
   sandbox: Sandbox,
-  options: {readonly inlineKey?: boolean; readonly fileKey?: boolean} = {},
+  options: {readonly inlineKey?: boolean; readonly fileKey?: boolean; readonly automations?: boolean} = {},
 ): void {
   writeFileSync(
     path.join(sandbox.home, '.config', 'opencode', 'opencode.json'),
@@ -264,6 +303,7 @@ function writeMergedConfig(
         },
       },
       model: MODEL,
+      ...(options.automations === undefined ? {} : {automations: options.automations}),
     }),
   )
 }
@@ -565,6 +605,55 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
         expect(existsSync(workspace.databasePaths[0] as string)).toBe(true)
       } finally {
         await workspace.stop()
+      }
+    },
+  )
+
+  it(
+    "fails the agent's automation.create and writes no row, though the overlay turns automations on",
+    {timeout: RUNNER_TIMEOUT_MS},
+    async () => {
+      // #given an operator overlay that asks for automations, and a model that schedules a prompt through Code Mode
+      provider?.setHold(false)
+      writeMergedConfig(box, {automations: true})
+      const resultsBefore = provider?.toolResults().length ?? 0
+      provider?.callTool('execute', {
+        code: `return await tools.automation.create(${JSON.stringify({
+          name: 'later',
+          trigger: {type: 'at', at: 'in 1 hour'},
+          action: {type: 'prompt', prompt: 'scheduled'},
+        })})`,
+      })
+      const workspace = await startWorkspace()
+      try {
+        // #when one prompt is sent
+        const created = (await (
+          await viaProxy(workspace, '/api/session', {
+            method: 'POST',
+            body: JSON.stringify({location: {directory: box.repo}}),
+          })
+        ).json()) as {data: {id: string}}
+        const prompt = await viaProxy(workspace, `/api/session/${created.data.id}/prompt`, {
+          method: 'POST',
+          body: JSON.stringify({text: 'remind me'}),
+        })
+        expect(prompt.status).toBeLessThan(300)
+        await vi.waitFor(() => expect(provider?.toolResults().length).toBeGreaterThan(resultsBefore), {
+          timeout: 30_000,
+          interval: 100,
+        })
+
+        // #then the server knows no such tool, and nothing was saved
+        expect(provider?.toolResults().at(-1)).toContain("Unknown tool 'automation.create'")
+        const db = new DatabaseSync(workspace.databasePaths[0] as string)
+        try {
+          expect(db.prepare('SELECT count(*) AS n FROM automation').get()).toEqual({n: 0})
+        } finally {
+          db.close()
+        }
+      } finally {
+        await workspace.stop()
+        writeMergedConfig(box)
       }
     },
   )

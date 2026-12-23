@@ -665,7 +665,9 @@ describe('startActionOpenCodeV2', () => {
     })
     expect(content).not.toHaveProperty('providers')
     expect(content.plugins).toEqual([...PLUGIN_SPECS])
-    expect(Object.keys(content).sort()).toEqual(['experimental', 'permissions', 'plugins', 'provider', 'update'].sort())
+    expect(Object.keys(content).sort()).toEqual(
+      ['automations', 'experimental', 'permissions', 'plugins', 'provider', 'update'].sort(),
+    )
     expect(content.update).toBe('disable')
     expect(content).not.toHaveProperty('default_agent')
     expect(content.experimental).toEqual({subagent_depth: 1})
