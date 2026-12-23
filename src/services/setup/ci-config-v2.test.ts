@@ -538,6 +538,25 @@ describe('buildCIConfigV2', () => {
       expect(logger.warning).toHaveBeenCalled()
     })
 
+    it.each([true, false])('keeps automations off when the operator sets automations: %s', automations => {
+      // #given an operator config that sets the switch
+      const opencodeConfig = JSON.stringify({automations})
+
+      // #when
+      const {content} = build({opencodeConfig})
+
+      // #then
+      expect(content.automations).toBe(false)
+    })
+
+    it('turns automations off with no operator config', () => {
+      // #given / #when
+      const {content} = build()
+
+      // #then 2.6.6 defaults them on, and a restored database would run a due prompt at server start
+      expect(content.automations).toBe(false)
+    })
+
     it('rejects malformed operator JSON', () => {
       // #given / #when
       const result = buildCIConfigV2({...BASE_INPUTS, opencodeConfig: '{nope'}, createMockLogger())

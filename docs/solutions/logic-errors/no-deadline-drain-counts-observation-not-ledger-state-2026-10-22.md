@@ -1,7 +1,7 @@
 ---
 title: With timeout 0, drain waits on observed running work and exits on consecutive passes that observe nothing
 date: 2026-10-22
-last_updated: 2026-11-27
+last_updated: 2026-12-22
 category: logic-errors
 module: agent-execution
 problem_type: logic_error
@@ -65,12 +65,16 @@ if (!ledger.isDrainComplete()) {
   if (!hasDeadline && unobservablePasses >= UNOBSERVABLE_PASSES_BEFORE_DRAIN_EXIT) {
     return {kind: 'unobservable', reason: 'owned work is unsettled and no reconcile pass could see it running'}
   }
+  if (ledgerHoldsOnlyShells()) lookAtShells(await read(signal))
+  else shellsAloneSince = null
   await abortableDelay(pollIntervalMs, signal)
   continue
 }
 ```
 
 When there is no deadline, the wait ends after `UNOBSERVABLE_PASSES_BEFORE_DRAIN_EXIT` (3) consecutive unobserved passes and returns `unobservable`. A directory that cannot be read gives up the same way after `UNREADABLE_READINGS_BEFORE_DRAIN_EXIT` (20) consecutive failed readings. The caller then stops the directory, reports it unconfirmed, and cleanup runs. With a finite deadline the deadline governs and the streak is ignored.
+
+Running shells are the exception to waiting on observed work. When they are all that is left for `SHELL_GRACE_MS` (10 minutes), the drain expires, with or without a deadline. See [A background shell that never exits](background-shell-never-exits-holds-finished-run-to-deadline-2026-12-22.md).
 
 Overflow recovery in `src/harness/phases/execute.ts` treats a non-positive `timeoutMs` as no deadline, and the recovery attempt keeps `timeoutMs: 0`.
 
@@ -88,7 +92,7 @@ Overflow recovery in `src/harness/phases/execute.ts` treats a non-positive `time
 - Tests in `src/features/agent/drain-v2.test.ts`, under `with no Action deadline (timeout: 0)`:
   - `stops waiting on owned work that no pass can see running` pins the exit.
   - `keeps waiting on work that is observed running, and releases when it ends` pins the wait on observed work.
-  - `puts no time cap on work that is observed running: it is still waited for past half an hour` pins the absent time cap.
+  - `puts no time cap on work that is observed running: it is still waited for past half an hour` pins the absent time cap for a running child session. Shells alone are capped: `ends as expired after ten minutes of a shell that is %s, and cancels nothing`.
 - The `observation` group in `packages/runtime/src/agent/ledger-reconcile.test.ts` pins `liveTrackedSessionIds`.
 
 ## Related Issues

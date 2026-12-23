@@ -284,6 +284,8 @@ export async function startRealServer(
     readonly extra?: Readonly<Record<string, unknown>>
     readonly credential?: CredentialDisposition
     readonly contextLimit?: number
+    /** Top-level keys that replace the harness's own in the spawned content, to set up a state the Action never would. */
+    readonly contentOverrides?: Readonly<Record<string, unknown>>
   } = {},
 ): Promise<OpenCodeV2ServerHandle> {
   process.env.RUNNER_TEMP = box.env.RUNNER_TEMP
@@ -312,9 +314,16 @@ export async function startRealServer(
         // to the spawned content. The server evaluates last-match-wins, so it outranks the built-in `shell` allow.
         const config = spawnOptions.config as {permissions?: readonly unknown[]} | undefined
         const withExtras =
-          extraPermissions.length === 0 || config === undefined
+          config === undefined
             ? spawnOptions
-            : {...spawnOptions, config: {...config, permissions: [...(config.permissions ?? []), ...extraPermissions]}}
+            : {
+                ...spawnOptions,
+                config: {
+                  ...config,
+                  ...caller.contentOverrides,
+                  permissions: [...(config.permissions ?? []), ...extraPermissions],
+                },
+              }
         return startOpenCodeV2Server({...withExtras, timeouts: {agentReadyTimeoutMs: 90_000}}, spawnLogger)
       },
     },

@@ -1,5 +1,7 @@
 import type {AnnouncePayload} from './announce-schema.js'
+import {Either} from 'effect'
 import {describe, expect, it} from 'vitest'
+import {decodeAnnounce} from './announce-schema.js'
 import {renderDailyDigest, renderEmbed} from './templates.js'
 
 // Accent color constants (mirror templates.ts for assertions)
@@ -224,6 +226,41 @@ describe('renderEmbed', () => {
       // #then — plural form
       expect(text).toContain('3')
       expect(text).toContain('10')
+    })
+
+    it.each([
+      ['absent', undefined],
+      ['zero', 0],
+    ])('leaves the message unchanged when repos_archived is %s', (_name, archived) => {
+      // #given
+      const context = {
+        surveys_today: 2,
+        repos_tracked: 31,
+        repos_archived: archived,
+        report_url: 'https://example.com/r',
+      }
+      // #when
+      const text = renderDailyDigest(context)
+      // #then
+      expect(text).toBe(
+        "Wrapped up today's sweep — surveyed 2 repos out of 31 tracked repos. Full report: https://example.com/r",
+      )
+    })
+
+    it('renders repos_archived from a decoded payload, apart from the tracked count', () => {
+      // #given a wire payload, so a field the schema drops cannot reach the template
+      const decoded = decodeAnnounce({
+        ...BASE,
+        event_type: 'daily_digest',
+        context: {surveys_today: 2, repos_tracked: 31, repos_archived: 2, report_url: 'https://example.com/r'},
+      })
+      if (Either.isLeft(decoded)) throw new Error(decoded.left)
+      // #when
+      const embed = renderEmbed(decoded.right)
+      // #then
+      expect(embed.description).toBe(
+        "Wrapped up today's sweep — surveyed 2 repos out of 31 tracked repos, with 2 more archived. Full report: https://example.com/r",
+      )
     })
 
     it('integration: renderEmbed on daily_digest payload returns purple accent and daily-digest description', () => {
