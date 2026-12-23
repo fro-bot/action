@@ -81,7 +81,8 @@ The original gateway requirements promised one session per thread. Later plans d
 
 **Keeping sessions**
 
-- R9. A session survives an OpenCode restart, a container restart, a redeploy and the loss of the server's disk. S3 is the lasting copy, and the server's disk is the fast copy.
+- R9. Each bound channel has one OpenCode database, as the Action has one per repository. It holds every session of that channel's repository and is saved when a turn ends. It survives an OpenCode restart, a container restart, a redeploy and the loss of the server's disk. S3 is the lasting copy.
+- R22. A session can find and read the other sessions in its channel's database, as an Action run can today. Databases are not shared between bound channels.
 - R10. A save never overwrites newer stored sessions with older ones. A run whose session could not be saved says so in the thread.
 - R11. Sessions follow the Action's default retention: the newest 50 per repository are kept, and others are removed after 30 days.
 - R12. When a stored session cannot be read, the bot says so and does not start a new one in its place. If the stored copy is damaged for good, the bot says to start a new thread.
@@ -135,7 +136,7 @@ The original gateway requirements promised one session per thread. Later plans d
 ## Scope Boundaries
 
 - Continuing a thread from the web dashboard.
-- Recalling what happened in other threads or in Action runs.
+- Recalling what happened in Action runs, or in another bound channel.
 - Giving the agent GitHub access. This is the next piece.
 - Reading attachments, or messages above the mention.
 - Showing usage or cost in replies.
@@ -152,12 +153,8 @@ The original gateway requirements promised one session per thread. Later plans d
 - **Pass a mention to the running session instead of queueing it.** Correcting the agent while it works is worth more than strict turn order. Kimaki, a personal OpenCode bot for Discord, stops the current step at once instead. On a shared server that would let one person's mention kill another's build, and cancel already exists for a hard stop.
 - **One shared checkout with guidance, not a working copy managed per thread.** Managed copies would add disk use, cleanup and update handling. The agent can make its own copy.
 - **Wait after a restart instead of resuming.** A resumed run could repeat a step that already had an effect, with nobody watching.
-- **Stored sessions are not separated by repository on the server.** Any run can read them, as it can already read every checkout there. The deployment serves one operator and people he trusts.
-- **Everything is in scope, delivered in four steps.** Each step is useful on its own:
-  1. Thread names (R14, R15).
-  2. Continuing a thread, with sessions that survive restarts and redeploys on the server's disk. Until step 4, a mention during a run becomes the next turn.
-  3. The S3 copy (R9 for disk loss, R10, R12, R21).
-  4. Passing a mention to the running session (R5, R6).
+- **One database per bound channel, not one per thread and not one for the whole server.** This matches the Action and a local OpenCode, where every session in a repository can see the others.
+- **Everything is in scope, delivered in steps.** Thread names (R14, R15) come first. Until mentions can be passed to a running session (R5, R6), a mention during a run becomes the next turn. Planning decides the other steps.
 
 This reopens work that earlier documents deferred:
 
@@ -181,7 +178,7 @@ This reopens work that earlier documents deferred:
 
 ### Deferred to Planning
 
-- [Affects R9][Technical] What one stored copy covers, since one workspace serves several repositories and the Action stores sessions per repository.
+- [Affects R9, R22][Technical] How one workspace keeps a separate database per bound channel, since it runs one OpenCode server with one database today.
 - [Affects R9, R13][Technical] How the copy moves between the workspace and S3, given which side holds the credentials.
 - [Affects R13][Technical] How to keep provider keys out of the stored copy, including deleted database pages.
 - [Affects R7, R13, R16][Technical] What to clear from a kept session before it is prompted again, so that unread input and interrupted work do not run.
