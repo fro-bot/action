@@ -73,7 +73,7 @@ The original gateway requirements promised one session per thread. Later plans d
 - R1. A thread and a session are one and the same. A mention in a bound channel creates a new session and its thread. A mention in a thread resumes its session and never creates a second one.
 - R2. In a thread, only a message with a typed mention of the bot is a follow-up. A Discord reply that only pings the bot is ignored, like every other message.
 - R3. Anyone allowed to start a run may continue a thread. Permission and the channel's repository binding are checked on every mention.
-- R4. A mention in a thread under a bound channel that has no session turns that thread into a session, with the thread's earlier messages included as context. The session takes the thread's name as its title, and the thread keeps its name. This covers threads the bot did not start, threads from before this feature, sessions removed by retention, and channels now bound to a different repository.
+- R4. A mention in a thread under a bound channel that has no session turns that thread into a session, with the thread's earlier messages included as context. The session takes the thread's name as its title, and the thread keeps its name. If the thread had a session before, the bot says that it is starting again from the messages. This covers threads the bot did not start, threads from before this feature, sessions removed by retention, and channels now bound to a different repository.
 - R5. A mention in a thread whose run is active goes to that running session, and the bot acknowledges it. If the run finishes before the agent reads it, it starts the next turn.
 - R6. If the running session is waiting on a question or an approval, the mention skips the question or refuses the approval. The agent then reads the mention. A mention never counts as an approval.
 - R7. A mention that has not been read when its run is cancelled or interrupted is not run later. The same applies to a mention still waiting for its turn when the gateway restarts. The bot says in the thread that the message was not run.
@@ -85,12 +85,12 @@ The original gateway requirements promised one session per thread. Later plans d
 - R22. A session can find and read the other sessions in its channel's database, as an Action run can today. Databases are not shared between bound channels.
 - R10. A save never overwrites newer stored sessions with older ones. A run whose session could not be saved says so in the thread.
 - R11. Sessions follow the Action's default retention: the newest 50 per repository are kept, and others are removed after 30 days.
-- R12. When a stored session cannot be read, the bot says so and does not start a new one in its place. If the stored copy is damaged for good, the bot says to start a new thread.
+- R12. When a stored session cannot be read, the bot says so and does not start a new one in its place. If the stored copy is damaged for good, the bot says that the operator has to repair it.
 - R13. Only the conversation carries over a restart. Interrupted work, unread input and background jobs do not. No provider key is written to the stored copy, and the agent cannot read the object store's credentials.
 
 **Web**
 
-- R23. The web follows the same model. It shows a channel's sessions, starts new ones and resumes existing ones. A session started on the web opens a thread in the bound channel, and turns sent from the web appear there. The gateway provides what the web needs; the pages themselves are work in `fro-bot/dashboard`.
+- R23. The web follows the same model. It shows a channel's sessions and their messages, starts new ones and resumes existing ones. A session started on the web opens a thread in the bound channel, and turns sent from the web appear there. The gateway provides what the web needs; the pages themselves are work in `fro-bot/dashboard`.
 
 **Thread names**
 
@@ -102,7 +102,7 @@ The original gateway requirements promised one session per thread. Later plans d
 - R16. A run interrupted by a restart of the gateway or the workspace does not resume by itself. The bot says in the thread that the run was interrupted, and the next mention continues the session.
 - R17. Cancelling a run leaves its session usable for the next mention.
 - R18. An "always allow" answer lasts for the current run only, as it does today.
-- R19. A session that outgrows the model's context does not leave the thread stuck. The bot says when earlier context was dropped.
+- R19. A session that outgrows the model's context does not leave the thread stuck. The bot says when earlier context was dropped. If the session can no longer continue at all, the next mention starts again from the thread's messages.
 
 **Shared checkout**
 
@@ -121,7 +121,7 @@ The original gateway requirements promised one session per thread. Later plans d
 - AE6. **Covers R6.** Given a run waiting for approval to run a command, when a requester writes "@fro-bot don't, use the script instead", the command is refused and the agent reads the message.
 - AE7. **Covers R7, R16.** Given a run in progress with an unread mention, when the workspace restarts, the thread is told that the run was interrupted and the message was not run. Nothing runs until the next mention.
 - AE8. **Covers R9, R21.** Given a thread with unfinished file changes, when the workspace moves to an empty disk and a requester mentions the bot, the session continues and the bot says the file changes are gone.
-- AE9. **Covers R12.** Given S3 is unreachable and the local copy is missing, when a requester mentions the bot, it says the session cannot be read right now. Once S3 is back, the next mention continues the original session.
+- AE9. **Covers R12.** Given S3 is unreachable, when a requester mentions the bot, it says the session cannot be read right now. Once S3 is back, the next mention continues the original session.
 - AE10. **Covers R14, R15.** Given a thread the bot named, when someone renames it and then mentions the bot, the new name stays.
 - AE11. **Covers R18.** Given an "always allow" answer in one run, when the next mention needs the same action, the bot asks again.
 - AE12. **Covers R20.** Given a run that edited files in its own copy, when another thread in the repository starts a run, that run is not refused.
