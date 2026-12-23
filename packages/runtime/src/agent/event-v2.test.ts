@@ -168,6 +168,23 @@ describe('mapV2Event: lifecycle and text', () => {
     expect(mapV2Event({})).toBeNull()
   })
 
+  it('maps session.renamed to the session and its new title', () => {
+    // #given
+    const frame = {type: 'session.renamed', data: {sessionID: 'ses_x', title: 'Fix the login bug'}}
+
+    // #when / #then
+    expect(mapV2Event(frame)).toEqual({kind: 'session_renamed', sessionId: 'ses_x', title: 'Fix the login bug'})
+  })
+
+  it('flags a rename without a title or session id as malformed', () => {
+    expect(mapV2Event({type: 'session.renamed', data: {sessionID: 'ses_x'}})).toMatchObject({
+      kind: 'malformed',
+      eventType: 'session.renamed',
+      sessionId: 'ses_x',
+    })
+    expect(mapV2Event({type: 'session.renamed', data: {title: 't'}})).toMatchObject({kind: 'malformed'})
+  })
+
   it('flags a text delta without a session id as malformed', () => {
     expect(mapV2Event({type: 'session.text.delta', data: {delta: 'x'}})).toMatchObject({
       kind: 'malformed',

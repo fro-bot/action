@@ -480,6 +480,13 @@ export interface LaunchWorkRequest {
   >
 
   /**
+   * Optional sink for the title of the run's session, for a transport with something to name after it (the Discord
+   * adapter renames the thread `threadFactory` created). Called at most a few times, after the run's session exists and
+   * possibly after the run has ended. It must not block or throw. Absent (web launches): no title is read.
+   */
+  readonly onSessionTitle?: (title: string) => void
+
+  /**
    * The channel ID scoping the per-channel FIFO queue and concurrency slot.
    *
    * Derived from `message.channel.id` (`:205`, `:807` in `run.ts`).

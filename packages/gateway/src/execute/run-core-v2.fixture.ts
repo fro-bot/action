@@ -119,6 +119,7 @@ export const frames = {
   reasoning: (session = ROOT) => REASONING_FRAMES.map(frame => onSession(frame, session)),
   retry: (session = ROOT) => onSession(RETRY_SCHEDULED_FRAME, session),
   moved: (session = ROOT) => onSession(SESSION_MOVED_FRAME, session),
+  renamed: (title: string, session = ROOT) => ({type: 'session.renamed', data: {sessionID: session, title}}),
 
   /** A direct tool call, in the captured envelope: input.started, called, success. */
   toolStarted: (name: string, id: string, session = ROOT) => ({
@@ -399,6 +400,9 @@ export interface StartOptions {
   /** The persisted outcome `getSession` reports. Defaults to `interrupted` once an interrupt was sent, else none. */
   readonly outcome?: (interruptCalls: number) => V2SessionOutcome | null
   readonly interrupt?: (sessionId: string) => ReturnType<RemoteOpenCodeV2Client['interrupt']>
+  readonly onSessionTitle?: RunCoreV2Params['onSessionTitle']
+  /** The stored title `getSession` reports. */
+  readonly sessionTitle?: string | null
   /** Called by every `sink.append`; throwing from it makes the event loop body throw. */
   readonly onAppend?: () => void
   /** The background shells the fake server holds, and how its shell routes misbehave. */
@@ -518,6 +522,7 @@ export function startRun(options: StartOptions = {}): Run {
               ? ('interrupted' as const)
               : null
             : options.outcome(interrupt.mock.calls.length),
+        title: options.sessionTitle ?? null,
       }),
     ),
     prompt,
@@ -551,6 +556,7 @@ export function startRun(options: StartOptions = {}): Run {
     ...(options.onBusy === undefined ? {} : {onBusy: options.onBusy}),
     ...(options.onOwnershipChange === undefined ? {} : {onOwnershipChange: options.onOwnershipChange}),
     ...(options.onHumanWaitTerminal === undefined ? {} : {onHumanWaitTerminal: options.onHumanWaitTerminal}),
+    ...(options.onSessionTitle === undefined ? {} : {onSessionTitle: options.onSessionTitle}),
     directoryStability: options.directoryStability ?? FIXTURE_DIRECTORY_STABILITY,
   }).then(
     () => {
