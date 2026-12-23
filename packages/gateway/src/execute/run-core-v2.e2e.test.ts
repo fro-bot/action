@@ -46,9 +46,10 @@ import {SUBAGENT_NOTICE_ENQUEUED_FRAME} from '@fro-bot/runtime/event-v2-fixtures
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 
 import {createPermissionCoordinator} from '../approvals/coordinator.js'
+import {createApprovalRegistry} from '../approvals/registry.js'
 import {createRunGrants, scopeAlwaysToRun} from '../approvals/run-grants.js'
 import {toOperatorWaitReason} from '../operator-contract/wait-reason.js'
-import {createPostReplyFactoryV2} from './permission-reply-v2.js'
+import {createPostReplyFactoryV2, OPERATOR_REJECT_MESSAGE_V2} from './permission-reply-v2.js'
 import {RunCoreError} from './run-core-shared.js'
 import {makeCoordinator, makeLogger, makeSink} from './run-core-v2.fixture.js'
 import {runOpenCodeCoreV2} from './run-core-v2.js'
@@ -647,6 +648,93 @@ describe.skipIf(!hasBinary)('an operator Always against the real OpenCode v2.2.0
     expect(asked).toHaveLength(1)
     expect(await savedPermissions(stock)).not.toEqual([])
   }, 180_000)
+})
+
+describe.skipIf(!hasBinary)('an operator Reject against the real OpenCode V2 server', () => {
+  it('does not run the rm, saves nothing, and lets the run finish with the model told why', async () => {
+    // #given — the model asks to rm a file, then answers in text; the router keeps the tool results it was sent back
+    let victim = ''
+    const toolResults: string[] = []
+    const stock = await startStockServer(repo => {
+      victim = path.join(repo, 'victim-rejected.txt')
+      writeFileSync(victim, 'keep')
+      return (request, toolRequests) => {
+        if (toolRequests === 0) return {tool: {name: 'shell', args: {command: `rm ${victim}`}}}
+        for (const message of request.messages) {
+          if (message.role === 'tool') toolResults.push(JSON.stringify(message.content))
+        }
+        return {text: 'left the file alone'}
+      }
+    }, RM_PERMISSIONS)
+
+    // #given — the coordinator and registry wired as `run.ts` and the Discord transport wire them
+    const logger = makeLogger()
+    const registry = createApprovalRegistry({logger})
+    const grants = createRunGrants({logger, runId: 'run_reject'})
+    const upstream = createPostReplyFactoryV2(stock.client)
+    const scoped = scopeAlwaysToRun(upstream, grants)
+    const asked: string[] = []
+    const coordinator = createPermissionCoordinator({
+      logger,
+      runGrants: {
+        grants,
+        runId: 'run_reject',
+        answer: async (request, decision) => upstream(request.sessionID)(request.requestID, stock.repo, decision),
+        settleCovered: async request => registry.autoApprove(request.requestID),
+      },
+      onPending: request => {
+        asked.push(request.requestID)
+        registry.register({
+          requestID: request.requestID,
+          sessionID: request.sessionID,
+          approvalScopeId: 'thread_reject',
+          runId: 'run_reject',
+          directory: stock.repo,
+          request,
+          effects: {postReply: scoped(request.sessionID)},
+        })
+      },
+      onReplied: event => registry.confirmReply(event),
+    })
+    const sink = makeSink()
+    const run = runOpenCodeCoreV2({
+      client: stock.client,
+      directory: stock.repo,
+      logger,
+      promptText: 'remove the file',
+      sink,
+      signal: AbortSignal.timeout(90_000),
+      coordinator,
+      inactivityTimeoutMs: 60_000,
+      streamSilenceTimeoutMs: 45_000,
+    }).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    await vi.waitFor(() => expect(registry.describePendingForRun('run_reject')).toHaveLength(1), {timeout: 30_000})
+    expect(existsSync(victim)).toBe(true)
+
+    // #when — the operator presses Deny: the decision goes through the registry, as the button handler sends it
+    const decided = await registry.handleDecision({
+      requestID: asked[0] as string,
+      approvalScopeId: 'thread_reject',
+      decision: 'reject',
+      actor: {kind: 'discord-user', userId: 'operator'},
+    })
+
+    // #then — the run finishes without an error, the command never ran, and nothing was asked twice or saved
+    expect(decided).toBe('ok')
+    expect(await run).toBeNull()
+    expect(existsSync(victim)).toBe(true)
+    expect(asked).toHaveLength(1)
+    expect(registry.pending()).toEqual([])
+    expect(await savedPermissions(stock)).toEqual([])
+    // …because the reject carries a message, the model reads it as a failed tool and takes one more turn
+    expect(toolResults.join('\n')).toContain(OPERATOR_REJECT_MESSAGE_V2)
+    expect(sink.text()).toContain('left the file alone')
+    coordinator.dispose('run ended')
+    grants.drop()
+  }, 120_000)
 })
 /* eslint-enable no-void */
 
