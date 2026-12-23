@@ -17,9 +17,10 @@
  * starts on an empty database; and a shutdown with a turn in flight leaves no execution claim in the database.
  *
  * It also pins fro-bot/agent#1992. The provider credential reaches the model request only through the production path:
- * a root-only auth blob read by the supervisor and provisioned over `POST /api/credential`, with the config overlay
- * carrying a `baseURL` and no key. A fresh database never imports `auth.json`, so without provisioning the fake
- * Anthropic-compatible provider sees no `x-api-key`, and with no credential at all readiness never turns ready.
+ * a root-only auth blob read by the supervisor and written to a private key file the spawn config references, with the
+ * config overlay carrying a `baseURL` and no key. A fresh database never imports `auth.json`, so without that file the
+ * fake Anthropic-compatible provider sees no `x-api-key`, and with no credential at all readiness never turns ready.
+ * The key never enters the database, and the files are gone once the server is.
  */
 
 import type {AddressInfo} from 'node:net'
@@ -29,7 +30,17 @@ import type {Logger} from './types.js'
 
 import {Buffer} from 'node:buffer'
 import {execFileSync, spawnSync} from 'node:child_process'
-import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
@@ -48,6 +59,7 @@ import {
 } from '@fro-bot/runtime/workspace-v2'
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 
+import {prepareKeyFiles} from './opencode-credentials-v2.js'
 import {createInstanceDisposerV2} from './opencode-instance-v2.js'
 import {createOpencodeProxyV2} from './opencode-proxy-v2.js'
 import {
@@ -69,7 +81,7 @@ const PIN = JSON.parse(
 const INSTALL_SCRIPT = fileURLToPath(new URL('../../../deploy/scripts/install-opencode-v2-plugins.sh', import.meta.url))
 
 const GATEWAY_BEARER = 'integration-gateway-bearer'
-/** The provider key. It reaches the fake provider only through the supervisor's credential provisioning. */
+/** The provider key. From the blob it reaches the fake provider only through the supervisor's key file. */
 const PROVIDER_KEY = 'sk-integration-FIXTURE-KEY-not-a-credential'
 const MODEL = 'anthropic/claude-sonnet-4-6'
 const RUNNER_TIMEOUT_MS = 180_000
@@ -87,6 +99,8 @@ interface Sandbox {
   readonly reposRoot: string
   readonly repo: string
   readonly dbBase: string
+  /** Where the supervisor writes the blob's key files. */
+  readonly keyBase: string
   /** The root-only credential blob the supervisor reads (`WORKSPACE_OPENCODE_AUTH_FILE`). */
   readonly authFile: string
   /** A key file the child can read, for `{file:}` references. A trailing newline is trimmed by the server. */
@@ -252,7 +266,16 @@ function createSandbox(): Sandbox {
   writeFileSync(authFile, JSON.stringify({anthropic: {type: 'api', key: PROVIDER_KEY}}), {mode: 0o600})
   const keyFile = path.join(root, 'provider-key')
   writeFileSync(keyFile, `${PROVIDER_KEY}\n`, {mode: 0o600})
-  return {root, home, reposRoot, repo, dbBase: path.join(root, 'db'), authFile, keyFile}
+  return {
+    root,
+    home,
+    reposRoot,
+    repo,
+    dbBase: path.join(root, 'db'),
+    keyBase: path.join(root, 'keys'),
+    authFile,
+    keyFile,
+  }
 }
 
 /** Installs both plugins exactly as the image build does, into the sandbox home. */
@@ -279,13 +302,18 @@ function installPlugins(sandbox: Sandbox): void {
 
 /**
  * The entrypoint's merged global config, as production writes it. By default the provider overlay carries a baseURL and
- * NO key (the key lives in the root-only blob the supervisor provisions), plus the model. `inlineKey` puts the key in the
- * overlay instead, the way an operator who keeps it in `WORKSPACE_OPENCODE_CONFIG` would. No plugin entry (the config
+ * NO key (the key lives in the root-only blob), plus the model. `inlineKey` puts the key in the overlay instead, the way an operator who keeps it in `WORKSPACE_OPENCODE_CONFIG` would. No plugin entry (the config
  * content carries those).
  */
 function writeMergedConfig(
   sandbox: Sandbox,
-  options: {readonly inlineKey?: boolean; readonly fileKey?: boolean; readonly automations?: boolean} = {},
+  options: {
+    readonly inlineKey?: boolean
+    readonly fileKey?: boolean
+    readonly automations?: boolean
+    /** Further options of the anthropic block, as an operator's overlay would set them. */
+    readonly providerOptions?: Readonly<Record<string, unknown>>
+  } = {},
 ): void {
   writeFileSync(
     path.join(sandbox.home, '.config', 'opencode', 'opencode.json'),
@@ -299,6 +327,7 @@ function writeMergedConfig(
             baseURL: provider?.baseURL,
             ...(options.inlineKey === true ? {apiKey: PROVIDER_KEY} : {}),
             ...(options.fileKey === true ? {apiKey: `{file:${sandbox.keyFile}}`} : {}),
+            ...options.providerOptions,
           },
         },
       },
@@ -340,7 +369,7 @@ interface RunningWorkspace {
 }
 
 interface StartWorkspaceOptions {
-  /** Provision the blob like production does. False leaves the model configured and no credential anywhere. */
+  /** Give the supervisor the blob like production does. False leaves the model configured and no credential anywhere. */
   readonly withCredential?: boolean
   /** The outcome the caller expects: `ready` (default) or a supervisor that gave up without ever being ready. */
   readonly expect?: 'ready' | 'refused'
@@ -387,6 +416,15 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
         : path.join(box.root, 'absent-workspace_opencode_auth'),
     },
     deps: {
+      // The real writer. This process cannot hand files to the agent uid, so they stay its own.
+      prepareKeyFiles: async entries =>
+        prepareKeyFiles({
+          entries,
+          logger,
+          baseDir: box.keyBase,
+          uid: process.getuid?.() ?? 0,
+          gid: process.getgid?.() ?? 0,
+        }),
       // The model comes from the merged config the sandbox wrote (installPlugins), as in production.
       readSpawnConfig: () => readSpawnConfigFromFile(path.join(box.home, '.config', 'opencode', 'opencode.json')),
       prepareDatabase: async () => {
@@ -522,6 +560,37 @@ async function expectLiveEventFrames(workspace: RunningWorkspace): Promise<void>
 
 interface SessionRow {
   readonly time_suspended: number | null
+}
+
+/** The files of one spawn's database directory, the write-ahead log included, that hold `needle`. */
+function databaseFilesHolding(dbPath: string, needle: string): {readonly names: string[]; readonly holding: string[]} {
+  const directory = path.dirname(dbPath)
+  const names = readdirSync(directory).filter(name => name.startsWith('opencode.db'))
+  return {names, holding: names.filter(name => readFileSync(path.join(directory, name)).includes(needle))}
+}
+
+/** Creates a session, sends one prompt and waits until its turn has ended. */
+async function runTurn(workspace: RunningWorkspace): Promise<void> {
+  const created = (await (
+    await viaProxy(workspace, '/api/session', {
+      method: 'POST',
+      body: JSON.stringify({location: {directory: box.repo}}),
+    })
+  ).json()) as {data: {id: string}}
+  const before = provider?.hits().length ?? 0
+  const prompt = await viaProxy(workspace, `/api/session/${created.data.id}/prompt`, {
+    method: 'POST',
+    body: JSON.stringify({text: 'ping'}),
+  })
+  expect(prompt.status).toBeLessThan(300)
+  await vi.waitFor(() => expect(provider?.hits().length).toBeGreaterThan(before), {timeout: 30_000, interval: 100})
+  await vi.waitFor(
+    async () => {
+      const active = (await (await viaProxy(workspace, '/api/session/active')).json()) as {data: object}
+      expect(Object.keys(active.data)).toEqual([])
+    },
+    {timeout: 30_000, interval: 100},
+  )
 }
 
 function readClaim(dbPath: string, id: string): number | null | undefined {
@@ -711,68 +780,27 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
   )
 
   it(
-    'provisions the key into a fresh database so the model request carries it (fro-bot/agent#1992)',
+    'sends the blob key from a key file, and writes it to no database file (fro-bot/agent#1992)',
     {timeout: RUNNER_TIMEOUT_MS},
     async () => {
       // #given the production layout: an overlay with a baseURL and no key, a model, and a root-only blob
       provider?.setHold(false)
       const hitsBefore = provider?.hits().length ?? 0
       const workspace = await startWorkspace()
+      const dbPath = workspace.databasePaths[0] as string
+      let keyDirectory: string
       try {
-        // #then the spawn's credential store holds the provisioned credential (counted, never read)
-        const dbPath = workspace.databasePaths[0] as string
-        const db = new DatabaseSync(dbPath)
-        try {
-          const row = db.prepare('SELECT count(*) AS n FROM credential WHERE integration_id = ?').get('anthropic') as {
-            n: number
-          }
-          expect(row.n).toBe(1)
-        } finally {
-          db.close()
-        }
+        // #then the key is in one read-only file of this spawn, outside the database directory
+        const [spawn] = readdirSync(box.keyBase)
+        keyDirectory = path.join(box.keyBase, spawn as string)
+        expect(readFileSync(path.join(keyDirectory, 'anthropic.key'), 'utf8')).toBe(PROVIDER_KEY)
+        expect(statSync(path.join(keyDirectory, 'anthropic.key')).mode & 0o777).toBe(0o400)
 
-        // #and the read-back the gate relies on lists the connection and carries no secret
-        const integration = await fetch(`${workspace.upstreamUrl}/api/integration/anthropic`, {
-          headers: {
-            authorization: workspace.credentials.authorization() as string,
-            'x-opencode-directory': encodeURIComponent(box.reposRoot),
-          },
-        })
-        const integrationText = await integration.text()
-        expect(integration.status).toBe(200)
-        expect(integrationText).not.toContain(PROVIDER_KEY)
-        expect(JSON.parse(integrationText)).toMatchObject({data: {connections: [{type: 'credential', method: 'key'}]}})
+        // #when one turn runs
+        await runTurn(workspace)
 
-        // #and provisioning works while the bearer proxy refuses the credential group: the supervisor stored the key
-        // straight to loopback, the group answers there (control), and the gateway bearer gets a 404 for it
-        const direct = await fetch(`${workspace.upstreamUrl}/api/credential`, {
-          headers: {authorization: workspace.credentials.authorization() as string},
-        })
-        expect(direct.status).toBe(200)
-        for (const spelling of ['/api/credential', '/api/CREDENTIAL', '/api/%63redential', '/api/credential/']) {
-          const viaGateway = await viaProxy(workspace, spelling)
-          expect(viaGateway.status).toBe(404)
-          expect(await viaGateway.text()).not.toContain(PROVIDER_KEY)
-        }
-
-        // #when one prompt is sent
-        const created = (await (
-          await viaProxy(workspace, '/api/session', {
-            method: 'POST',
-            body: JSON.stringify({location: {directory: box.repo}}),
-          })
-        ).json()) as {data: {id: string}}
-        const prompt = await viaProxy(workspace, `/api/session/${created.data.id}/prompt`, {
-          method: 'POST',
-          body: JSON.stringify({text: 'ping'}),
-        })
-        expect(prompt.status).toBeLessThan(300)
-        await vi.waitFor(() => expect(provider?.hits().slice(hitsBefore).length).toBeGreaterThan(0), {
-          timeout: 30_000,
-          interval: 100,
-        })
-
-        // #then the request arrived with the key in x-api-key, the header V1 sent, and no authorization header
+        // #then every request carried the key in x-api-key, the header V1 sent, and no authorization header: the
+        // overlay's baseURL survived beside the key reference
         const hits = provider?.hits().slice(hitsBefore) ?? []
         expect(hits.length).toBeGreaterThan(0)
         for (const hit of hits) {
@@ -780,10 +808,52 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
           expect(hit.headers.authorization).toBeUndefined()
         }
 
-        // #and the key reached no log line
-        expect(lines.join('\n')).not.toContain(PROVIDER_KEY)
+        // #and the store holds no credential, and no database file holds the key's bytes
+        const db = new DatabaseSync(dbPath)
+        try {
+          expect(db.prepare('SELECT count(*) AS n FROM credential').get()).toEqual({n: 0})
+        } finally {
+          db.close()
+        }
+        const running = databaseFilesHolding(dbPath, PROVIDER_KEY)
+        expect(running.names).toContain('opencode.db-wal')
+        expect(running.holding).toEqual([])
+        expect(databaseFilesHolding(dbPath, 'ping').holding).not.toEqual([])
       } finally {
         await workspace.stop()
+      }
+
+      // #and after the stop the database still holds no key, the key files are gone, and no log line had it
+      expect(databaseFilesHolding(dbPath, PROVIDER_KEY).holding).toEqual([])
+      expect(existsSync(keyDirectory)).toBe(false)
+      expect(existsSync(box.keyBase)).toBe(false)
+      expect(lines.join('\n')).not.toContain(PROVIDER_KEY)
+    },
+  )
+
+  it(
+    'sends the blob key when the operator overlay names another one for the same provider',
+    {timeout: RUNNER_TIMEOUT_MS},
+    async () => {
+      // #given an inline operator key that the provider would refuse
+      provider?.setHold(false)
+      writeMergedConfig(box, {providerOptions: {apiKey: 'sk-operator-inline-FIXTURE'}})
+      const hitsBefore = provider?.hits().length ?? 0
+      try {
+        const workspace = await startWorkspace()
+        try {
+          // #when
+          await runTurn(workspace)
+
+          // #then the blob wins, as the stored credential did
+          const hits = provider?.hits().slice(hitsBefore) ?? []
+          expect(hits.length).toBeGreaterThan(0)
+          for (const hit of hits) expect(hit.headers['x-api-key']).toBe(PROVIDER_KEY)
+        } finally {
+          await workspace.stop()
+        }
+      } finally {
+        writeMergedConfig(box)
       }
     },
   )
@@ -815,7 +885,7 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
     'cannot be made to return a provider key through the bearer proxy, by any request target tried',
     {timeout: RUNNER_TIMEOUT_MS},
     async () => {
-      // #given a ready server that holds the provisioned key, behind the real proxy
+      // #given a ready server that holds the key from the blob, behind the real proxy
       const workspace = await startWorkspace()
       try {
         const proxy = new URL(workspace.proxyUrl)
@@ -847,9 +917,12 @@ describe.skipIf(!hasBinary)('the workspace V2 runner against the real stock bina
             })
           })
 
-        // #and the control: the loopback server really does return the key at /api/credential
-        const direct = await fetch(`${workspace.upstreamUrl}/api/credential`, {
-          headers: {authorization: workspace.credentials.authorization() as string},
+        // #and the control: the loopback server really does return the key at /api/provider
+        const direct = await fetch(`${workspace.upstreamUrl}/api/provider`, {
+          headers: {
+            authorization: workspace.credentials.authorization() as string,
+            'x-opencode-directory': encodeURIComponent(box.reposRoot),
+          },
         })
         expect(await direct.text()).toContain(PROVIDER_KEY)
 

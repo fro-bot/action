@@ -1,34 +1,35 @@
 /**
- * Provider credentials for a fresh OpenCode V2 spawn (fro-bot/agent#1992).
+ * Provider credentials for an OpenCode V2 spawn (fro-bot/agent#1992).
  *
  * V2 reads `auth.json` in exactly one place, the legacy-import migration, and a fresh per-spawn database bootstraps by
- * marking that migration applied without running it. So every spawn starts with an empty credential store and the model
- * resolves with no auth. The supervisor therefore provisions the credentials itself, over loopback, after the server
- * is up and before it reports ready:
+ * marking that migration applied without running it. So the supervisor supplies the credentials itself, and never
+ * through the database:
  *
  * 1. `parseAuthBlob` turns the root-only secret (the `{"<provider>":{"type":"api","key":"…"}}` blob the entrypoint
  *    reads) into typed entries, once, before any spawn.
- * 2. `provisionCredentials` calls `POST /api/credential` once per provider (`value: {type: "key", key}`).
- * 3. `verifyCredentialGate` reads `GET /api/integration/<provider>` back and refuses unless the provider has a
- *    connection. That response lists connection ids and labels only, never the secret.
+ * 2. `prepareKeyFiles` writes one file per provider for each server start, and the spawn config references it as
+ *    `{file:/abs/path}`. The supervisor removes the files when that server is gone.
+ * 3. `verifyCredentialGate` refuses unless the model's provider has a key file, an inline setting or a connection.
  *
  * SECURITY INVARIANTS:
- * - The key travels in one HTTP body over 127.0.0.1 with the per-spawn Basic credential. It is never in argv, the
- *   child environment, `OPENCODE_CONFIG_CONTENT`, a log line, an error message, or `/readyz`.
- * - Nothing here ever reads `GET /api/credential` (it returns secret values) and nothing logs or parses a response body
- *   from the create route (it echoes the stored value). Failures name the provider id and an HTTP status only.
+ * - Each file is mode 0400 and owned by the agent uid, in a root-owned 0711 directory below a root-owned 0711 base, so
+ *   the server can read it and no agent process can list, add, remove or replace one.
+ * - The key is never in argv, the child environment, `OPENCODE_CONFIG_CONTENT`, a log line, an error message or
+ *   `/readyz`. Errors carry an errno code, never a key or a path.
  * - `JSON.parse` errors quote the input, so they are never forwarded.
  */
 
-import type {CredentialRequestOptions, CredentialResult} from '@fro-bot/runtime/workspace-v2'
+import type {CredentialRequestOptions, CredentialResult, ProviderKeyEntryV2} from '@fro-bot/runtime/workspace-v2'
 import type {Logger} from './types.js'
+import {chmod, mkdir, chown as nodeChown, rm} from 'node:fs/promises'
 import {
-  boundedCredentialRequest,
   credentialFailure,
   modelProviderId,
   spawnConfigFromMergedConfig,
   verifyCredentialGate as verifySharedCredentialGate,
+  writeProviderKeyFilesV2,
 } from '@fro-bot/runtime/workspace-v2'
+import {AGENT_GID, AGENT_UID} from './identity.js'
 
 // The gate half (what counts as configured auth, the integration read-back) is shared with the Action and lives in
 // the runtime. These names stay importable from here.
@@ -42,18 +43,18 @@ export type {
 } from '@fro-bot/runtime/workspace-v2'
 
 /** One provider's API key, parsed from the credential blob. */
-export interface ProviderKeyEntry {
-  readonly providerId: string
-  readonly key: string
-}
+export type ProviderKeyEntry = ProviderKeyEntryV2
 
 const fail = credentialFailure
 
-/** Same alphabet `deploy/scripts/validate-auth.mjs` enforces on provider ids. */
+/** Same alphabet `deploy/scripts/validate-auth.mjs` enforces on provider ids. No separator, so an id can name a file. */
 const PROVIDER_ID_PATTERN = /^[\w.-]+$/
 
-/** The label stored with every credential this module creates. */
-export const WORKSPACE_CREDENTIAL_LABEL = 'workspace'
+/**
+ * Where per-spawn key files live: beside the database directory, never inside it. The service creates it, so no path
+ * component is agent-writable.
+ */
+export const WORKSPACE_OPENCODE_V2_KEY_DIR = '/var/lib/workspace-agent/opencode-v2-keys'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -97,47 +98,77 @@ export function parseAuthBlob(raw: string): CredentialResult<readonly ProviderKe
   return {success: true, data: entries}
 }
 
+/** The key files of one server start. */
+export interface PreparedKeyFiles {
+  /** Provider id to the absolute path of its key file. Empty when there is no blob. */
+  readonly keyFiles: Readonly<Record<string, string>>
+  /** Deletes the files. Idempotent; a failure is logged, not thrown. */
+  readonly remove: () => Promise<void>
+}
+
+export interface PrepareKeyFilesOptions {
+  readonly entries: readonly ProviderKeyEntry[]
+  readonly logger: Logger
+  /** Defaults to `WORKSPACE_OPENCODE_V2_KEY_DIR`. */
+  readonly baseDir?: string
+  /** Defaults to the agent uid (identity.ts). */
+  readonly uid?: number
+  /** Defaults to the agent gid (identity.ts). */
+  readonly gid?: number
+  /** Test seam: the real `chown` needs privilege the test process does not have for uid 10001. */
+  readonly chown?: (target: string, uid: number, gid: number) => Promise<void>
+}
+
+function errorCode(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'unknown'
+}
+
 /**
- * Stores each key in the spawn's credential store. Stops at the first failure, so a half-provisioned server never
- * reaches the gate. Returns the provider ids it stored.
+ * Writes the key files for the next server start. Everything under `baseDir` is removed first, so files a killed
+ * service left are gone, and with no entries nothing else happens. The files are handed to the agent while their
+ * directory is still closed to everyone but root, so no path the `chown` acts on can be swapped for a symlink.
  */
-export async function provisionCredentials(
-  options: CredentialRequestOptions & {readonly entries: readonly ProviderKeyEntry[]; readonly logger: Logger},
-): Promise<CredentialResult<readonly string[]>> {
-  const stored: string[] = []
-  for (const {providerId, key} of options.entries) {
-    const status = await boundedCredentialRequest(options, async signal => {
-      const response = await options.handle.fetch('/api/credential', {
-        method: 'POST',
-        headers: {'content-type': 'application/json'},
-        body: JSON.stringify({
-          integrationID: providerId,
-          label: WORKSPACE_CREDENTIAL_LABEL,
-          value: {type: 'key', key},
-        }),
-        signal,
-      })
-      // The create route echoes the stored value. Discard the body unread.
-      await response.body?.cancel().catch(() => undefined)
-      return response.status
-    })
-    if (status === undefined) {
-      return fail('credential-provision-failed', `Provider "${providerId}": the credential request did not complete`, [
-        providerId,
-      ])
+export async function prepareKeyFiles(options: PrepareKeyFilesOptions): Promise<CredentialResult<PreparedKeyFiles>> {
+  const {
+    entries,
+    logger,
+    baseDir = WORKSPACE_OPENCODE_V2_KEY_DIR,
+    uid = AGENT_UID,
+    gid = AGENT_GID,
+    chown = nodeChown,
+  } = options
+  const writeFailed = (code: string): CredentialResult<never> =>
+    fail('credential-provision-failed', `Could not write the provider key files (${code})`)
+  const discard = async (): Promise<void> => {
+    try {
+      await rm(baseDir, {recursive: true, force: true})
+    } catch (error) {
+      logger.warn('opencode-server-v2: could not remove the provider key files', {code: errorCode(error)})
     }
-    if (status < 200 || status >= 300) {
-      return fail('credential-provision-failed', `Provider "${providerId}": credential route answered HTTP ${status}`, [
-        providerId,
-      ])
-    }
-    stored.push(providerId)
   }
-  options.logger.info('opencode-server-v2: provider credentials provisioned', {
-    providers: stored,
-    count: stored.length,
-  })
-  return {success: true, data: stored}
+
+  try {
+    await rm(baseDir, {recursive: true, force: true})
+    if (entries.length === 0) return {success: true, data: {keyFiles: {}, remove: discard}}
+    await mkdir(baseDir, {recursive: true, mode: 0o711})
+    // `mkdir` applies the umask; the mode the agent needs is exact.
+    await chmod(baseDir, 0o711)
+    const written = await writeProviderKeyFilesV2({entries, baseDir, prefix: 'spawn-'})
+    if (!written.success) {
+      await discard()
+      return writeFailed(written.error.kind === 'write-failed' ? written.error.code : written.error.kind)
+    }
+    const {directory, keyFiles} = written.data
+    for (const file of Object.values(keyFiles)) {
+      await chmod(file, 0o400)
+      await chown(file, uid, gid)
+    }
+    await chmod(directory, 0o711)
+    return {success: true, data: {keyFiles, remove: discard}}
+  } catch (error) {
+    await discard()
+    return writeFailed(errorCode(error))
+  }
 }
 
 /**

@@ -87,9 +87,9 @@ export interface OpenCodeV2TracingDecision {
 }
 
 /**
- * What a start is given: a plain host, or a resolver the start calls once, after its port allocation and immediately before
- * the spawn. A launcher that can learn something between preparing the start and spawning (the Action's relay can exit) passes
- * the resolver; one that cannot (the workspace) passes its host. Either way the declaration is required.
+ * What a start is given: a plain host, or a resolver the start calls once, with no await between it and the spawn. A
+ * launcher that can learn something between preparing the start and spawning (the Action's relay can exit) passes the
+ * resolver; one that cannot (the workspace) passes its host. Either way the declaration is required.
  */
 export type OpenCodeV2TracingSetting = OpenCodeV2TracingHost | (() => OpenCodeV2TracingDecision)
 

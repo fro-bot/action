@@ -15,6 +15,7 @@ import {
   FRO_BOT_PLUGIN_PACKAGE,
   RESPONSE_FILE_DIR_SEGMENT,
   WEBSEARCH_ACTION_V2,
+  withProviderKeyFiles,
 } from '@fro-bot/runtime'
 import {applyBrokeredMcpV2, applyOperatorMcpV2} from './mcp-servers-v2.js'
 
@@ -213,29 +214,6 @@ function withRepoSkillsPath(operatorSkills: unknown, directory: string): unknown
 /** The key proxy's base URL for a provider: loopback, a port, and the provider id as the only path segment. */
 const PROXY_BASE_URL_PATTERN = /^http:\/\/127\.0\.0\.1:\d{1,5}\/([\w.-]+)$/
 
-/** The server's `{file:...}` substitution ends a reference at the first `}`. */
-const KEY_FILE_PATH_PATTERN = /^\/[^}\n\r"\\]+$/
-
-/**
- * `provider.<id>.options.apiKey` references for each key file, merged into the operator's `provider` block. The key
- * file wins over an inline operator key for the same provider; every other operator setting for it is kept.
- */
-function withProviderKeyFiles(
-  operatorProvider: unknown,
-  keyFiles: Readonly<Record<string, string>>,
-): Result<Record<string, unknown>, string> {
-  const provider: Record<string, unknown> = isRecord(operatorProvider) ? {...operatorProvider} : {}
-  for (const [providerId, keyFile] of Object.entries(keyFiles)) {
-    if (!KEY_FILE_PATH_PATTERN.test(keyFile)) {
-      return err(`The key file for provider "${providerId}" is not an absolute path that a {file:} reference can hold`)
-    }
-    const existing = isRecord(provider[providerId]) ? provider[providerId] : {}
-    const existingOptions = isRecord(existing.options) ? existing.options : {}
-    provider[providerId] = {...existing, options: {...existingOptions, apiKey: `{file:${keyFile}}`}}
-  }
-  return ok(provider)
-}
-
 /** A provider block without its provider-level `api` URL, which would otherwise name the real upstream. */
 function withoutApi(block: Record<string, unknown>): Record<string, unknown> {
   const copy = {...block}
@@ -390,12 +368,12 @@ export function buildCIConfigV2(inputs: CIConfigV2Inputs, logger: Logger): Resul
     denyWebsearch: true,
   })
   if (!rules.success) return err(rules.error)
-  const base = buildConfigContentV2({plugins: [], rules: rules.data})
+  const operatorExperimental = isRecord(operator.experimental) ? operator.experimental : {}
+  const base = buildConfigContentV2({plugins: [], rules: rules.data, operatorExperimental})
 
   const operatorPlugins = Array.isArray(operator.plugins)
     ? (operator.plugins as unknown[]).filter((plugin): plugin is string => typeof plugin === 'string')
     : []
-  const operatorExperimental = isRecord(operator.experimental) ? operator.experimental : {}
 
   const keyFiles = inputs.providerKeyFiles ?? {}
   const proxied = inputs.proxiedProviders ?? {}
@@ -424,7 +402,6 @@ export function buildCIConfigV2(inputs: CIConfigV2Inputs, logger: Logger): Resul
       : {skills: withRepoSkillsPath(operator.skills, inputs.repoSkillsDirectory)}),
     ...base,
     plugins: orderPlugins(inputs.plugins, operatorPlugins, inputs.tracing === true, logger),
-    experimental: {...operatorExperimental, ...(base.experimental as Record<string, unknown>)},
   }
 
   logger.debug('Built CI OpenCode config', {

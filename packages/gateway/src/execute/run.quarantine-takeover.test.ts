@@ -77,7 +77,8 @@ interface WorkspaceActivity {
 function checkerWith({active = {}, shells = []}: WorkspaceActivity) {
   const client: ActiveSessionsClient = {
     session: {active: async () => active, list: vi.fn(async () => ({data: []}))},
-    getSession: async ({sessionId}) => ok({id: sessionId, parentId: null, directory: REPO_DIRECTORY, outcome: null}),
+    getSession: async ({sessionId}) =>
+      ok({id: sessionId, parentId: null, directory: REPO_DIRECTORY, outcome: null, title: null}),
     listShells: async () => ok(shells),
   }
   return createRepoQuiescenceCheckerV2({

@@ -37,7 +37,8 @@ describe('session directory ↔ quiescence directory', () => {
     const queried: string[] = []
     const client: ActiveSessionsClient = {
       session: {active: async () => ({}), list: vi.fn(async () => ({data: []}))},
-      getSession: async ({sessionId}) => ok({id: sessionId, parentId: null, directory: null, outcome: null}),
+      getSession: async ({sessionId}) =>
+        ok({id: sessionId, parentId: null, directory: null, outcome: null, title: null}),
       listShells: async ({directory}) => {
         queried.push(directory)
         return ok([])

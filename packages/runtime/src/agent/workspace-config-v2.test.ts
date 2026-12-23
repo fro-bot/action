@@ -29,7 +29,11 @@ describe('buildWorkspaceConfigV2', () => {
     expect(content.plugins).toEqual(['file:///usr/local/lib/fro-bot/plugins/a.mjs', '@fro.bot/systematic@9.9.9'])
     expect(content.update).toBe('disable')
     expect(content).not.toHaveProperty('default_agent')
-    expect(content.experimental).toEqual({subagent_depth: 1, location_idle_timeout: '10 minutes'})
+    expect(content.experimental).toEqual({
+      codemode_agents: true,
+      subagent_depth: 1,
+      location_idle_timeout: '10 minutes',
+    })
   })
 
   it('turns automations off', () => {

@@ -107,6 +107,12 @@ const NO_QUESTION_HANDLER_MESSAGE = 'This client cannot answer questions right n
 /** The unsupported-form notice shown to the user. Fixed text: the form title is model- or plugin-controlled. */
 const UNSUPPORTED_FORM_NOTICE = '⚠ An agent request that needs input could not be shown here and was cancelled.'
 
+/** Bound on the one session read for a title after the run. */
+const TITLE_READ_TIMEOUT_MS = 5_000
+
+/** What OpenCode reports for a session it has not named (its `session-title-fallback.ts`). */
+const UNTITLED_SESSION_TITLE = /^New session - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+
 /** An interrupt or failure the gateway did not cause (see the `execution_interrupted` branch). */
 const INTERRUPTED_FAILURE: ProviderFailure = {reason: 'session error', errorName: 'MessageAbortedError'}
 
@@ -148,6 +154,11 @@ export interface RunCoreV2Params {
   readonly onActivity?: (summary: string) => void
   /** Called when the busy state changes. */
   readonly onBusy?: (busy: boolean) => void
+  /**
+   * Called with the root session's title: from the stream, or, when the run ends without one, from a single read of
+   * the session that the run does not wait for. Never a subagent's. Absent: nothing is read.
+   */
+  readonly onSessionTitle?: (title: string) => void
   /** Inactivity timeout: aborts with `inactivity-timeout` when no text, tool or reasoning activity arrives. */
   readonly inactivityTimeoutMs?: number
   /** Ownership ledger for background subagents this run dispatches. When present the run drains before it completes. */
@@ -252,6 +263,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     approvalMode,
     onActivity,
     onBusy,
+    onSessionTitle,
     inactivityTimeoutMs,
     streamSilenceTimeoutMs,
     ownershipLedger: providedLedger,
@@ -369,6 +381,8 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   const noticedChildIds = new Set<string>()
   // The same for background shells, by shell id.
   const noticedShellIds = new Set<string>()
+  // Children a Code Mode script made. Their text is data for the script, not part of the reply.
+  const scriptChildIds = new Set<string>()
   // Owned sessions that moved to another directory. They keep running at their destination, where a placement by the
   // directory cannot find them, so the barrier and the watch take them as explicit targets.
   const movedSessionIds = new Set<string>()
@@ -832,6 +846,28 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     isOwnedSession,
   })
 
+  let titleDelivered = false
+  function deliverTitle(title: string | null): void {
+    if (onSessionTitle === undefined || title === null || UNTITLED_SESSION_TITLE.test(title)) return
+    titleDelivered = true
+    try {
+      onSessionTitle(title)
+    } catch (error) {
+      logger.warn({sessionId, err: toErrorMessage(error)}, 'run-core: session title handler threw')
+    }
+  }
+
+  // A short run can end before its title exists on the stream. Never awaited: it must not delay the reply or the lock.
+  async function deliverStoredTitle(): Promise<void> {
+    try {
+      const read = await client.getSession({sessionId, signal: AbortSignal.timeout(TITLE_READ_TIMEOUT_MS)})
+      if (read.success) deliverTitle(read.data.title)
+      else logger.warn({sessionId, detail: describeCallError(read.error)}, 'run-core: session title read failed')
+    } catch (error) {
+      logger.warn({sessionId, err: toErrorMessage(error)}, 'run-core: session title read failed')
+    }
+  }
+
   function handleToolStart(event: Extract<V2DomainEvent, {kind: 'tool_started'}>): void {
     toolCalls.set(event.callId, {name: event.name, input: null})
   }
@@ -891,6 +927,10 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
 
         case 'text_delta': {
           if (!isOwnedSession(event.sessionId)) break
+          if (scriptChildIds.has(event.sessionId)) {
+            noteActivity(event.sessionId)
+            break
+          }
           const partKey = `${event.messageId ?? event.sessionId}:${event.ordinal}`
           streamedTextParts.add(partKey)
           appendSegmentText(event.messageId === null ? null : `part:${partKey}`, event.delta)
@@ -900,6 +940,10 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
 
         case 'text_ended': {
           if (!isOwnedSession(event.sessionId)) break
+          if (scriptChildIds.has(event.sessionId)) {
+            noteActivity(event.sessionId)
+            break
+          }
           // The end event repeats the text deltas already delivered. A part that ended without any delta (a provider
           // that does not stream) is appended whole, once, so its text is not lost.
           const partKey = `${event.messageId ?? event.sessionId}:${event.ordinal}`
@@ -1178,6 +1222,16 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
           break
         }
 
+        case 'script_child_created': {
+          if (!isOwnedSession(event.parentSessionId)) break
+          scriptChildIds.add(event.sessionId)
+          // Tracked, so its approvals and questions are this run's; settled, because the parent's `execute` call stays
+          // open until the script closes it.
+          ledger.adopt(event.sessionId, 'code mode agent')
+          ledger.settle(event.sessionId)
+          break
+        }
+
         case 'execution_started': {
           if (event.sessionId === sessionId) {
             drain.noteRootActivity()
@@ -1287,6 +1341,12 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
           break
         }
 
+        case 'session_renamed': {
+          // Root only: a subagent session is named for its own task, not for the request.
+          if (event.sessionId === sessionId) deliverTitle(event.title)
+          break
+        }
+
         case 'session_moved': {
           // An owned move is upgraded to `fatal` by the mapper; one that reaches here belongs to a stranger.
           break
@@ -1384,6 +1444,10 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     // Release whitespace still held for segments that never became visible, on EVERY exit.
     const heldTail = textBoundary.flush()
     if (heldTail.length > 0) sink.append(heldTail)
+    if (onSessionTitle !== undefined && !titleDelivered) {
+      // eslint-disable-next-line no-void
+      void deliverStoredTitle()
+    }
   }
 
   // Drain completed successfully: the gate admitted and `drainDoneController` unblocked the stream — NOT a failure.

@@ -7,7 +7,6 @@ import {Buffer} from 'node:buffer'
 import {spawn} from 'node:child_process'
 import {randomBytes} from 'node:crypto'
 import {readFileSync} from 'node:fs'
-import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -39,7 +38,8 @@ import {
  *
  * Facts this module is built on, all measured against v2.2.0 (probe results P1, P10, P11, P13, P15):
  * - `--stdio` exits when stdin closes, and exits after about 150 ms if stdin is `ignore`, so stdin is a held pipe.
- * - Without `--port` upstream binds 4096 and increments, so the port is always explicit.
+ * - Without `--port` upstream binds 4096 and increments, so `--port` is always passed: the caller's, or 0, which makes
+ *   the server bind a free port and report it. A port picked here and released could be taken before the server binds it.
  * - `GET /api/info` answers 200 while plugins are still activating. Up to v2.2.6 `GET /api/agent` answers 503
  *   ("Location plugins did not finish activating") until they finish. From v2.2.7 (anomalyco/opencode#62796) it
  *   answers 200 at once and `GET /api/plugin` lists `data: []` until activation lands, so only the plugin gate proves
@@ -277,15 +277,15 @@ export interface StartOpenCodeV2ServerOptions {
    * is. It becomes the plugin's launcher variable (`OPENCODE_FROBOT_TRACING`); any value of that variable in `env` is
    * removed first, so a job environment can never set what the plugin reads.
    *
-   * A plain host is used as it is. A resolver is called once per start, after the port is allocated and with no await before
-   * the spawn, and what it returns (the host and, if it changes, the config content) is what the child receives: so a fact
+   * A plain host is used as it is. A resolver is called once per start, with no await between it and the spawn, and what it
+   * returns (the host and, if it changes, the config content) is what the child receives: so a fact
    * that can change while the start is being prepared (the Action's relay exiting) is read at the last possible moment, and
    * the launcher document and the config can never disagree.
    */
   readonly tracingHost: OpenCodeV2TracingSetting
   /** Source environment, scrubbed through `filterAgentEnv`. Default `process.env`. */
   readonly env?: NodeJS.ProcessEnv
-  /** Default: a free loopback port picked here. */
+  /** Default: the server binds a free loopback port and reports it. */
   readonly port?: number
   /**
    * Run the child as this uid and gid (POSIX). The workspace service is root and the server must not be. Both or
@@ -338,6 +338,8 @@ const LOOPBACK = '127.0.0.1'
 const BASIC_USERNAME = 'opencode'
 const REDACTED = '[REDACTED]'
 const MAX_STDOUT_LINE_BYTES = 64 * 1024
+/** The only address accepted from a server told to choose its port: the loopback host and a port, nothing else. */
+const CHOSEN_PORT_URL = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/
 
 function killProcessGroup(pid: number, signal: NodeJS.Signals): void {
   try {
@@ -349,25 +351,18 @@ function killProcessGroup(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
-async function pickFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer()
-    server.once('error', reject)
-    server.listen(0, LOOPBACK, () => {
-      const address = server.address()
-      if (address === null || typeof address === 'string') {
-        server.close()
-        reject(new Error('Failed to determine an ephemeral port'))
-        return
-      }
-      const {port} = address
-      server.close(closeError => (closeError == null ? resolve(port) : reject(closeError)))
-    })
-  })
-}
-
 function isValidPort(port: number): boolean {
   return Number.isInteger(port) && port > 0 && port <= 65_535
+}
+
+/**
+ * Whether the listening line's address may be used. With a port from the caller it must be exactly that one. Otherwise the
+ * port is the server's choice and only the rest is fixed.
+ */
+function isAcceptedUrl(url: string, requestedPort: number | undefined): boolean {
+  if (requestedPort !== undefined) return url === `http://${LOOPBACK}:${requestedPort}`
+  const port = CHOSEN_PORT_URL.exec(url)?.[1]
+  return port !== undefined && isValidPort(Number(port))
 }
 
 /** Resolves true if `promise` settles before `ms`, false otherwise. Clears its timer either way. */
@@ -681,18 +676,8 @@ export async function startOpenCodeV2Server(
     )
   }
 
-  let port: number
-  try {
-    port = options.port ?? (await pickFreePort())
-  } catch (error) {
-    return err(
-      startError('spawn-failed', `Could not pick a port for the OpenCode V2 server: ${scrub(toErrorMessage(error))}`),
-    )
-  }
-  const expectedUrl = `http://${LOOPBACK}:${port}`
-
-  // The one place a late tracing decision is taken: after the last await before the spawn, so nothing can change between this
-  // read and the child starting. Everything it settles is applied below, from this one value.
+  // The one place a late tracing decision is taken: there is no await between this read and the child starting, so nothing
+  // can change in between. Everything it settles is applied below, from this one value.
   const tracing: OpenCodeV2TracingDecision =
     typeof options.tracingHost === 'function' ? options.tracingHost() : {host: options.tracingHost}
   const childConfig = tracing.config ?? options.config
@@ -753,7 +738,7 @@ export async function startOpenCodeV2Server(
     }
   }
 
-  const serveArgs = ['serve', '--stdio', '--hostname', LOOPBACK, '--port', String(port)]
+  const serveArgs = ['serve', '--stdio', '--hostname', LOOPBACK, '--port', String(options.port ?? 0)]
   const launch =
     options.sandbox === undefined
       ? {command: options.binaryPath, args: serveArgs, env: childEnv}
@@ -839,12 +824,17 @@ export async function startOpenCodeV2Server(
     startError('aborted', 'OpenCode V2 server start was cancelled by the caller')
 
   // --- The listening line ---------------------------------------------------------------------------------
-  const listening = new Promise<string>(resolve => {
+  // Every request carries the password, so where they go comes from one source: the child's stdout. That is a socket this
+  // process made for this spawn, whose other end only the launched process tree holds. With a port of the server's choosing,
+  // two different addresses before the start completes mean the line cannot be trusted, and the start fails.
+  let reportedUrl: string | undefined
+  let conflictingReport = false
+  let ready = false
+  const listening = new Promise<void>(resolve => {
     let buffered = ''
-    let found = false
     child.stdout?.on('data', (chunk: Buffer) => {
-      // After the url line this still drains stdout, so a full pipe never blocks the server.
-      if (found) return
+      // Once nothing more is read from it, this still drains stdout, so a full pipe never blocks the server.
+      if (ready || (options.port !== undefined && reportedUrl !== undefined)) return
       buffered += chunk.toString('utf8')
       let newline = buffered.indexOf('\n')
       while (newline >= 0) {
@@ -852,15 +842,18 @@ export async function startOpenCodeV2Server(
         buffered = buffered.slice(newline + 1)
         const parsed = parseJson(line)
         if (isRecord(parsed) && typeof parsed.url === 'string') {
-          found = true
-          resolve(parsed.url)
-          return
+          if (reportedUrl === undefined) reportedUrl = parsed.url
+          else if (options.port === undefined && parsed.url !== reportedUrl) conflictingReport = true
         }
         newline = buffered.indexOf('\n')
       }
       if (buffered.length > MAX_STDOUT_LINE_BYTES) buffered = ''
+      // Resolved after the whole chunk, so a second address written with the first is already known.
+      if (reportedUrl !== undefined) resolve()
     })
   })
+  const conflictError = (): OpenCodeV2StartError =>
+    startError('url-mismatch', 'The OpenCode V2 server reported two different addresses')
 
   let onAbort: (() => void) | undefined
   const abortPromise = new Promise<'aborted'>(resolve => {
@@ -878,10 +871,9 @@ export async function startOpenCodeV2Server(
   const listenTimeout = new Promise<'timeout'>(resolve => {
     listenTimer = setTimeout(() => resolve('timeout'), timeouts.listenTimeoutMs)
   })
-  let reportedUrl: string
   try {
     const first = await Promise.race([
-      listening.then(url => ({tag: 'url' as const, url})),
+      listening.then(() => ({tag: 'url' as const})),
       state.exited.then(exit => ({tag: 'exit' as const, exit})),
       spawnFailure.then(error => ({tag: 'spawn-error' as const, error})),
       abortPromise.then(() => ({tag: 'abort' as const})),
@@ -909,20 +901,22 @@ export async function startOpenCodeV2Server(
         ),
       )
     }
-    reportedUrl = first.url
   } finally {
     clearTimeout(listenTimer)
     if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort)
   }
 
-  // The child bound the port it was told to. Anything else means the readiness requests below would reach a
-  // different server than the one this process spawned.
-  if (reportedUrl !== expectedUrl) {
+  // The child bound what it was told to. Anything else means the readiness requests below would reach a different server
+  // than the one this process spawned.
+  if (conflictingReport) return fail(conflictError())
+  const baseUrl = reportedUrl
+  if (baseUrl === undefined || !isAcceptedUrl(baseUrl, options.port)) {
+    const expected = `http://${LOOPBACK}:${options.port ?? '<port>'}`
     return fail(
-      startError('url-mismatch', `The OpenCode V2 server reported an unexpected address; expected ${expectedUrl}`),
+      startError('url-mismatch', `The OpenCode V2 server reported an unexpected address; expected ${expected}`),
     )
   }
-  logger.info('OpenCode V2 server is listening', {url: expectedUrl, pid})
+  logger.info('OpenCode V2 server is listening', {url: baseUrl, pid})
 
   // --- Requests ---------------------------------------------------------------------------------------------
   const locationHeader = encodeURIComponent(options.directory)
@@ -931,7 +925,7 @@ export async function startOpenCodeV2Server(
     const headers = new Headers(init.headers)
     headers.set('authorization', authorization)
     headers.set('x-opencode-directory', locationHeader)
-    return fetch(`${expectedUrl}${path}`, {...init, headers})
+    return fetch(`${baseUrl}${path}`, {...init, headers})
   }
 
   /** One request bounded by `requestTimeoutMs` and by `governing`, when given. */
@@ -973,6 +967,7 @@ export async function startOpenCodeV2Server(
     let lastNote: string
     for (;;) {
       if (signal?.aborted === true) return {ok: false, error: aborted()}
+      if (conflictingReport) return {ok: false, error: conflictError()}
       if (state.exit !== null) {
         return {
           ok: false,
@@ -1122,6 +1117,9 @@ export async function startOpenCodeV2Server(
 
   // A cancellation that landed between the last gate and here has nothing to shut down yet: fail the start.
   if (signal?.aborted === true) return fail(aborted())
+  if (conflictingReport) return fail(conflictError())
+  // The address is fixed from here and later output is only drained: a stray line with a `url` must not end a working run.
+  ready = true
 
   const ownedSessionIds = new Set<string>()
   let shutdownResult: Promise<OpenCodeV2ShutdownResult> | undefined
@@ -1146,7 +1144,7 @@ export async function startOpenCodeV2Server(
   }
 
   return ok({
-    url: expectedUrl,
+    url: baseUrl,
     pid,
     directory: options.directory,
     fetch: send,
