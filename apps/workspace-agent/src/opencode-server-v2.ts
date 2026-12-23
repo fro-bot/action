@@ -383,6 +383,10 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
 
   const runtimeLogger = toRuntimeLogger(logger)
 
+  // Clears the keys a killed service left behind, before anything can return. A failure is not fatal here: it is logged
+  // with its errno code where it happens.
+  await prepareKeys([])
+
   // A skill reads its own references and runs its own scripts from the Systematic package the image installed. That
   // directory is outside the checkout, so without an exception every read raises a Discord approval. The exact
   // directory (the installer's generation directory is a timestamp) is read from the cache the image build filled.
@@ -414,8 +418,6 @@ export async function runSupervisedOpencodeV2(options: RunSupervisedOpencodeV2Op
   // The credential blob is a static root-only secret, so an unreadable or malformed one is not a transient failure
   // either: nothing is spawned, and the status says why. Errors name the provider id or the file path, never a key.
   let keyEntries: readonly ProviderKeyEntry[] = []
-  // Clears the keys a killed service left behind, before anything below can give up without spawning.
-  await prepareKeys([])
   try {
     const rawBlob = readAuthBlob()
     if (rawBlob !== null) {

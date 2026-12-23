@@ -1250,6 +1250,47 @@ describe('runSupervisedOpencodeV2', () => {
       expect(capture.serialized()).not.toContain('SUPERSECRETKEY')
     })
 
+    /** A key file as a killed service would leave it, and a config that cannot be built (`*` is refused). */
+    function plantStaleKey() {
+      const context = setup({allowedExternalDirectories: ['/srv/*']})
+      const directory = path.join(context.keyBase, 'spawn-stale')
+      mkdirSync(directory, {recursive: true})
+      const file = path.join(directory, 'anthropic.key')
+      writeFileSync(file, KEY)
+      return {...context, directory, file}
+    }
+
+    it('removes the keys a killed service left behind, even when the config cannot be built', async () => {
+      // #given
+      const {options, capture, statusRef, file} = plantStaleKey()
+
+      // #when
+      await runSupervisedOpencodeV2(options)
+
+      // #then
+      expect(statusRef.status).toBe('degraded')
+      expect(capture.serialized()).toContain('cannot build the workspace config')
+      expect(existsSync(file)).toBe(false)
+    })
+
+    it('warns with the errno code only when leftover keys cannot be removed', async () => {
+      // #given a directory the service cannot delete from
+      const {options, capture, directory, file, keyBase} = plantStaleKey()
+      chmodSync(directory, 0o500)
+
+      // #when
+      await runSupervisedOpencodeV2(options)
+      chmodSync(directory, 0o700)
+
+      // #then
+      expect(existsSync(file)).toBe(true)
+      expect(capture.serialized()).toContain(
+        '{"level":"warn","message":"opencode-server-v2: could not remove the provider key files","meta":{"code":"EACCES"}}',
+      )
+      expect(capture.serialized()).not.toContain(keyBase)
+      expect(capture.serialized()).not.toContain('SUPERSECRETKEY')
+    })
+
     it('removes the keys a killed service left behind, even when the blob is now unusable', async () => {
       // #given a key file from an earlier service, and a blob that no longer parses
       const {options, keyBase} = setup()
