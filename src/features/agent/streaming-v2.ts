@@ -709,6 +709,14 @@ export async function processEventStreamV2(options: ProcessEventStreamV2Options)
         return true
       }
 
+      case 'script_child_created': {
+        if (!isOwned(event.parentSessionId)) return true
+        adoptDescendant(event.sessionId, 'code mode agent')
+        // Nothing to wait for: the parent's `execute` call stays open until the script closes the child.
+        ownershipLedger?.settle(event.sessionId)
+        return true
+      }
+
       case 'execution_started': {
         if (event.sessionId === sessionId) {
           tracker.firstMeaningfulEventReceived = true

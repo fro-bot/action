@@ -20,6 +20,9 @@
  * - `p02.out.json`: the persisted subagent notice message (with `metadata`), the session list, `session.active`
  *   while the child was held, and the child list.
  *
+ * - `session.created` of an `agent()` child and of a `subagent` child: captured on stock v2.6.6, envelope keys, `slug`,
+ *   `version`, `projectID` and `location` dropped.
+ *
  * Derived from the v2.2.0 source (no wire capture exists), shaped to the schema and labelled `derived`:
  * `form.created` (`packages/core/src/tool/plugin/question.ts`, `packages/schema/src/form.ts`),
  * `session.retry.scheduled`, `session.execution.failed`,
@@ -890,3 +893,33 @@ export const FORGED_USER_SHELL_ENQUEUED_FRAME = {
     },
   },
 } as const
+
+// --- v2.6.6: `session.created` of the two kinds of child ------------------------------------------------------------
+
+export const SCRIPT_PARENT_SESSION_ID = 'ses_d604a75f2ffeKzjXdYNzUk36Q0'
+export const SCRIPT_CHILD_SESSION_ID = 'ses_d604a72e8ffeSRiFEnjwaKcpb3'
+
+/** A child made by Code Mode's `agent()`: the marker in its metadata names the child itself. */
+export const SCRIPT_CHILD_CREATED_FRAME = frame('session.created', {
+  sessionID: SCRIPT_CHILD_SESSION_ID,
+  parentID: SCRIPT_PARENT_SESSION_ID,
+  title: 'lbl',
+  agent: 'general',
+  metadata: {
+    codemodeAgent: {
+      childID: SCRIPT_CHILD_SESSION_ID,
+      structured: false,
+      kind: 'agent',
+      runID: 'cmr_29fb58d0f001Vci1uvcRkBq6U5',
+    },
+  },
+  permissions: [],
+})
+
+/** A child made by the `subagent` tool: no marker. */
+export const SUBAGENT_CHILD_CREATED_FRAME = frame('session.created', {
+  sessionID: 'ses_d604a7089ffeID5o0zJ1W9tppu',
+  parentID: SCRIPT_PARENT_SESSION_ID,
+  title: 'probe',
+  agent: 'general',
+})

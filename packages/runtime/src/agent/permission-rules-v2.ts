@@ -143,6 +143,8 @@ export interface ConfigContentInput {
   /** Plugin specs from the surface installers. */
   readonly plugins: readonly string[]
   readonly rules: readonly PermissionRuleV2[]
+  /** The operator's `experimental` keys. They override the defaults here, never `subagent_depth`. */
+  readonly operatorExperimental?: Readonly<Record<string, unknown>>
 }
 
 /**
@@ -156,7 +158,8 @@ export interface ConfigContentInput {
 export function buildConfigContentV2(input: ConfigContentInput): Record<string, unknown> {
   return {
     update: 'disable',
-    experimental: {subagent_depth: 1},
+    // `codemode_agents` gives `execute` scripts `agent()` and `llm()`.
+    experimental: {codemode_agents: true, ...input.operatorExperimental, subagent_depth: 1},
     automations: false,
     plugins: [...new Set(input.plugins)],
     permissions: [...input.rules],

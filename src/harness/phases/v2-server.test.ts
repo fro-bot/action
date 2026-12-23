@@ -670,7 +670,7 @@ describe('startActionOpenCodeV2', () => {
     )
     expect(content.update).toBe('disable')
     expect(content).not.toHaveProperty('default_agent')
-    expect(content.experimental).toEqual({subagent_depth: 1})
+    expect(content.experimental).toEqual({codemode_agents: true, subagent_depth: 1})
 
     // #then the credential directory holds exactly the two 0600 key files, in a 0700 directory under RUNNER_TEMP
     const directory = path.join(runnerTemp, credentialsDir)

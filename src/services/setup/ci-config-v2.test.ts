@@ -55,7 +55,7 @@ describe('buildCIConfigV2', () => {
       expect(content.plugins).toEqual(['@fro.bot/systematic@9.9.9'])
       expect(content.update).toBe('disable')
       expect(content).not.toHaveProperty('default_agent')
-      expect(content.experimental).toEqual({subagent_depth: 1})
+      expect(content.experimental).toEqual({codemode_agents: true, subagent_depth: 1})
     })
 
     it('puts the deny in the top-level permissions list and nowhere that does not hold', () => {
@@ -493,7 +493,18 @@ describe('buildCIConfigV2', () => {
       // #then
       expect(content.model).toBe('anthropic/claude-sonnet-4-6')
       expect(content.plugins).toEqual(['@fro.bot/systematic@9.9.9', 'some-other-plugin'])
-      expect(content.experimental).toEqual({todo: true, subagent_depth: 1})
+      expect(content.experimental).toEqual({todo: true, codemode_agents: true, subagent_depth: 1})
+    })
+
+    it("honours an operator's `codemode_agents: false`, and still forces the depth", () => {
+      // #given
+      const opencodeConfig = JSON.stringify({experimental: {codemode_agents: false, subagent_depth: 5}})
+
+      // #when
+      const {content} = build({opencodeConfig})
+
+      // #then
+      expect(content.experimental).toEqual({codemode_agents: false, subagent_depth: 1})
     })
 
     it('passes the operator default agent through and pins update over the operator value', () => {
