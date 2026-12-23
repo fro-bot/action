@@ -352,7 +352,8 @@ describe('prepareKeyFiles', () => {
     expect(capture.serialized()).not.toContain('SUPERSECRET')
   })
 
-  it('fails when the base directory cannot be created', async () => {
+  // Root ignores the directory mode, and the image runs these tests as root.
+  it.skipIf(process.getuid?.() === 0)('fails when the base directory cannot be created', async () => {
     // #given a parent the service cannot write
     chmodSync(root, 0o500)
 

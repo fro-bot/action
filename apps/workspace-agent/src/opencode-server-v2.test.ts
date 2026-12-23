@@ -1273,23 +1273,27 @@ describe('runSupervisedOpencodeV2', () => {
       expect(existsSync(file)).toBe(false)
     })
 
-    it('warns with the errno code only when leftover keys cannot be removed', async () => {
-      // #given a directory the service cannot delete from
-      const {options, capture, directory, file, keyBase} = plantStaleKey()
-      chmodSync(directory, 0o500)
+    // Root ignores the directory mode, and the image runs these tests as root.
+    it.skipIf(process.getuid?.() === 0)(
+      'warns with the errno code only when leftover keys cannot be removed',
+      async () => {
+        // #given a directory the service cannot delete from
+        const {options, capture, directory, file, keyBase} = plantStaleKey()
+        chmodSync(directory, 0o500)
 
-      // #when
-      await runSupervisedOpencodeV2(options)
-      chmodSync(directory, 0o700)
+        // #when
+        await runSupervisedOpencodeV2(options)
+        chmodSync(directory, 0o700)
 
-      // #then
-      expect(existsSync(file)).toBe(true)
-      expect(capture.serialized()).toContain(
-        '{"level":"warn","message":"opencode-server-v2: could not remove the provider key files","meta":{"code":"EACCES"}}',
-      )
-      expect(capture.serialized()).not.toContain(keyBase)
-      expect(capture.serialized()).not.toContain('SUPERSECRETKEY')
-    })
+        // #then
+        expect(existsSync(file)).toBe(true)
+        expect(capture.serialized()).toContain(
+          '{"level":"warn","message":"opencode-server-v2: could not remove the provider key files","meta":{"code":"EACCES"}}',
+        )
+        expect(capture.serialized()).not.toContain(keyBase)
+        expect(capture.serialized()).not.toContain('SUPERSECRETKEY')
+      },
+    )
 
     it('removes the keys a killed service left behind, even when the blob is now unusable', async () => {
       // #given a key file from an earlier service, and a blob that no longer parses
