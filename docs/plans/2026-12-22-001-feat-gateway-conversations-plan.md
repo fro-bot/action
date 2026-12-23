@@ -98,7 +98,7 @@ Three servers used about 1.25 GB together. Started at the same moment, each took
   "schema_version": 2,
   "verdict": "extend",
   "scope": "packages/runtime/src, packages/gateway/src, apps/workspace-agent/src, src/harness, src/services",
-  "freshness": {"vcs_reference": "ba646c23413b20333fa06ab0471b097a28ef3ce7"},
+  "freshness": {"vcs_reference": "bf3bd265e840d5f071b68ffa8dca1d301275c385"},
   "budget": {"max_search_passes": 3, "max_candidate_inspections": 16, "exhausted": false},
   "candidates": [
     {
