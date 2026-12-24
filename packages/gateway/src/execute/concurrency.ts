@@ -44,8 +44,9 @@ export function createConcurrencyRegistry(max: number = DEFAULT_MAX_CONCURRENT_R
 
   return {
     tryAcquire: (channelId: string): 'ok' | 'cap' | 'busy' => {
-      if (active >= max) return 'cap'
+      // Busy first: a task queued behind this channel's run takes over its slot, so the global cap does not apply to it.
       if (activeChannels.has(channelId) === true) return 'busy'
+      if (active >= max) return 'cap'
       active++
       activeChannels.add(channelId)
       return 'ok'

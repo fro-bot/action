@@ -46,7 +46,19 @@ describe('createConcurrencyRegistry', () => {
     expect(registry.activeCount()).toBe(1)
   })
 
-  it('returns cap before busy when cap is 0', () => {
+  it('answers busy, not cap, for a channel that already has a run when the cap is reached', () => {
+    // #given — both slots taken
+    const registry = createConcurrencyRegistry(2)
+    registry.tryAcquire('ch-1')
+    registry.tryAcquire('ch-2')
+
+    // #when / #then — a queued task takes over its own channel's slot, so it needs no new one
+    expect(registry.tryAcquire('ch-1')).toBe('busy')
+    expect(registry.tryAcquire('ch-3')).toBe('cap')
+    expect(registry.activeCount()).toBe(2)
+  })
+
+  it('returns cap for an idle channel when the cap is 0', () => {
     // #given
     const registry = createConcurrencyRegistry(0)
 

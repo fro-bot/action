@@ -738,7 +738,7 @@ Peak anonymous memory, measured with the built image at 1 GiB, no swap, 1 CPU, a
 
 Real transcripts and repositories need more, so treat these as a minimum. When the kernel kills a server, that task fails with a message and the others carry on.
 
-`GATEWAY_MAX_CONCURRENT_RUNS` (on the `gateway` service, default `2`) sets how many tasks run at once. Raise it only together with the memory the `workspace` container may use. A mention over the limit is refused with the "at capacity" reply, not queued; only a channel that already has mentions waiting keeps queuing them.
+`GATEWAY_MAX_CONCURRENT_RUNS` (on the `gateway` service, default `2`) sets how many tasks run at once. Raise it only together with the memory the `workspace` container may use. Over the limit, a mention in a channel with no running task is refused with the "at capacity" reply, not queued. A channel with a running task still queues its own mentions.
 
 ## Persistent Volumes
 
