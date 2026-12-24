@@ -291,6 +291,9 @@ interface Run {
   stopping?: Promise<StopRunResult>
 }
 
+/** How many stopped run ids are remembered, the oldest dropped first. */
+const STOPPED_RUNS_REMEMBERED = 1_000
+
 /** The merged config the entrypoint writes and the server loads as its global config. */
 export const MERGED_CONFIG_PATH = path.join(AGENT_XDG_CONFIG_HOME, 'opencode', 'opencode.json')
 
@@ -413,6 +416,9 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
 
   const runtimeLogger = toRuntimeLogger(logger)
   const runs = new Map<string, Run>()
+  // Run ids are never reused, so a stop is final: a start that arrives after it (delayed, or sent twice) would make a
+  // server nobody owns. In memory only: a restart of this service ends every server anyway.
+  const stoppedRunIds = new Set<string>()
   let boot: Boot | undefined
   let closed = false
 
@@ -740,6 +746,11 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
   }
 
   const stop = async (runId: string): Promise<StopRunResult> => {
+    stoppedRunIds.add(runId)
+    if (stoppedRunIds.size > STOPPED_RUNS_REMEMBERED) {
+      const [oldest] = stoppedRunIds
+      if (oldest !== undefined) stoppedRunIds.delete(oldest)
+    }
     const run = runs.get(runId)
     if (run === undefined) return {ok: true, server: 'none'}
     run.stopping ??= teardown(run).finally(() => {
@@ -761,6 +772,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
       if (existing.phase === 'unconfirmed') return {ok: false, error: 'exit-unconfirmed'}
       return existing.started ?? {ok: false, error: 'not-ready'}
     }
+    if (stoppedRunIds.has(runId)) return {ok: false, error: 'stopped'}
     for (const other of runs.values()) {
       if (other.repository !== repository) continue
       if (other.phase !== 'exited') return {ok: false, error: 'repository-busy', runId: other.runId}

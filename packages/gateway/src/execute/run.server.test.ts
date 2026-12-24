@@ -4,6 +4,8 @@ import type {RunMentionDeps} from './run.js'
 import {err, ok} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {abortRegistry} from './abort-registry.js'
+import {createConcurrencyRegistry} from './concurrency.js'
+import {createChannelQueue} from './queue.js'
 import {RunCoreError} from './run-core-shared.js'
 import {
   awaitLaunchWorkRun,
@@ -67,6 +69,96 @@ async function launchHeld(overrides: Partial<RunMentionDeps> = {}) {
   return {request, concurrency, stopOpencode, heartbeatStop}
 }
 
+/** Deps with the real per-channel slot and queue, whose turns end only when the test says so. */
+function oneAtATime(overrides: Partial<RunMentionDeps> = {}) {
+  const turns: (() => void)[] = []
+  mockRunOpenCodeCoreV2.mockImplementation(
+    async () =>
+      new Promise<void>(resolve => {
+        turns.push(resolve)
+      }),
+  )
+  const deps = makeDeps({concurrency: createConcurrencyRegistry(3), queue: createChannelQueue(), ...overrides})
+  return {deps, turns}
+}
+
+/** Whether everything a shutdown would wait for right now has settled. */
+async function drainSnapshot() {
+  const {getInFlightRuns} = await import('./run.js')
+  let settled = false
+  const drained = Promise.all(getInFlightRuns()).then(() => {
+    settled = true
+  })
+  return {drained, settled: () => settled, size: getInFlightRuns().size}
+}
+
+describe('a shutdown sees every run', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setupHappyPath()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('waits for, and aborts, a run started from the queue', async () => {
+    // #given a second run queued behind the first
+    const shutdown = new AbortController()
+    const {launchWork} = await import('./run.js')
+    const {deps, turns} = oneAtATime({shutdownSignal: shutdown.signal})
+    const first = await launchWork(makeInMemoryRequest(), deps)
+    const second = await launchWork(makeInMemoryRequest(), deps)
+    expect(second.accepted === true && second.runPromise === undefined).toBe(true)
+    await vi.waitFor(() => expect(turns).toHaveLength(1))
+
+    // #when the first ends and hands its slot to the second
+    turns[0]?.()
+    await (first.accepted === true ? first.runPromise : undefined)
+    await vi.waitFor(() => expect(turns).toHaveLength(2))
+    const waiting = await drainSnapshot()
+
+    // #then a shutdown waits for it
+    expect(waiting.size).toBe(1)
+    expect(waiting.settled()).toBe(false)
+
+    // #and its turn is aborted with the others
+    const turnSignal = mockRunOpenCodeCoreV2.mock.calls[1]?.[0].signal
+    shutdown.abort()
+    expect(turnSignal?.aborted).toBe(true)
+    turns[1]?.()
+    await waiting.drained
+    await vi.waitFor(async () => expect((await drainSnapshot()).size).toBe(0))
+  })
+
+  it('waits for a run started when a quarantine hold ends', async () => {
+    // #given a run held on an unconfirmed stop, with another queued behind it
+    vi.useFakeTimers()
+    const stopOpencode = makeStopOpencodeFn('unconfirmed')
+    const {launchWork} = await import('./run.js')
+    const {deps, turns} = oneAtATime({stopOpencode})
+    await launchWork(makeInMemoryRequest(), deps)
+    await launchWork(makeInMemoryRequest(), deps)
+    await vi.advanceTimersByTimeAsync(100)
+    turns[0]?.()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(turns).toHaveLength(1)
+
+    // #when a retried stop is confirmed, which hands the slot on
+    stopOpencode.mockImplementation(async () => ok('stopped'))
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(turns).toHaveLength(2)
+    const waiting = await drainSnapshot()
+
+    // #then
+    expect(waiting.size).toBe(1)
+    expect(waiting.settled()).toBe(false)
+    turns[1]?.()
+    await vi.advanceTimersByTimeAsync(100)
+    await waiting.drained
+  })
+})
+
 describe('the run’s OpenCode server', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -78,16 +170,34 @@ describe('the run’s OpenCode server', () => {
   })
 
   it('is started under the lock, stopped after the turn, and only then is the lock released', async () => {
-    // #given
+    // #given a stop whose answer the test holds back
     const startOpencode = makeStartOpencodeFn()
-    const stopOpencode = makeStopOpencodeFn()
+    const stopped = Promise.withResolvers<undefined>()
+    const stopOpencode = vi.fn<RunMentionDeps['stopOpencode']>(async () => {
+      await stopped.promise
+      return ok('stopped')
+    })
+    const deps = makeDeps({startOpencode, stopOpencode})
+    const {launchWork} = await import('./run.js')
+
+    // #when the turn is over and the stop has not answered
+    const admission = await launchWork(makeInMemoryRequest(), deps)
+    const runId = admission.accepted === true ? admission.runId : ''
+    await vi.waitFor(() => expect(stopOpencode).toHaveBeenCalledExactlyOnceWith(runId))
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    // #then the run waits for it: nothing is let go and nothing is recorded as done
+    expect(lockReleases()).toBe(0)
+    expect(phases()).not.toContain('COMPLETED')
 
     // #when
-    const {runId, deps} = await launch({startOpencode, stopOpencode})
+    stopped.resolve(undefined)
+    await (admission.accepted === true ? admission.runPromise : undefined)
 
     // #then
+    expect(phases()).toContain('COMPLETED')
+    expect(lockReleases()).toBe(1)
     expect(startOpencode).toHaveBeenCalledExactlyOnceWith({owner: 'acme', repo: 'widget', runId})
-    expect(stopOpencode).toHaveBeenCalledExactlyOnceWith(runId)
     const order = [
       firstOrder(mockRuntime.acquireLock),
       firstOrder(deps.update),
@@ -96,7 +206,7 @@ describe('the run’s OpenCode server', () => {
       firstOrder(stopOpencode),
       firstOrder(mockRuntime.releaseLock),
     ]
-    expect(order).toEqual([...order].sort((a, b) => a - b))
+    expect(order).toEqual([...order].sort((x, y) => x - y))
   })
 
   it.each<[StartOpencodeError, RegExp]>([
@@ -154,26 +264,23 @@ describe('the run’s OpenCode server', () => {
     expect(lockReleases()).toBe(1)
   })
 
-  it('a cancel during the start stops the server, ends CANCELLED and never runs a turn', async () => {
-    // #given a start that answers only once a stop has been sent
-    let answer: (() => void) | undefined
-    const startOpencode = vi.fn<RunMentionDeps['startOpencode']>(
-      async ({runId}) =>
-        new Promise(resolve => {
-          answer = () => resolve(err({kind: 'start-refused', code: 'stopped'}))
-          queueMicrotask(() => abortRegistry.abort(runId, 'operator cancel'))
-        }),
-    )
-    const stopOpencode = vi.fn<RunMentionDeps['stopOpencode']>(async () => {
-      answer?.()
-      return ok('stopped')
+  /** A start that never answers, for a run cancelled as soon as the start is sent. */
+  const startCancelledAtOnce = () =>
+    vi.fn<RunMentionDeps['startOpencode']>(async ({runId}) => {
+      queueMicrotask(() => abortRegistry.abort(runId, 'operator cancel'))
+      return new Promise<never>(() => undefined)
     })
 
+  it('a cancel during the start stops the server and ends CANCELLED without waiting for the start', async () => {
+    // #given
+    const startOpencode = startCancelledAtOnce()
+    const stopOpencode = makeStopOpencodeFn('none')
+
     // #when
-    const {request} = await launch({startOpencode, stopOpencode})
+    const {request, runId} = await launch({startOpencode, stopOpencode})
 
     // #then
-    expect(stopOpencode).toHaveBeenCalled()
+    expect(stopOpencode).toHaveBeenCalledExactlyOnceWith(runId)
     expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
     expect(phases()).toContain('CANCELLED')
     expect(phases()).not.toContain('FAILED')
@@ -263,6 +370,28 @@ describe('the run’s OpenCode server', () => {
   })
 
   describe('a stop that cannot be confirmed', () => {
+    it('keeps the lock after a cancel during the start', async () => {
+      // #given a start that never answers, cancelled, with a stop the workspace cannot confirm
+      const startOpencode = vi.fn<RunMentionDeps['startOpencode']>(async ({runId}) => {
+        queueMicrotask(() => abortRegistry.abort(runId, 'operator cancel'))
+        return new Promise<never>(() => undefined)
+      })
+
+      // #when
+      const held = await launchHeld({startOpencode})
+
+      // #then
+      expect(patchFor('FAILED')).toMatchObject({quarantined: true})
+      expect(lockReleases()).toBe(0)
+
+      // #when the workspace can confirm it
+      held.stopOpencode.mockImplementation(async () => ok('none'))
+      await vi.advanceTimersByTimeAsync(10_000)
+
+      // #then
+      expect(lockReleases()).toBe(1)
+    })
+
     it.each([
       ['a completed turn', 'COMPLETED'],
       ['a failed turn', 'FAILED'],

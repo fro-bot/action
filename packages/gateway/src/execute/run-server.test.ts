@@ -46,6 +46,39 @@ const signal = (): AbortSignal => new AbortController().signal
 
 const busy = (runId: string): StartAnswer => err({kind: 'repository-busy', runId})
 
+/** A server whose start answers only when the test says so, and whose stop can be held open. */
+function makePending(stopAnswer: StopAnswer = ok('none')) {
+  const start = Promise.withResolvers<StartAnswer>()
+  const stopped = Promise.withResolvers<undefined>()
+  const stop = vi.fn(async (): Promise<StopAnswer> => {
+    await stopped.promise
+    return stopAnswer
+  })
+  const server = createRunServer({
+    calls: {start: async () => start.promise, stop},
+    owner: 'acme',
+    repo: 'widget',
+    runId: 'run-1',
+    isRunOwned: () => false,
+    logger: makeLogger(),
+  })
+  const controller = new AbortController()
+  let answer: unknown
+  const starting = server.start(controller.signal).then(result => {
+    answer = result
+    return result
+  })
+  return {
+    server,
+    stop,
+    start,
+    controller,
+    starting,
+    answered: () => answer,
+    settleStop: () => stopped.resolve(undefined),
+  }
+}
+
 describe('createRunServer', () => {
   it('starts the run’s server and confirms it stopped', async () => {
     // #given
@@ -224,40 +257,54 @@ describe('createRunServer', () => {
     expect(calls).toEqual([])
   })
 
-  it('cancels a start in progress with a stop, and stops again once the start has answered', async () => {
-    // #given a start that answers only after the test releases it
-    let release: (answer: StartAnswer) => void = () => undefined
-    const calls: string[] = []
-    const server = createRunServer({
-      calls: {
-        start: async () => {
-          calls.push('start')
-          return new Promise<StartAnswer>(resolve => {
-            release = resolve
-          })
-        },
-        stop: async () => {
-          calls.push('stop')
-          return ok('none')
-        },
-      },
-      owner: 'acme',
-      repo: 'widget',
-      runId: 'run-1',
-      isRunOwned: () => false,
-      logger: makeLogger(),
+  describe('cancelled while the start is in progress', () => {
+    it('returns cancelled once its stop has answered, without waiting for the start', async () => {
+      // #given a start that never answers
+      const pending = makePending()
+
+      // #when
+      pending.controller.abort()
+      await new Promise(resolve => setTimeout(resolve, 10))
+
+      // #then not before the stop has answered
+      expect(pending.stop).toHaveBeenCalledExactlyOnceWith('run-1')
+      expect(pending.answered()).toBeUndefined()
+
+      // #when
+      pending.settleStop()
+
+      // #then the confirmed stop is the run's last word: nothing more to stop
+      await expect(pending.starting).resolves.toEqual(err({kind: 'cancelled'}))
+      await expect(pending.server.stop()).resolves.toMatchObject({confirmed: true})
+      expect(pending.stop).toHaveBeenCalledOnce()
     })
-    const controller = new AbortController()
-    const starting = server.start(controller.signal)
 
-    // #when the run is cancelled, and the workspace got the start only after that stop
-    controller.abort()
-    release(ok(undefined))
-    const started = await starting
-    await server.stop()
+    it('stays unconfirmed when that stop is not confirmed', async () => {
+      // #given
+      const pending = makePending(err({kind: 'exit-unconfirmed'}))
+      pending.settleStop()
 
-    // #then the late server is stopped too
-    expect(started).toEqual(err({kind: 'cancelled'}))
-    expect(calls).toEqual(['start', 'stop', 'stop'])
+      // #when
+      pending.controller.abort()
+
+      // #then
+      await expect(pending.starting).resolves.toEqual(err({kind: 'cancelled'}))
+      await expect(pending.server.stop()).resolves.toMatchObject({confirmed: false})
+    })
+
+    it('ignores whatever the abandoned start answers later, a rejection included', async () => {
+      // #given a run cancelled during its start
+      const pending = makePending()
+      pending.settleStop()
+      pending.controller.abort()
+      await pending.starting
+
+      // #when the call fails afterwards (vitest fails the run on an unhandled rejection)
+      pending.start.reject(new Error('socket closed'))
+      await new Promise(resolve => setTimeout(resolve, 10))
+
+      // #then
+      await expect(pending.server.stop()).resolves.toMatchObject({confirmed: true})
+    })
   })
 })

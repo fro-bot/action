@@ -69,14 +69,18 @@ export function createRunServer(options: RunServerOptions): RunServer {
     const cancelled = (): boolean => signal.aborted
     if (cancelled()) return err({kind: 'cancelled'})
     unconfirmed.add(runId)
-    // A disconnect does not cancel a start: a stop does. The start's answer is still awaited, so the caller's final
-    // stop comes after it and also stops a server whose start arrived later than this stop.
-    const cancel = (): void => {
-      // eslint-disable-next-line no-void
-      void stopServer(runId).then(() => unconfirmed.add(runId))
-    }
+    // A disconnect does not cancel a start: a stop does. The workspace refuses a start for a run it was told to stop,
+    // so once that stop has answered the start's own answer, minutes away at worst, is not waited for.
+    let cancel = (): void => undefined
+    const stoppedByAbort = new Promise<Result<void, RunServerStartFailure>>(resolve => {
+      cancel = () => {
+        // eslint-disable-next-line no-void
+        void stopServer(runId).then(() => resolve(err({kind: 'cancelled'})))
+      }
+    })
     signal.addEventListener('abort', cancel, {once: true})
-    const result = await calls.start({owner, repo, runId})
+    // The race also handles a rejection of the start it leaves behind.
+    const result = await Promise.race([calls.start({owner, repo, runId}), stoppedByAbort])
     signal.removeEventListener('abort', cancel)
     if (cancelled()) return err({kind: 'cancelled'})
     // Refused before the request was read (bad request, bad bearer, body too large): no server was asked for.

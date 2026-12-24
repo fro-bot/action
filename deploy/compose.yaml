@@ -219,6 +219,9 @@ services:
       - gateway-net
       - sandbox-net
     restart: unless-stopped
+    # The gateway drains for up to 25 s on SIGTERM (runs stop their servers and report);
+    # Docker's default would kill it at 10 s.
+    stop_grace_period: 30s
     # Container hardening (#1053). The gateway binds the operator listener on an
     # unprivileged port (4000) and its healthcheck uses `nc -z` (TCP connect, not
     # a raw socket), so it needs no added capabilities — drop the full set. Root
@@ -344,6 +347,9 @@ services:
     networks:
       - sandbox-net
     restart: unless-stopped
+    # The service drains for up to 25 s on SIGTERM (stopping its OpenCode servers);
+    # Docker's default would kill it at 10 s.
+    stop_grace_period: 30s
     logging:
       driver: json-file
       options:

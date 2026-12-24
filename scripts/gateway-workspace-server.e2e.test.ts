@@ -68,7 +68,7 @@ const BINARY = process.env.FRO_BOT_OPENCODE_V2_BIN
 const hasBinary = BINARY !== undefined && BINARY !== '' && existsSync(BINARY)
 
 const GATEWAY_BEARER = 'e2e-gateway-bearer'
-/** A prompt containing this is never answered, which leaves the turn in flight. */
+/** A prompt containing this is not answered until the test says so, which leaves the turn in flight. */
 const HOLD_TEXT = 'HOLD-THE-TURN'
 const ANSWER = 'the service answered'
 
@@ -105,9 +105,10 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-/** An OpenAI-compatible provider: one plain answer per request, or none at all for a held prompt. */
+/** An OpenAI-compatible provider: one plain answer per request, given for a held prompt only by `answerHeld`. */
 async function startProvider() {
   let requests = 0
+  let held: (() => void)[] = []
   const chunk = (delta: Record<string, unknown>, finish: string | null = null): string =>
     `data: ${JSON.stringify({
       id: 'c',
@@ -135,10 +136,13 @@ async function startProvider() {
       if ((body.tools?.length ?? 0) > 0) requests += 1
       res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'})
       res.write(chunk({role: 'assistant', content: ''}))
-      if ((body.tools?.length ?? 0) > 0 && asked.includes(HOLD_TEXT)) return
-      res.write(chunk({content: ANSWER}))
-      res.write(chunk({}, 'stop'))
-      res.end('data: [DONE]\n\n')
+      const answer = (): void => {
+        res.write(chunk({content: ANSWER}))
+        res.write(chunk({}, 'stop'))
+        res.end('data: [DONE]\n\n')
+      }
+      if ((body.tools?.length ?? 0) > 0 && asked.includes(HOLD_TEXT)) held.push(answer)
+      else answer()
     })
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -147,7 +151,16 @@ async function startProvider() {
     await new Promise<void>(resolve => server.close(() => resolve()))
   })
   const {port} = server.address() as AddressInfo
-  return {baseURL: `http://127.0.0.1:${port}/v1`, requests: () => requests}
+  return {
+    baseURL: `http://127.0.0.1:${port}/v1`,
+    requests: () => requests,
+    /** Answer every held request still open. */
+    answerHeld: () => {
+      const answers = held
+      held = []
+      for (const answer of answers) answer()
+    },
+  }
 }
 
 function createCheckout(directory: string): void {
@@ -429,17 +442,27 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
     // #given
     const {deps, store} = makeGateway(service)
     const before = service.pids.length
+    const requests = service.provider.requests()
 
-    // #when
-    const widget = await launch(deps, 'widget', 'say hello')
-    const gadget = await launch(deps, 'gadget', 'say hello')
-    await Promise.all([widget.done, gadget.done])
+    // #when both turns are in flight, neither answered
+    const widget = await launch(deps, 'widget', HOLD_TEXT)
+    const gadget = await launch(deps, 'gadget', HOLD_TEXT)
+    await until(() => service.provider.requests() >= requests + 2, 'both model requests')
 
-    // #then — each got its own server and answered; the servers and the locks are gone
-    expect(widget.answer()).toContain(ANSWER)
-    expect(gadget.answer()).toContain(ANSWER)
+    // #then two servers exist at the same moment, each serving its run
     const pids = service.pids.slice(before)
     expect(pids).toHaveLength(2)
+    expect(pids.filter(isProcessAlive)).toEqual(pids)
+    expect(service.runs.target(widget.runId)).toMatchObject({kind: 'ready'})
+    expect(service.runs.target(gadget.runId)).toMatchObject({kind: 'ready'})
+
+    // #when
+    service.provider.answerHeld()
+    await Promise.all([widget.done, gadget.done])
+
+    // #then both answered; the servers and the locks are gone
+    expect(widget.answer()).toContain(ANSWER)
+    expect(gadget.answer()).toContain(ANSWER)
     expect(pids.filter(isProcessAlive)).toEqual([])
     expect(service.runs.target(widget.runId)).toEqual({kind: 'unknown'})
     expect(service.runs.target(gadget.runId)).toEqual({kind: 'unknown'})

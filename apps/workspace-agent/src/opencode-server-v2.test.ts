@@ -912,6 +912,41 @@ describe('createOpencodeRunsV2', () => {
       expect(await runs.stop('run-1')).toEqual({ok: true, server: 'none'})
     })
 
+    it.each([
+      ['a run it never started', false],
+      ['a run it has stopped', true],
+    ])('refuses a later start of %s, and spawns nothing', async (_label, started) => {
+      // #given
+      const fake = createHandle({authorization: 'Basic one'})
+      const {boot, startOptions} = setup({servers: [fake]})
+      const runs = await boot()
+      if (started) await runs.start(WIDGET)
+      await runs.stop('run-1')
+      const spawned = startOptions.length
+
+      // #when a start that was delayed, or sent twice, arrives after the stop
+      const late = await runs.start(WIDGET)
+
+      // #then
+      expect(late).toEqual({ok: false, error: 'stopped'})
+      expect(startOptions).toHaveLength(spawned)
+      expect(kindOf(runs, 'run-1')).toBe('unknown')
+      // #and it holds nothing: the next run of the repository is free to start
+      expect(await runs.start({...WIDGET, runId: 'run-9'})).not.toMatchObject({error: 'repository-busy'})
+    })
+
+    it('remembers the last 1,000 stopped runs and forgets the oldest', async () => {
+      // #given 1,001 stops
+      const fake = createHandle({authorization: 'Basic one'})
+      const {boot} = setup({servers: [fake]})
+      const runs = await boot()
+      for (let index = 0; index <= 1_000; index++) await runs.stop(`gone-${index}`)
+
+      // #then the second oldest is still refused, and the oldest was dropped
+      expect(await runs.start({...WIDGET, runId: 'gone-1'})).toEqual({ok: false, error: 'stopped'})
+      expect(await runs.start({...WIDGET, runId: 'gone-0'})).toEqual({ok: true})
+    })
+
     it('reports an exit it could not confirm, and succeeds once the process is gone', async () => {
       // #given a process that ignores the shutdown
       const fake = createHandle({authorization: 'Basic one'})
@@ -926,8 +961,9 @@ describe('createOpencodeRunsV2', () => {
       // #when
       expect(await runs.stop('run-1')).toEqual({ok: false, error: 'exit-unconfirmed'})
 
-      // #then the repository stays held
+      // #then the repository stays held, and the run itself still reports the unconfirmed exit
       expect(await runs.start({...WIDGET, runId: 'run-9'})).toMatchObject({error: 'repository-busy'})
+      expect(await runs.start(WIDGET)).toEqual({ok: false, error: 'exit-unconfirmed'})
       expect(kindOf(runs, 'run-1')).toBe('unknown')
       fake.exit(137)
       await vi.waitFor(() => expect(runDirectories()).toEqual([]))

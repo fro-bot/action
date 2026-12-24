@@ -683,6 +683,38 @@ const SERVER_UNCONFIRMED_AFTER_FAILURE_REPLY =
   'The task failed, and the workspace could not confirm that OpenCode stopped. This repository stays reserved while it retries. If that persists, the operator needs to restart the workspace container.'
 
 // ---------------------------------------------------------------------------
+// Gateway in-flight set — every run this module has started and not seen settle
+// ---------------------------------------------------------------------------
+
+/**
+ * Promises of the runs started on a slot: the immediate path, the hand-off to a queued task, and the hand-off when a
+ * quarantine hold ends. Graceful shutdown waits for them, so each can stop its OpenCode server. Module-scoped so it
+ * survives across `launchWork` calls within the same process.
+ */
+const inFlightRuns = new Set<Promise<void>>()
+
+/** The runs in flight now, for the graceful-shutdown drain and test inspection. */
+export function getInFlightRuns(): ReadonlySet<Promise<void>> {
+  return inFlightRuns
+}
+
+/** Run `task` on a slot it already holds, in the in-flight set until it settles. The promise never rejects. */
+async function startRunOnHeldSlot(task: RunTask, failureMessage: string): Promise<void> {
+  const runPromise = executeWorkOnHeldSlot(task).catch((error: unknown) => {
+    task.deps.logger.error(
+      {channelId: task.request.channelId, runId: task.runId, err: toErrorMessage(error)},
+      failureMessage,
+    )
+  })
+  inFlightRuns.add(runPromise)
+  // eslint-disable-next-line no-void
+  void runPromise.finally(() => {
+    inFlightRuns.delete(runPromise)
+  })
+  return runPromise
+}
+
+// ---------------------------------------------------------------------------
 // Quarantine — bounded hold
 // ---------------------------------------------------------------------------
 
@@ -818,9 +850,7 @@ function scheduleQuarantineRelease(opts: ScheduleQuarantineReleaseOpts): void {
       }
     } else {
       // eslint-disable-next-line no-void
-      void executeWorkOnHeldSlot(nextTask).catch((error: unknown) => {
-        logger.error({channelId, err: toErrorMessage(error)}, 'run: quarantine hand-off startRun failed')
-      })
+      void startRunOnHeldSlot(nextTask, 'run: quarantine hand-off startRun failed')
     }
   }
 
@@ -2507,9 +2537,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       } else {
         // Slot ownership transfers to the next run — do NOT call concurrency.release.
         // eslint-disable-next-line no-void
-        void executeWorkOnHeldSlot(nextTask).catch((error: unknown) => {
-          logger.error({channelId, err: toErrorMessage(error)}, 'run: handoff startRun failed')
-        })
+        void startRunOnHeldSlot(nextTask, 'run: handoff startRun failed')
       }
     }
   }
@@ -2518,34 +2546,6 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 // ---------------------------------------------------------------------------
 // launchWork — the public, queue-and-cap-preserving front door
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Gateway in-flight set — owns immediate-path run promises
-// ---------------------------------------------------------------------------
-
-/**
- * Gateway-owned set of in-flight immediate-run promises.
- *
- * When `launchWork` takes the immediate path (slot acquired), it registers the
- * `executeWorkOnHeldSlot` promise here and removes it on settle. This keeps the
- * run alive after `launchWork` returns admission early — the caller's `await` no
- * longer owns the run.
- *
- * Graceful shutdown drains this set by awaiting all in-flight promises.
- * For this unit, the set is created and populated; shutdown drain is a future step.
- *
- * Module-scoped so it survives across `launchWork` calls within the same process.
- * Tests that need to inspect or drain it can import `getInFlightRuns`.
- */
-const inFlightRuns = new Set<Promise<void>>()
-
-/**
- * Returns the current set of in-flight immediate-run promises.
- * Exported for the graceful-shutdown drain and test inspection.
- */
-export function getInFlightRuns(): ReadonlySet<Promise<void>> {
-  return inFlightRuns
-}
 
 /**
  * Public front door for launching a unit of work.
@@ -2567,7 +2567,7 @@ export function getInFlightRuns(): ReadonlySet<Promise<void>> {
  *    If anything after `createRun` throws, terminalize to FAILED before propagating.
  * 4. Disposition:
  *    - Queued → `enqueue(task{runId, adoptionEtag})`; return `{accepted:true, runId}`.
- *    - Immediate → register `executeWorkOnHeldSlot(task)` in the in-flight set; return `{accepted:true, runId}`.
+ *    - Immediate → start it in the in-flight set (`startRunOnHeldSlot`); return `{accepted:true, runId}`.
  *
  * Hard invariants:
  * - `'cap'` is TERMINAL — no queue, no retry, no createRun.
@@ -2705,21 +2705,12 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
   const task: RunTask = {request, deps, runId, adoptionEtag}
 
   if (slotResult === 'ok') {
-    // Immediate path — slot already acquired; register the run promise in the in-flight set.
-    // The gateway in-flight set owns the promise; launchWork returns admission early.
-    // Graceful shutdown drains this set.
+    // Immediate path — slot already acquired. The in-flight set owns the promise; launchWork returns admission early.
     //
     // runPromise is also returned in the LaunchAdmission result so callers that need
     // to await the full run (e.g. the Discord adapter for backward compatibility) can
     // do so without polling the in-flight set. The web launch route ignores it.
-    const runPromise = executeWorkOnHeldSlot(task).catch((error: unknown) => {
-      logger.error({repo, runId, err: toErrorMessage(error)}, 'run: immediate executeWorkOnHeldSlot failed')
-    })
-    inFlightRuns.add(runPromise)
-    // eslint-disable-next-line no-void
-    void runPromise.finally(() => {
-      inFlightRuns.delete(runPromise)
-    })
+    const runPromise = startRunOnHeldSlot(task, 'run: immediate executeWorkOnHeldSlot failed')
     return {accepted: true, runId, runPromise}
   }
 

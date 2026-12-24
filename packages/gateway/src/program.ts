@@ -1234,17 +1234,17 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       const drainDeadline = new Promise<void>(resolve => {
         setTimeout(() => {
           const discordCount = inFlightRuns.size
-          const webCount = getInFlightRuns().size
-          const total = discordCount + webCount
-          if (total > 0) {
-            logger.warn({discordCount, webCount}, `shutdown drain timed out with ${total} run(s) still in flight`)
+          const runCount = getInFlightRuns().size
+          if (discordCount + runCount > 0) {
+            // A mention run is in both sets, so the two counts are reported apart.
+            logger.warn({discordCount, runCount}, 'shutdown drain timed out with runs still in flight')
           }
           resolve()
         }, DEFAULT_DRAIN_MS)
       })
 
-      // Drain Discord mention runs (owned by this program-scoped set).
-      // Drain web immediate runs (owned by run.ts's module-scoped in-flight set).
+      // Drain the Discord mention handlers (this program-scoped set) and every started run, queued hand-offs included
+      // (run.ts's module-scoped in-flight set).
       // Both sets are drained concurrently; the deadline races both. A run that has not finished by
       // SHUTDOWN_STOP_RUNS_AFTER_MS is aborted: it stops its server, says so and releases its lock.
       const stopRuns = setTimeout(() => runShutdown.abort(), SHUTDOWN_STOP_RUNS_AFTER_MS)
