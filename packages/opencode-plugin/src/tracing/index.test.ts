@@ -654,6 +654,118 @@ describe('startTracing', () => {
     expect(lines).toEqual(['tracing stopped, exported 0 spans, dropped 2'])
   }, 15_000)
 
+  it('logs one line when exporting pauses and one when it resumes, with counts and no content', async () => {
+    // #given a collector that refuses for now; its long Retry-After makes the SDK give up each try at once
+    let status = 503
+    const target = await startOtlpSink({respond: () => ({status, headers: {'retry-after': '120'}})})
+    sinks.push(target)
+    const fake = fakeObserverHost()
+    const lines: string[] = []
+    const handle = await startTracing(fake.host, LOCAL(target.url, {authorization: 'Basic abc123'}), {
+      env: {},
+      log: line => lines.push(line),
+    })
+    textTurn(fake)
+    await vi.waitFor(() => expect(lines).toHaveLength(1), {timeout: 8_000, interval: 20})
+
+    // #when the collector recovers and the server shuts down
+    status = 200
+    await handle.stop()
+    fake.end()
+
+    // #then
+    expect(lines).toEqual([
+      'tracing paused after repeated failed exports, will try again (exported 0 spans, dropped 0)',
+      'tracing resumed (exported 2 spans, dropped 0)',
+      'tracing stopped, exported 2 spans, dropped 0',
+    ])
+  }, 15_000)
+
+  it('exports the next request and a child session after a question stayed open past the inactivity limit', async () => {
+    // #given a turn whose step is waiting on a question
+    const target = await sink()
+    const fake = fakeObserverHost()
+    const start = 1_700_000_000_000
+    let now = start
+    const handle = await startTracing(fake.host, LOCAL(target.url), {env: {}, log: () => {}, now: () => now})
+    const emit = (type: string, data: Record<string, unknown>): void => {
+      now += 10
+      fake.emit(event(type, data, now))
+    }
+    const request = (sessionID: string, text: string): void => {
+      now += 10
+      fake.call('session.context', {
+        sessionID,
+        agent: 'build',
+        model: {id: 'm', providerID: 'p'},
+        system: [],
+        messages: [{role: 'user', content: [{type: 'text', text}]}],
+        tools: {},
+        options: {},
+      })
+    }
+    const step = (sessionID: string, assistantMessageID: string): void =>
+      emit('session.step.started', {sessionID, assistantMessageID, agent: 'build', model: {id: 'm', providerID: 'p'}})
+    const stepEnd = (sessionID: string, assistantMessageID: string, finish: string): void =>
+      emit('session.step.ended', {
+        sessionID,
+        assistantMessageID,
+        finish,
+        tokens: {input: 1, output: 1, reasoning: 0, cache: {read: 0, write: 0}},
+        cost: 0,
+      })
+    const call = (assistantMessageID: string, id: string, name: string, input: Record<string, unknown>): void => {
+      emit('session.tool.input.started', {sessionID: SES, assistantMessageID, id, name})
+      emit('session.tool.called', {sessionID: SES, assistantMessageID, id, input, executed: false})
+      now += 10
+      fake.call('tool.execute.before', {sessionID: SES, id, tool: name, agent: 'build', input})
+    }
+    const answer = (assistantMessageID: string, id: string, tool: string, metadata: Record<string, unknown>): void => {
+      now += 10
+      fake.call('tool.execute.after', {sessionID: SES, id, tool, status: 'completed', result: {metadata}})
+      emit('session.tool.success', {sessionID: SES, assistantMessageID, id, content: [], metadata, executed: false})
+    }
+    emit('session.inbox.enqueued', {sessionID: SES, inboxID: 'msg_1', item: {type: 'user'}})
+    emit('session.execution.started', {sessionID: SES})
+    emit('session.inbox.delivered', {sessionID: SES, inboxID: 'msg_1'})
+    request(SES, 'BEFORE THE QUESTION')
+    step(SES, 'msg_2')
+    call('msg_2', 'call_q', 'question', {question: 'which one?'})
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    // #when nothing happens for longer than the inactivity limit, then the answer, a new request and a child session
+    now += 45 * 60_000
+    await new Promise(resolve => setTimeout(resolve, 1_200))
+    answer('msg_2', 'call_q', 'question', {})
+    stepEnd(SES, 'msg_2', 'tool-calls')
+    request(SES, 'AFTER THE QUESTION')
+    step(SES, 'msg_3')
+    call('msg_3', 'call_s', 'subagent', {agent: 'general', prompt: 'look'})
+    emit('session.created', {sessionID: 'ses_child', parentID: SES, agent: 'general'})
+    emit('session.inbox.enqueued', {sessionID: 'ses_child', inboxID: 'msg_c1', item: {type: 'user'}})
+    emit('session.execution.started', {sessionID: 'ses_child'})
+    emit('session.inbox.delivered', {sessionID: 'ses_child', inboxID: 'msg_c1'})
+    request('ses_child', 'THE CHILD REQUEST')
+    step('ses_child', 'msg_c2')
+    stepEnd('ses_child', 'msg_c2', 'stop')
+    emit('session.execution.succeeded', {sessionID: 'ses_child'})
+    answer('msg_3', 'call_s', 'subagent', {sessionID: 'ses_child'})
+    stepEnd(SES, 'msg_3', 'stop')
+    emit('session.execution.succeeded', {sessionID: SES})
+    await new Promise(resolve => setTimeout(resolve, 100))
+    await handle.stop()
+    fake.end()
+
+    // #then the request after the question and the child's request are both in what was accepted
+    const text = target
+      .accepted()
+      .map(item => item.text)
+      .join('')
+    expect(text).toContain('AFTER THE QUESTION')
+    expect(text).toContain('THE CHILD REQUEST')
+    expect(text).toContain('ses_child')
+  }, 15_000)
+
   it('spends at most its drain share on the backlog, and reports what it could not do', async () => {
     // #given a turn waiting to be processed and a drain share of nothing
     const target = await sink()

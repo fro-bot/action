@@ -471,7 +471,7 @@ The messages of each model request include the whole history sent to the model. 
 
 - The plugin sends one request at a time. Each holds at most 32 spans and at most 4,000,000 bytes of body, as JSON, uncompressed. Set any request-size limit in front of your collector above that.
 - A single value is at most about 512,000 characters. A span too large for one request has its largest content left out and marked.
-- A request the collector answers with `429` or a `5xx` status is retried. Any other failure drops that batch. After three failed batches in a row the plugin stops sending for the rest of the run.
+- A request the collector answers with `429`, `502`, `503` or `504`, or that cannot connect, is retried. A status that is not retried (`401`, `403`, `413` and the like) drops that batch for good. After three failed batches in a row the plugin pauses, then tries one batch, doubling the pause from 30 seconds up to 5 minutes until one is accepted. A batch that failed for a passing reason stays queued, and while the queue is full the oldest spans are dropped. When the run ends during a pause, the plugin tries once more.
 - Check your backend's limits before you rely on it. Some backends shorten a large attribute or drop the end of a large trace and still answer `200`. Grafana Tempo's defaults do both: attributes are cut at 2,048 bytes and a trace is cut at 5 MB.
 
 ### How the credential is kept

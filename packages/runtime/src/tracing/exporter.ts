@@ -8,7 +8,14 @@
  *
  * The queue and the batch loop are this module's, not the SDK's batch processor, because the counts matter: the SDK's
  * processor drops silently when full. Here every span ends up counted exactly once, as exported (its batch was accepted)
- * or dropped (queue overflow, a failed batch, the circuit open, or abandoned at shutdown).
+ * or dropped (queue overflow, a failed batch, or abandoned at shutdown).
+ *
+ * Nothing but `close` stops the exporter for good, because one process may live for days and everything that holds it (a
+ * shared lease in the plugin) holds it for as long. After `maxConsecutiveFailures` failed batches it pauses, then tries one
+ * batch, pausing twice as long after each failed try up to `maxRetryPauseMs`, until one is accepted. A batch that failed
+ * for now (see `resendAfter`) goes back to the front of the queue; a batch the destination refused is never sent again.
+ * While failing, a full queue drops its oldest spans, so what survives an outage is the newest. A request that cannot be
+ * cancelled is left behind with the SDK delegate that holds it (see `cancelInFlight`).
  *
  * What the SDK's delegate does with a response (read from `@opentelemetry/otlp-exporter-base`, and pinned by
  * `exporter.test.ts`): status up to 299 is success; 429, 502, 503 and 504 and these network errors (ECONNRESET,
@@ -79,8 +86,17 @@ export interface ExporterLimits {
    * the relay is still making, which would send the same batch twice.
    */
   readonly requestTimeoutMs: number
-  /** After this many failed batches in a row, exporting stops and everything else is dropped. */
+  /** After this many failed batches in a row, exporting pauses. */
   readonly maxConsecutiveFailures: number
+  /** The first pause. Each failed try after it doubles the pause. */
+  readonly retryPauseMs: number
+  /** The longest pause, and so the longest a recovered destination can wait to hear from a sender that has spans. */
+  readonly maxRetryPauseMs: number
+  /**
+   * A span in this many batches the destination failed to accept is dropped, so a batch that never goes through cannot hold
+   * back the queue. A batch the network could not deliver does not count.
+   */
+  readonly maxSpanTries: number
 }
 
 /**
@@ -98,6 +114,12 @@ export const DEFAULT_EXPORTER_LIMITS: ExporterLimits = {
   batchIntervalMs: 1_000,
   requestTimeoutMs: 10_000,
   maxConsecutiveFailures: 3,
+  // A collector held for a deploy is back in one to ten minutes: tries after 30, 60, 120 and 240 s find it soon after.
+  retryPauseMs: 30_000,
+  // A machine that is offline for hours, or a revoked credential, costs at most twelve tries an hour.
+  maxRetryPauseMs: 300_000,
+  // With the pauses above, about twenty minutes of one outage: past the longest deploy hold.
+  maxSpanTries: 10,
 }
 
 /**
@@ -128,8 +150,10 @@ export interface SpanExporterOptions {
   /** Action mode: send the running counts on every batch. Local mode: never. */
   readonly reportCounts: boolean
   readonly limits?: Partial<ExporterLimits>
-  /** Called once if the circuit opens. Fixed text only. */
-  readonly onStopped?: () => void
+  /** Called when exporting pauses after repeated failures, once per outage, with the totals at that moment. */
+  readonly onPaused?: (counts: SpanCounts) => void
+  /** Called when a batch is accepted after a pause, once per outage. */
+  readonly onResumed?: (counts: SpanCounts) => void
   /** Test seams only; nothing in production sets them. */
   readonly testing?: {
     /** Cancelling a request cannot reach its socket: the delegate never lets go, as if its transport could not be stopped. */
@@ -153,6 +177,8 @@ export interface SpanExporter {
 interface Queued {
   readonly span: ReadableSpan
   readonly size: number
+  /** Batches this span has been in that used up a try (see `resendAfter`). */
+  tries: number
 }
 
 /** The `otel.component.type` the SDK's own OTLP HTTP JSON trace exporter reports (`@opentelemetry/exporter-trace-otlp-http`). */
@@ -173,6 +199,21 @@ const sleep = async (ms: number): Promise<void> =>
   new Promise(resolve => {
     setTimeout(resolve, ms).unref()
   })
+
+/** Whether a failed batch is sent again: never, again at no cost, or again at the cost of one of its spans' tries. */
+type Resend = 'never' | 'free' | 'counted'
+
+/**
+ * A status the delegate does not retry (401, 403, 413, a relay's 422) is the destination's answer to this request, and the
+ * only error with a numeric `code`: never. A string `code` is the network's (`ECONNREFUSED`, `ENOTFOUND`): nothing judged
+ * the batch, so it is free. Anything else (a 503 that outlasted the delegate's retries, no answer in time) may be the
+ * batch's own doing.
+ */
+function resendAfter(error: unknown): Resend {
+  const code = (error as {code?: unknown} | undefined)?.code
+  if (typeof code === 'number') return 'never'
+  return typeof code === 'string' ? 'free' : 'counted'
+}
 
 /** What an attribute costs on the wire: its key and its value as JSON, in UTF-8 bytes (the OTLP JSON encodes a string as JSON does). */
 const wireBytes = (name: string, value: string): number =>
@@ -213,10 +254,13 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
   // The batch the delegate holds. `counted` and "the delegate has let go" are separate facts: a batch is counted (exported or
   // dropped) once, by whichever of its result, the watchdog or shutdown comes first, while `inFlight` stays set until the delegate
   // has drained (its slot is free), because a batch handed to an occupied delegate is refused and its spans would be lost.
+  // A batch that goes back to the queue is `counted` too: its spans are the queue's again.
   let inFlight: {readonly done: Promise<void>; readonly size: number; counted: boolean} | undefined
   let timer: NodeJS.Timeout | undefined
   let consecutiveFailures = 0
-  let tripped = false
+  // The length of the current pause, zero when no outage has been announced. `pauseTimer` is set only while one is running.
+  let pauseMs = 0
+  let pauseTimer: NodeJS.Timeout | undefined
   let closed = false
 
   // The next ids the SDK hands to a span: the ones the turn model already chose, so records and parents agree.
@@ -229,12 +273,10 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
 
   // The SDK's delegate cannot be told to stop: its shutdown does nothing, and a retry is a timer it does not expose. Two
   // things under our control cancel it: the agent (destroying it closes every open socket, so an in-flight request fails at
-  // once) and the headers function, which the transport awaits before EVERY request including each retry (once cancelled it
-  // throws, so no further request is made). Both are used at the cleanup deadline.
+  // once) and the headers function, which the transport awaits before EVERY request including each retry (while cancelled it
+  // throws, so no further request is made).
+  // Set by shutdown, for good.
   let cancelled = false
-  // Set while the request of a batch the watchdog gave up on is being cancelled: nothing may be sent until the delegate lets go.
-  let cancelling = false
-  let agent: {readonly destroy: () => void} | undefined
   // The SDK's node transport reads HTTP(S)_PROXY and NO_PROXY into the agent's `proxyEnv`. That default stands for every
   // endpoint but a loopback one, which is never proxied: Node would send it through HTTP_PROXY like any other host, and the
   // relay and a same-job collector are only reachable directly. The explicit `undefined` overrides the SDK's own `proxyEnv`.
@@ -244,48 +286,71 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
     ...(isLoopbackEndpoint(options.url) ? {proxyEnv: undefined} : {}),
   })
 
-  const exporter = new OTLPExporterBase<ReadableSpan[]>(
-    createOtlpHttpExportDelegate(
-      {
-        url: options.url,
-        // Read on every request, so each batch carries the totals as of its start.
-        headers: async () => {
-          if (cancelled || cancelling) throw new Error('export cancelled')
-          return options.reportCounts
-            ? {...baseHeaders, [TRACE_COUNTS_HEADER]: formatCountsHeader(counts())}
-            : baseHeaders
-        },
-        timeoutMillis: limits.requestTimeoutMs,
-        // One batch in flight is enforced here; the delegate's own limit is a second guard.
-        concurrencyLimit: 1,
-        compression: 'none',
-        // Certificate validation is set here, for every https export, so a process-wide `NODE_TLS_REJECT_UNAUTHORIZED=0` cannot
-        // turn it off: the credential in a local-mode header goes only to a destination whose certificate verified.
-        agentFactory: async protocol => {
-          const made = await makeAgent(protocol)
-          if (options.testing?.ignoreAgentDestroy === true) {
-            agent = undefined
-          } else {
-            // Through a proxy the socket to it is in no pool until the tunnel is up, so `destroy` alone leaves a pending one open.
-            const connections = trackConnections(made)
-            agent = {
-              destroy: () => {
-                made.destroy()
-                connections.destroyAll()
-              },
+  /** One SDK delegate with its own sockets, so that it can be given up on and another made (see `cancelInFlight`). */
+  function createSender() {
+    // Set while its request is being cancelled, and left set on a sender that is given up on.
+    let blocked = false
+    let agent: {readonly destroy: () => void} | undefined
+    const exporter = new OTLPExporterBase<ReadableSpan[]>(
+      createOtlpHttpExportDelegate(
+        {
+          url: options.url,
+          // Read on every request, so each batch carries the totals as of its start.
+          headers: async () => {
+            if (cancelled || blocked) throw new Error('export cancelled')
+            return options.reportCounts
+              ? {...baseHeaders, [TRACE_COUNTS_HEADER]: formatCountsHeader(counts())}
+              : baseHeaders
+          },
+          timeoutMillis: limits.requestTimeoutMs,
+          // One batch in flight is enforced here; the delegate's own limit is a second guard.
+          concurrencyLimit: 1,
+          compression: 'none',
+          // Certificate validation is set here, for every https export, so a process-wide `NODE_TLS_REJECT_UNAUTHORIZED=0`
+          // cannot turn it off: the credential in a local-mode header goes only to a destination whose certificate verified.
+          agentFactory: async protocol => {
+            const made = await makeAgent(protocol)
+            if (options.testing?.ignoreAgentDestroy === true) {
+              agent = undefined
+            } else {
+              // Through a proxy the socket to it is in no pool until the tunnel is up, so `destroy` alone leaves a pending one open.
+              const connections = trackConnections(made)
+              agent = {
+                destroy: () => {
+                  made.destroy()
+                  connections.destroyAll()
+                },
+              }
             }
-          }
-          return made
+            return made
+          },
         },
+        JsonTraceSerializer,
+        // The component type and metrics helper the SDK's own OTLP HTTP trace exporter passes. No meter provider: the
+        // exporter's self-observability metrics are a no-op.
+        OTLP_HTTP_JSON_SPAN_EXPORTER,
+        TraceExporterMetricsHelper,
+        undefined,
+      ),
+    )
+    return {
+      exporter,
+      /** Closes every socket and refuses every further request, retries included. */
+      cancel: (): void => {
+        blocked = true
+        try {
+          agent?.destroy()
+        } catch {
+          // The headers function still stops every further request.
+        }
       },
-      JsonTraceSerializer,
-      // The component type and metrics helper the SDK's own OTLP HTTP trace exporter passes. No meter provider: the exporter's
-      // self-observability metrics are a no-op.
-      OTLP_HTTP_JSON_SPAN_EXPORTER,
-      TraceExporterMetricsHelper,
-      undefined,
-    ),
-  )
+      /** For a sender that has let go of the cancelled request. */
+      resume: (): void => {
+        blocked = false
+      },
+    }
+  }
+  let sender = createSender()
 
   // The span the SDK just finished, handed over by the processor to `build`, which sizes it before it is queued.
   let ended: ReadableSpan | undefined
@@ -309,20 +374,40 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
   })
   const tracer = provider.getTracer(options.serviceName)
 
-  function trip(): void {
-    // Shutdown's permanent cancellation (`cancelled`) already counted the queue and returned the totals: a stop announced after
-    // close() has returned would report a state the caller no longer sees.
-    if (tripped || cancelled) return
-    tripped = true
-    dropped += queue.length
-    queue = []
-    queuedBytes = 0
-    if (timer !== undefined) clearTimeout(timer)
-    timer = undefined
+  function announce(listener: ((totals: SpanCounts) => void) | undefined): void {
     try {
-      options.onStopped?.()
+      listener?.(counts())
     } catch {
       // A log failure must not matter.
+    }
+  }
+
+  function clearTimers(): void {
+    if (timer !== undefined) clearTimeout(timer)
+    if (pauseTimer !== undefined) clearTimeout(pauseTimer)
+    timer = undefined
+    pauseTimer = undefined
+  }
+
+  /** Sends nothing for a while, then one batch: its result resumes exporting or starts a longer pause. */
+  function pause(): void {
+    const first = pauseMs === 0
+    pauseMs = first ? limits.retryPauseMs : Math.min(pauseMs * 2, limits.maxRetryPauseMs)
+    clearTimers()
+    pauseTimer = setTimeout(() => {
+      pauseTimer = undefined
+      startBatch()
+    }, pauseMs)
+    pauseTimer.unref()
+    if (first) announce(options.onPaused)
+  }
+
+  function dropOldest(): void {
+    while (queue.length > limits.maxQueueSpans || queuedBytes > limits.maxQueueBytes) {
+      const oldest = queue.shift()
+      if (oldest === undefined) return
+      queuedBytes -= oldest.size
+      dropped += 1
     }
   }
 
@@ -347,53 +432,59 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
    * up on a batch: the SDK's request timeout is an IDLE timeout on the socket, so a collector that keeps the connection active
    * (a response that trickles) outlasts the watchdog, and the next batch handed to the delegate would be refused as over its
    * concurrency limit. Destroying the agent closes every open socket, which ends the request, and the headers function refuses
-   * every request until the delegate has drained. If it has not drained within the grace period the transport cannot be stopped:
-   * the breaker trips (everything queued is counted dropped) and nothing more is sent.
+   * every request until the delegate has drained. A delegate that has not drained within the grace period cannot be stopped:
+   * it is left behind, still refusing every request, and the next batch goes through a new one with its own sockets. That
+   * costs one abandoned request for each such batch, and after `maxConsecutiveFailures` of them the pause paces the rest.
    */
   async function cancelInFlight(): Promise<void> {
-    cancelling = true
-    try {
-      agent?.destroy()
-    } catch {
-      // The headers function still stops every further request.
-    }
+    const held = sender
+    held.cancel()
     const drained = await Promise.race([
-      exporter.forceFlush().then(
+      held.exporter.forceFlush().then(
         () => true,
         () => true,
       ),
       sleep(DRAIN_GRACE_MS).then(() => false),
     ])
-    if (drained) {
-      cancelling = false
-      return
-    }
-    trip()
-    cancelled = true
+    if (drained) held.resume()
+    else sender = createSender()
   }
 
   function startBatch(): void {
-    if (inFlight !== undefined || queue.length === 0 || tripped) return
+    if (inFlight !== undefined || pauseTimer !== undefined || queue.length === 0) return
     const batch = takeBatch()
     const current = {counted: false, size: batch.length} as {done: Promise<void>; size: number; counted: boolean}
-    /** Counts the batch, once, whatever order the result, the watchdog and shutdown come in. */
-    const settle = (ok: boolean): void => {
+    /** Settles the batch, once, whatever order the result, the watchdog and shutdown come in. */
+    const settle = (ok: boolean, resend: Resend): void => {
       if (current.counted) return
       current.counted = true
       if (ok) {
         exported += batch.length
         consecutiveFailures = 0
-      } else {
-        dropped += batch.length
-        consecutiveFailures += 1
-        if (consecutiveFailures >= limits.maxConsecutiveFailures) trip()
+        if (pauseMs === 0) return
+        pauseMs = 0
+        announce(options.onResumed)
+        return
       }
+      consecutiveFailures += 1
+      // Shutdown tries each batch once: nothing goes back, and nothing pauses.
+      const again =
+        resend === 'never' || closed
+          ? []
+          : batch.filter(item => resend === 'free' || ++item.tries < limits.maxSpanTries)
+      dropped += batch.length - again.length
+      queue.unshift(...again)
+      for (const item of again) queuedBytes += item.size
+      dropOldest()
+      if (consecutiveFailures >= limits.maxConsecutiveFailures && !closed) pause()
     }
     current.done = new Promise<void>(resolve => {
-      // A watchdog over the whole batch, in case a result never comes back: a lost result is a failed batch. The request is then
-      // cancelled and the next batch waits until the delegate has let go of it.
+      const {exporter} = sender
+      // A watchdog over the whole batch, in case a result never comes back: a request that hangs or trickles, or one that was
+      // open while the machine slept. That is no answer in time, so it costs a try. The request is then cancelled and the next
+      // batch waits until the delegate has let go of it.
       const watchdog = setTimeout(() => {
-        settle(false)
+        settle(false, 'counted')
         cancelInFlight().then(resolve, resolve)
       }, limits.requestTimeoutMs + 2_000)
       watchdog.unref()
@@ -402,7 +493,7 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
           batch.map(item => item.span),
           result => {
             clearTimeout(watchdog)
-            settle(result.code === 0)
+            settle(result.code === 0, resendAfter(result.error))
             // The delegate calls this from inside the promise it keeps in its own in-flight set (`otlp-export-delegate.js`:
             // `this._promiseQueue.pushPromise(this._transport.send(...).then(response => { ...resultCallback(...) }))`), and
             // takes that promise out of the set only AFTER it settles (`bounded-queue-export-promise-handler.js`:
@@ -415,7 +506,8 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
         )
       } catch {
         clearTimeout(watchdog)
-        settle(false)
+        // The SDK would not take the batch at all: nothing about a second try would differ.
+        settle(false, 'never')
         resolve()
       }
     }).finally(() => {
@@ -426,7 +518,8 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
   }
 
   function schedule(): void {
-    if (timer !== undefined || queue.length === 0 || inFlight !== undefined || tripped || closed) return
+    if (timer !== undefined || pauseTimer !== undefined || inFlight !== undefined) return
+    if (queue.length === 0 || closed) return
     if (queue.length >= limits.maxBatchSpans) {
       startBatch()
       return
@@ -507,7 +600,8 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
 
   function exportSpan(span: ScrubbedSpan): void {
     try {
-      if (closed || tripped || queue.length >= limits.maxQueueSpans) {
+      // A full queue refuses the new span, except while failing: then the oldest make room for it.
+      if (closed || (consecutiveFailures === 0 && queue.length >= limits.maxQueueSpans)) {
         dropped += 1
         return
       }
@@ -522,12 +616,14 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
         }
         const size = spanBytes(readable)
         if (envelopeBytes + size <= limits.maxBatchBytes) {
-          if (queuedBytes + size > limits.maxQueueBytes) {
+          const room = consecutiveFailures === 0 ? limits.maxQueueBytes - queuedBytes : limits.maxQueueBytes
+          if (size > room) {
             dropped += 1
             return
           }
-          queue.push({span: readable, size})
+          queue.push({span: readable, size, tries: 0})
           queuedBytes += size
+          dropOldest()
           break
         }
         const trimmed = attempt < MAX_OMISSIONS ? omitLargestContent(candidate) : undefined
@@ -551,18 +647,20 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
     },
     close: async boundMs => {
       closed = true
-      if (timer !== undefined) clearTimeout(timer)
-      timer = undefined
+      // A pause is never waited out: shutdown goes straight to its try.
+      clearTimers()
       const deadline = Date.now() + boundMs
       for (;;) {
-        // `tripped` and the queue change as batches settle.
-        if (tripped || (queue.length === 0 && inFlight === undefined)) break
+        // The queue changes as batches settle.
+        if (queue.length === 0 && inFlight === undefined) break
         const remaining = deadline - Date.now()
         if (remaining <= 0) break
         if (inFlight === undefined) startBatch()
         const waiting = inFlight
         if (waiting === undefined) break
         await Promise.race([waiting.done, sleep(remaining)])
+        // Still failing at the limit: that was the try, and the rest is dropped.
+        if (consecutiveFailures >= limits.maxConsecutiveFailures) break
       }
       // Whatever is still queued or in flight is cancelled and counted dropped (a request already fully received may still have
       // been accepted: a dropped count is an upper bound, and the Action-mode counts header, which only has exported and
@@ -574,11 +672,7 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
       // request. Measured with `Retry-After: 9`: the process exits about 7.4 s after cleanup returns; without it, about 0.5 to
       // 1.1 s. When it fires the headers function above throws, so nothing is sent. OpenCode's server does not wait for it.
       cancelled = true
-      try {
-        agent?.destroy()
-      } catch {
-        // Nothing more can be done: the headers function stops every further request.
-      }
+      sender.cancel()
       if (inFlight !== undefined && !inFlight.counted) {
         dropped += inFlight.size
         inFlight.counted = true
@@ -587,7 +681,7 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
       queue = []
       queuedBytes = 0
       // Shut the transport down without waiting on a request that is still open.
-      await Promise.race([exporter.shutdown().catch(() => {}), sleep(250)])
+      await Promise.race([sender.exporter.shutdown().catch(() => {}), sleep(250)])
       return counts()
     },
   }

@@ -1,3 +1,4 @@
+import type {ServerResponse} from 'node:http'
 import type {Socket} from 'node:net'
 import type {SpanExporter, SpanExporterOptions} from './exporter.js'
 import type {ScrubbedSpan} from './scrub.js'
@@ -712,9 +713,18 @@ describe('the proxy environment', () => {
       const proxy = await startFakeProxy({stall: true})
       proxyEnvironment(proxy.url)
       try {
+        const paused = vi.fn()
         const exporter = exporterFor({
           url: 'https://collector.example.test:4318/v1/traces',
-          limits: {batchIntervalMs: 10, requestTimeoutMs: 300},
+          // One failure pauses, for longer than the test, so that what is left open is the abandoned tunnel and no later one.
+          limits: {
+            batchIntervalMs: 10,
+            requestTimeoutMs: 300,
+            maxConsecutiveFailures: 1,
+            retryPauseMs: 60_000,
+            maxRetryPauseMs: 60_000,
+          },
+          onPaused: paused,
         })
         exporter.export(span())
         await vi.waitFor(() => expect(proxy.openTunnels()).toBe(1), {timeout: 3_000, interval: 20})
@@ -722,16 +732,11 @@ describe('the proxy environment', () => {
         // #when the exporter is closed, or the batch is left to the watchdog (the request timeout plus two seconds)
         const closeIt = async (): Promise<unknown> => exporter.close(100)
         const awaitWatchdog = async (): Promise<unknown> =>
-          vi.waitFor(
-            () => {
-              expect(exporter.counts().dropped).toBe(1)
-            },
-            {timeout: 6_000, interval: 50},
-          )
+          vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: 6_000, interval: 50})
         await (close ? closeIt : awaitWatchdog)()
 
-        // #then the batch is counted dropped, and the pending tunnel is closed on the proxy's side
-        expect(exporter.counts()).toEqual({exported: 0, dropped: 1})
+        // #then shutdown counts the batch dropped, the watchdog keeps it, and either closes the pending tunnel on its side
+        expect(exporter.counts()).toEqual({exported: 0, dropped: close ? 1 : 0})
         await vi.waitFor(() => expect(proxy.openTunnels()).toBe(0), {timeout: 2_000, interval: 20})
       } finally {
         await proxy.stop()
@@ -742,7 +747,7 @@ describe('the proxy environment', () => {
 
   // Skipped, by name, only when `openssl` is not installed.
   it.skipIf(!opensslAvailable())(
-    'delivers a later batch once the proxy recovers from one stalled CONNECT, without a new exporter and with the circuit closed',
+    'delivers a later batch once the proxy recovers from one stalled CONNECT, without a new exporter and without pausing',
     async () => {
       // #given a TLS collector behind a proxy that never answers its first CONNECT and tunnels every later one
       const collector = await startTlsSink({dnsNames: ['collector.example.test']})
@@ -750,30 +755,31 @@ describe('the proxy environment', () => {
       const proxy = await startFakeProxy({stall: 1, tunnelTo: Number(port)})
       proxyEnvironment(proxy.url)
       const untrust = trustCertificate(collector.certFile)
-      const onStopped = vi.fn()
+      const onPaused = vi.fn()
       try {
         const exporter = exporterFor({
           url: `https://collector.example.test:${port}/v1/traces`,
           limits: {batchIntervalMs: 10, requestTimeoutMs: 300},
-          onStopped,
+          onPaused,
         })
 
-        // #when the first batch stalls until the watchdog cancels it, and a second batch follows
-        exporter.export(span())
-        await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 0, dropped: 1}), {
+        // #when the first batch stalls until the watchdog cancels it, and a second batch follows it
+        const [first, second] = [span(), span()]
+        exporter.export(first)
+        await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 1, dropped: 0}), {
+          timeout: 8_000,
+          interval: 50,
+        })
+        exporter.export(second)
+        await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 2, dropped: 0}), {
           timeout: 6_000,
           interval: 50,
         })
-        exporter.export(span())
-        await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 1, dropped: 1}), {
-          timeout: 6_000,
-          interval: 50,
-        })
 
-        // #then the second batch reached the collector over a fresh tunnel and the circuit never opened
-        expect(collector.requests).toHaveLength(1)
+        // #then both reached the collector, over one fresh tunnel, and exporting never paused
+        expect(collector.requests).toHaveLength(2)
         expect(proxy.seen).toEqual([`CONNECT collector.example.test:${port}`, `CONNECT collector.example.test:${port}`])
-        expect(onStopped).not.toHaveBeenCalled()
+        expect(onPaused).not.toHaveBeenCalled()
       } finally {
         untrust()
         await proxy.stop()
@@ -785,36 +791,36 @@ describe('the proxy environment', () => {
 })
 
 describe('failure, overflow and shutdown', () => {
-  it('stops trying after repeated connection failures and counts the rest as dropped', async () => {
+  it('pauses after repeated connection failures, and counts what is still queued at shutdown as dropped', async () => {
     // #given a port nothing listens on (a sink that was stopped), and a short batch timeout
     const target = await startOtlpSink()
     const url = target.url
     await target.stop()
-    const stopped = vi.fn()
+    const paused = vi.fn()
     const exporter = exporterFor({
       url,
-      onStopped: stopped,
+      onPaused: paused,
       limits: {...FAST, requestTimeoutMs: 300, maxBatchSpans: 1, maxConsecutiveFailures: 3},
     })
 
     // #when spans keep arriving
     for (let index = 0; index < 3; index += 1) exporter.export(span())
     await vi.waitFor(() => {
-      expect(stopped).toHaveBeenCalledOnce()
+      expect(paused).toHaveBeenCalledOnce()
     })
     for (let index = 0; index < 5; index += 1) exporter.export(span())
     const counts = await exporter.close(1_000)
 
-    // #then the circuit opened once, and every span is counted exactly once, none exported
-    expect(stopped).toHaveBeenCalledOnce()
+    // #then it paused once, and every span is counted exactly once, none exported
+    expect(paused).toHaveBeenCalledOnce()
     expect(counts).toEqual({exported: 0, dropped: 8})
   }, 15_000)
 
-  it('does not stop after one failed batch: the next one is delivered', async () => {
+  it('does not pause after one failed batch: the next one is delivered', async () => {
     // #given a sink that refuses the first batch with a final status, then accepts
     const target = await sink({respond: n => ({status: n === 1 ? 400 : 200})})
-    const stopped = vi.fn()
-    const exporter = exporterFor({url: target.url, onStopped: stopped, limits: {...FAST, maxBatchSpans: 1}})
+    const paused = vi.fn()
+    const exporter = exporterFor({url: target.url, onPaused: paused, limits: {...FAST, maxBatchSpans: 1}})
 
     // #when
     exporter.export(span())
@@ -825,7 +831,7 @@ describe('failure, overflow and shutdown', () => {
     const counts = await exporter.close(2_000)
 
     // #then
-    expect(stopped).not.toHaveBeenCalled()
+    expect(paused).not.toHaveBeenCalled()
     expect(counts).toEqual({exported: 1, dropped: 1})
   })
 
@@ -956,18 +962,18 @@ describe('failure, overflow and shutdown', () => {
     const target = await sink({respond: (_n, request) => ({status: 400, body: request.text})})
     const exporter = exporterFor({
       url: target.url,
-      onStopped: () => lines.push('stopped'),
+      onPaused: totals => lines.push(JSON.stringify(totals)),
       limits: {...FAST, maxConsecutiveFailures: 1},
     })
     exporter.export(span({attributes: {'gen_ai.tool.call.result': 'SECRET-ECHO-VALUE-12345'}}))
 
-    // #when it fails and the exporter stops
+    // #when it fails and the exporter pauses
     await vi.waitFor(() => {
-      expect(lines).toEqual(['stopped'])
+      expect(lines).toEqual(['{"exported":0,"dropped":1}'])
     })
     const counts = await exporter.close(500)
 
-    // #then the only text the exporter surfaced is the fixed one
+    // #then the only thing the exporter surfaced is the counts
     expect(lines.join('')).not.toContain('SECRET-ECHO')
     expect(JSON.stringify(counts)).not.toContain('SECRET-ECHO')
   })
@@ -980,6 +986,9 @@ describe('failure, overflow and shutdown', () => {
       batchIntervalMs: 1_000,
       requestTimeoutMs: 10_000,
       maxConsecutiveFailures: 3,
+      retryPauseMs: 30_000,
+      maxRetryPauseMs: 300_000,
+      maxSpanTries: 10,
     })
     // The batch timeout stays above the relay's 8 s upstream timeout, so the plugin never re-sends a forward in progress.
     expect(DEFAULT_EXPORTER_LIMITS.requestTimeoutMs).toBeGreaterThan(8_000)
@@ -1070,7 +1079,7 @@ describe('every queued batch is sent, one at a time, in order', () => {
     expect(received(target)).toEqual(spans.slice(BATCH).map(item => item.spanId))
   }, 20_000)
 
-  it('sends the batches queued behind one that timed out', async () => {
+  it('sends a batch that timed out again, ahead of the ones queued behind it', async () => {
     // #given a collector that holds the first request past the request timeout, then answers normally
     const target = await sink({respond: n => (n === 1 ? {status: 200, hold: true} : {status: 200})})
     const exporter = exporterFor({url: target.url, limits: {...FAST, requestTimeoutMs: 300}})
@@ -1080,9 +1089,9 @@ describe('every queued batch is sent, one at a time, in order', () => {
     for (const item of spans) exporter.export(item)
     await settled(exporter, 3 * BATCH)
 
-    // #then the timed-out batch is the only one dropped, and the two behind it are delivered in order
-    expect(exporter.counts()).toEqual({exported: 2 * BATCH, dropped: BATCH})
-    expect(received(target)).toEqual(spans.slice(BATCH).map(item => item.spanId))
+    // #then nothing is dropped, and all three are delivered in order
+    expect(exporter.counts()).toEqual({exported: 3 * BATCH, dropped: 0})
+    expect(received(target)).toEqual(spans.map(item => item.spanId))
   }, 20_000)
 
   it('flushes several queued batches inside a drain bound', async () => {
@@ -1119,18 +1128,21 @@ describe('every queued batch is sent, one at a time, in order', () => {
     expect(received(target)).toEqual(spans.slice(0, received(target).length).map(item => item.spanId))
   }, 10_000)
 
-  it('stops after consecutive failures and counts everything queued behind them as dropped, once each', async () => {
-    // #given a collector that refuses every batch, a circuit of three, and six full batches queued
+  it('pauses after consecutive refusals with the rest still queued, and shutdown counts it dropped once', async () => {
+    // #given a collector that refuses every batch, a limit of three, and six full batches queued
     const target = await sink({respond: () => ({status: 422})})
     const exporter = exporterFor({url: target.url, limits: {...FAST, maxConsecutiveFailures: 3}})
     for (let index = 0; index < 6 * BATCH; index += 1) exporter.export(span())
 
-    // #when
-    await settled(exporter, 6 * BATCH)
-
-    // #then three batches were tried, the circuit opened, and all 6 x 32 spans are counted dropped exactly once
-    expect(exporter.counts()).toEqual({exported: 0, dropped: 6 * BATCH})
+    // #when three batches have been refused, and the exporter closes
+    await settled(exporter, 3 * BATCH)
+    expect(exporter.counts()).toEqual({exported: 0, dropped: 3 * BATCH})
     expect(target.received()).toBe(3)
+    const counts = await exporter.close(2_000)
+
+    // #then shutdown made one more try, and all 6 x 32 spans are counted dropped exactly once
+    expect(counts).toEqual({exported: 0, dropped: 6 * BATCH})
+    expect(target.received()).toBe(4)
   }, 20_000)
 
   it('reports the running totals in the counts header on each of the batches', async () => {
@@ -1382,6 +1394,12 @@ describe('a collector that keeps the socket active past the watchdog', () => {
   interface Trickler {
     readonly url: string
     readonly requests: () => number
+    /** The span ids of the requests that were answered in full, in order. */
+    readonly delivered: () => string[]
+    /** For each request in turn, how many never-ending responses were still open when it arrived. */
+    readonly stalledOpenAtArrival: () => number[]
+    /** Ends every never-ending response as a success. */
+    readonly finishStalled: () => void
     readonly stop: () => Promise<void>
   }
 
@@ -1392,14 +1410,20 @@ describe('a collector that keeps the socket active past the watchdog', () => {
    */
   async function trickler(stalls: (index: number) => boolean): Promise<Trickler> {
     const sockets = new Set<Socket>()
-    const timers = new Set<NodeJS.Timeout>()
+    const stalled = new Map<ServerResponse, NodeJS.Timeout>()
+    const delivered: string[] = []
+    const openAtArrival: number[] = []
     let count = 0
     const server = createHttpServer((req, res) => {
       const index = count
       count += 1
-      req.resume()
+      openAtArrival.push(stalled.size)
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer) => chunks.push(chunk))
       req.on('end', () => {
         if (!stalls(index)) {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
+          delivered.push(...spansOf({body} as SinkRequest).map(item => item.spanId))
           res.writeHead(200, {'content-type': 'application/json'})
           res.end('{}')
           return
@@ -1409,8 +1433,11 @@ describe('a collector that keeps the socket active past the watchdog', () => {
         const tick = setInterval(() => {
           if (!res.destroyed) res.write(' ')
         }, 20)
-        timers.add(tick)
-        res.on('close', () => clearInterval(tick))
+        stalled.set(res, tick)
+        res.on('close', () => {
+          clearInterval(tick)
+          stalled.delete(res)
+        })
       })
     })
     server.on('connection', socket => {
@@ -1422,8 +1449,16 @@ describe('a collector that keeps the socket active past the watchdog', () => {
     return {
       url: `http://127.0.0.1:${port}/v1/traces`,
       requests: () => count,
+      delivered: () => [...delivered],
+      stalledOpenAtArrival: () => [...openAtArrival],
+      finishStalled: () => {
+        for (const [res, tick] of stalled) {
+          clearInterval(tick)
+          res.end('}')
+        }
+      },
       stop: async () => {
-        for (const timer of timers) clearInterval(timer)
+        for (const tick of stalled.values()) clearInterval(tick)
         for (const socket of sockets) socket.destroy()
         await new Promise<void>(resolve => server.close(() => resolve()))
       },
@@ -1434,30 +1469,28 @@ describe('a collector that keeps the socket active past the watchdog', () => {
   /** The watchdog is the request timeout plus two seconds. */
   const WATCHDOG_MS = WATCHDOG_LIMITS.requestTimeoutMs + 2_000
 
-  it('sends the batches queued behind it once the watchdog cancels it, and counts every span exactly once', async () => {
+  it('sends the batch the watchdog cancelled again, then the ones behind it, and counts every span exactly once', async () => {
     // #given the first batch's response trickles forever and nine more spans queue behind it
     const target = await trickler(index => index === 0)
     try {
       const exporter = exporterFor({url: target.url, limits: WATCHDOG_LIMITS})
-      const total = 11
+      const sent = Array.from({length: 11}, () => span())
       const started = Date.now()
 
       // #when
-      for (let index = 0; index < total; index += 1) exporter.export(span())
-      await vi.waitFor(
-        () => {
-          const {exported, dropped} = exporter.counts()
-          expect(exported + dropped).toBe(total)
-        },
-        {timeout: WATCHDOG_MS + 5_000, interval: 25},
-      )
+      for (const item of sent) exporter.export(item)
+      await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 11, dropped: 0}), {
+        timeout: WATCHDOG_MS + 5_000,
+        interval: 25,
+      })
 
-      // #then the stalled batch (two spans) is the only loss, every later batch was delivered, and it took the watchdog plus a little
-      expect(exporter.counts()).toEqual({exported: total - 2, dropped: 2})
+      // #then every span arrived once and in order, the cancelled request was closed before the next was made, and it
+      // took the watchdog plus a little
+      expect(target.delivered()).toEqual(sent.map(item => item.spanId))
       expect(Date.now() - started).toBeLessThan(WATCHDOG_MS + 3_000)
-      expect(target.requests()).toBe(1 + Math.ceil((total - 2) / 2))
+      expect(target.stalledOpenAtArrival()).toEqual([0, 0, 0, 0, 0, 0, 0])
       const closing = Date.now()
-      expect(await exporter.close(2_000)).toEqual({exported: total - 2, dropped: 2})
+      expect(await exporter.close(2_000)).toEqual({exported: 11, dropped: 0})
       expect(Date.now() - closing).toBeLessThan(1_000)
     } finally {
       await target.stop()
@@ -1487,124 +1520,569 @@ describe('a collector that keeps the socket active past the watchdog', () => {
     }
   }, 30_000)
 
-  it('trips the breaker and counts everything queued when every request stalls, without waiting on any of them', async () => {
+  it('pauses when every request stalls, without waiting on any of them, and counts every span once', async () => {
     // #given a collector that stalls every request
     const target = await trickler(() => true)
     try {
-      const stopped = vi.fn()
-      const exporter = exporterFor({url: target.url, limits: WATCHDOG_LIMITS, onStopped: stopped})
+      const paused = vi.fn()
+      const exporter = exporterFor({url: target.url, limits: WATCHDOG_LIMITS, onPaused: paused})
       const total = 20
       const started = Date.now()
 
       // #when
       for (let index = 0; index < total; index += 1) exporter.export(span())
-      await vi.waitFor(() => expect(stopped).toHaveBeenCalledTimes(1), {timeout: 3 * WATCHDOG_MS + 8_000, interval: 50})
+      await vi.waitFor(() => expect(paused).toHaveBeenCalledTimes(1), {timeout: 3 * WATCHDOG_MS + 8_000, interval: 50})
 
-      // #then three watchdogs and three cancels (bounded), and the rest counted dropped in one go: every span counted once
+      // #then three watchdogs and three cancels (bounded), and nothing lost yet: it is the same batch each time
       expect(Date.now() - started).toBeLessThan(3 * WATCHDOG_MS + 6_000)
-      expect(exporter.counts()).toEqual({exported: 0, dropped: total})
+      expect(exporter.counts()).toEqual({exported: 0, dropped: 0})
       expect(target.requests()).toBe(3)
+      expect(target.stalledOpenAtArrival()).toEqual([0, 0, 0])
+      // #and shutdown tries once within its bound, then counts the rest: every span once
       expect(await exporter.close(500)).toEqual({exported: 0, dropped: total})
+      expect(target.requests()).toBe(4)
     } finally {
       await target.stop()
     }
   }, 60_000)
 
-  it('gives up on a transport that will not let go: trips the breaker, counts the queue, and never counts a span twice', async () => {
-    // #given a request that cannot be cancelled (its socket survives the cancel) and spans queued behind it
-    const target = await trickler(() => true)
+  it('leaves a transport that will not let go and sends everything through a new one, counting each span once', async () => {
+    // #given a first request that cannot be cancelled (its socket survives the cancel) and spans queued behind it
+    const target = await trickler(index => index === 0)
     try {
-      const stopped = vi.fn()
       const exporter = exporterFor({
         url: target.url,
-        limits: {...WATCHDOG_LIMITS, maxConsecutiveFailures: 50},
-        onStopped: stopped,
+        limits: WATCHDOG_LIMITS,
         testing: {ignoreAgentDestroy: true},
       })
-      const total = 9
+      const sent = Array.from({length: 9}, () => span())
       const started = Date.now()
-      for (let index = 0; index < total; index += 1) exporter.export(span())
+      for (const item of sent) exporter.export(item)
 
       // #when the watchdog fires, then the drain grace (one second) passes
-      await vi.waitFor(() => expect(stopped).toHaveBeenCalledTimes(1), {timeout: WATCHDOG_MS + 4_000, interval: 25})
+      await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 9, dropped: 0}), {
+        timeout: WATCHDOG_MS + 5_000,
+        interval: 25,
+      })
 
-      // #then it stopped in the watchdog plus the grace, everything is counted dropped once, and only one request was ever made
+      // #then the stuck batch was sent again with the rest, beside the one abandoned request and never two live ones
       expect(Date.now() - started).toBeLessThan(WATCHDOG_MS + 3_500)
-      expect(exporter.counts()).toEqual({exported: 0, dropped: total})
-      expect(target.requests()).toBe(1)
-      expect(await exporter.close(500)).toEqual({exported: 0, dropped: total})
+      expect(target.delivered()).toEqual(sent.map(item => item.spanId))
+      expect(target.stalledOpenAtArrival()).toEqual([0, 1, 1, 1, 1, 1])
+
+      // #and a late answer to the abandoned request changes no count and sends nothing
+      target.finishStalled()
+      await sleep(300)
+      expect(exporter.counts()).toEqual({exported: 9, dropped: 0})
+      expect(target.requests()).toBe(6)
+      expect(await exporter.close(500)).toEqual({exported: 9, dropped: 0})
     } finally {
       await target.stop()
     }
   }, 30_000)
 
-  it('does not count the stalled batch again when shutdown arrives while the delegate has not yet let go of it', async () => {
-    // #given a request that cannot be cancelled, so after the watchdog its batch is counted but its slot is still held
-    const target = await trickler(() => true)
+  it('keeps its pauses and counts through two outages on transports that will not let go', async () => {
+    // #given requests that cannot be cancelled while an outage lasts
+    let failing = true
+    const target = await trickler(() => failing)
     try {
+      const paused = vi.fn()
+      const resumed = vi.fn()
       const exporter = exporterFor({
         url: target.url,
-        limits: {...WATCHDOG_LIMITS, maxConsecutiveFailures: 50},
+        limits: {...WATCHDOG_LIMITS, maxBatchSpans: 1, retryPauseMs: 300, maxRetryPauseMs: 300},
+        onPaused: paused,
+        onResumed: resumed,
+        testing: {ignoreAgentDestroy: true},
+      })
+      const outage = async (number: number): Promise<void> => {
+        failing = true
+        for (let index = 0; index < 4; index += 1) exporter.export(span())
+        await vi.waitFor(() => expect(paused).toHaveBeenCalledTimes(number), {
+          timeout: 3 * (WATCHDOG_MS + 1_000) + 3_000,
+          interval: 50,
+        })
+        failing = false
+        await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 4 * number, dropped: 0}), {
+          timeout: 4_000,
+          interval: 25,
+        })
+        expect(resumed).toHaveBeenCalledTimes(number)
+      }
+
+      // #when there are two outages, one after the other
+      await outage(1)
+      await outage(2)
+
+      // #then each took three stuck tries of one span, and then delivered all four
+      expect(target.requests()).toBe(14)
+      expect(await exporter.close(500)).toEqual({exported: 8, dropped: 0})
+    } finally {
+      await target.stop()
+    }
+  }, 60_000)
+
+  it('shuts down during a pause after such a request, within its bound, with every span counted once', async () => {
+    // #given an exporter paused behind requests that cannot be cancelled
+    const target = await trickler(() => true)
+    try {
+      const paused = vi.fn()
+      const exporter = exporterFor({
+        url: target.url,
+        limits: {...WATCHDOG_LIMITS, maxConsecutiveFailures: 1, retryPauseMs: 60_000, maxRetryPauseMs: 60_000},
+        onPaused: paused,
+        testing: {ignoreAgentDestroy: true},
+      })
+      for (let index = 0; index < 6; index += 1) exporter.export(span())
+      await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: WATCHDOG_MS + 3_000, interval: 25})
+      await sleep(1_200)
+
+      // #when
+      const started = Date.now()
+      const counts = await exporter.close(600)
+
+      // #then it made its one try through the new transport and returned near the bound
+      expect(Date.now() - started).toBeLessThan(1_500)
+      expect(target.requests()).toBe(2)
+      expect(counts).toEqual({exported: 0, dropped: 6})
+    } finally {
+      await target.stop()
+    }
+  }, 30_000)
+
+  it('does not count the stalled batch twice when shutdown arrives while the delegate has not yet let go of it', async () => {
+    // #given a request that cannot be cancelled, so after the watchdog its batch is back in the queue but its slot is held
+    const target = await trickler(() => true)
+    try {
+      const paused = vi.fn()
+      const exporter = exporterFor({
+        url: target.url,
+        limits: {...WATCHDOG_LIMITS, maxConsecutiveFailures: 1, retryPauseMs: 60_000, maxRetryPauseMs: 60_000},
+        onPaused: paused,
         testing: {ignoreAgentDestroy: true},
       })
       const total = 6
       for (let index = 0; index < total; index += 1) exporter.export(span())
-      await vi.waitFor(() => expect(exporter.counts().dropped).toBe(2), {timeout: WATCHDOG_MS + 3_000, interval: 10})
+      await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: WATCHDOG_MS + 3_000, interval: 10})
 
       // #when shutdown arrives in that window
       const counts = await exporter.close(500)
 
-      // #then the stalled batch (two spans) is counted once and the four queued behind it once: six in all, not eight
+      // #then every span is counted once: six in all, not eight
       expect(counts).toEqual({exported: 0, dropped: total})
     } finally {
       await target.stop()
     }
   }, 30_000)
 
-  it('does not announce a stop after shutdown has finished, when the grace period for an uncancellable request ends later', async () => {
-    // #given a request that cannot be cancelled, whose watchdog has fired (its batch counted, the grace period running)
+  it('sends nothing after shutdown has finished, when the grace period for an uncancellable request ends later', async () => {
+    // #given a request that cannot be cancelled, whose watchdog has fired (the grace period running)
     const target = await trickler(() => true)
     try {
-      const stopped = vi.fn()
+      const paused = vi.fn()
       const exporter = exporterFor({
         url: target.url,
-        limits: {...WATCHDOG_LIMITS, maxConsecutiveFailures: 50},
-        onStopped: stopped,
+        limits: {...WATCHDOG_LIMITS, maxConsecutiveFailures: 1, retryPauseMs: 60_000, maxRetryPauseMs: 60_000},
+        onPaused: paused,
         testing: {ignoreAgentDestroy: true},
       })
       const total = 4
       for (let index = 0; index < total; index += 1) exporter.export(span())
-      await vi.waitFor(() => expect(exporter.counts().dropped).toBe(2), {timeout: WATCHDOG_MS + 3_000, interval: 10})
+      await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: WATCHDOG_MS + 3_000, interval: 10})
 
       // #when shutdown finishes inside the grace period, and the grace period then runs out
       const counts = await exporter.close(300)
       await sleep(1_500)
 
-      // #then shutdown's own cancellation stands: no stop is announced after close() has returned, and no count moved
+      // #then shutdown's own cancellation stands: nothing more was sent and no count moved
       expect(counts).toEqual({exported: 0, dropped: total})
-      expect(stopped).not.toHaveBeenCalled()
+      expect(target.requests()).toBe(1)
       expect(exporter.counts()).toEqual({exported: 0, dropped: total})
     } finally {
       await target.stop()
     }
   }, 30_000)
 
-  it('counts a span dropped once when shutdown arrives after the watchdog already counted its batch', async () => {
-    // #given the first batch stalls past the watchdog while later ones succeed
+  it('delivers at shutdown what the watchdog put back, counting each span once', async () => {
+    // #given the first batch stalls past the watchdog, and the exporter pauses with it back in the queue
     const target = await trickler(index => index === 0)
     try {
-      const exporter = exporterFor({url: target.url, limits: WATCHDOG_LIMITS})
-      for (let index = 0; index < 4; index += 1) exporter.export(span())
-      await vi.waitFor(() => expect(exporter.counts().dropped).toBe(2), {timeout: WATCHDOG_MS + 3_000, interval: 25})
+      const paused = vi.fn()
+      const exporter = exporterFor({
+        url: target.url,
+        limits: {...WATCHDOG_LIMITS, maxConsecutiveFailures: 1, retryPauseMs: 60_000, maxRetryPauseMs: 60_000},
+        onPaused: paused,
+      })
+      const sent = Array.from({length: 4}, () => span())
+      for (const item of sent) exporter.export(item)
+      await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: WATCHDOG_MS + 3_000, interval: 25})
+      await sleep(200)
 
-      // #when shutdown comes straight after, with the rest possibly in flight
+      // #when shutdown comes during the pause
       const counts = await exporter.close(2_000)
 
-      // #then the stalled batch is not counted again
-      expect(counts.exported + counts.dropped).toBe(4)
-      expect(counts.dropped).toBe(2)
+      // #then every span arrived once
+      expect(counts).toEqual({exported: 4, dropped: 0})
+      expect(target.delivered()).toEqual(sent.map(item => item.spanId))
     } finally {
       await target.stop()
     }
+  }, 30_000)
+})
+
+/** A collector whose answer the test changes while it runs. */
+async function switchable(initial: number): Promise<OtlpSink & {status: number}> {
+  const state = {status: initial}
+  const target = await sink({respond: () => ({status: state.status})})
+  return Object.assign(state, target)
+}
+
+describe('pausing and resuming after a destination fails', () => {
+  // A 503 is retried after about a second by the SDK, which does not fit in this timeout: each try fails at once.
+  const PAUSING = {
+    batchIntervalMs: 10,
+    requestTimeoutMs: 400,
+    maxConsecutiveFailures: 3,
+    retryPauseMs: 200,
+    maxRetryPauseMs: 800,
+    maxBatchSpans: 2,
+  }
+  /** Long enough that nothing in a test sees it end. */
+  const HELD = {...PAUSING, retryPauseMs: 60_000, maxRetryPauseMs: 60_000}
+
+  const idsOf = (requests: readonly SinkRequest[]): string[] =>
+    requests.flatMap(request => spansOf(request).map(item => item.spanId))
+
+  const spans = (count: number, overrides: Parameters<typeof span>[0] = {}): ScrubbedSpan[] =>
+    Array.from({length: count}, () => span(overrides))
+
+  it('pauses at the limit, sends one batch after the pause, and delivers everything once the collector is back', async () => {
+    // #given a collector answering 503, and six spans
+    const target = await switchable(503)
+    const paused = vi.fn()
+    const resumed = vi.fn()
+    const exporter = exporterFor({url: target.url, limits: PAUSING, onPaused: paused, onResumed: resumed})
+    const sent = spans(6)
+    for (const item of sent) exporter.export(item)
+
+    // #when three tries have failed
+    await vi.waitFor(() => expect(paused).toHaveBeenCalledTimes(1), {timeout: 3_000, interval: 5})
+
+    // #then nothing more is sent during the pause, and nothing is counted: the batch is still waiting
+    await sleep(100)
+    expect(target.requests).toHaveLength(3)
+    expect(exporter.counts()).toEqual({exported: 0, dropped: 0})
+
+    // #when the collector recovers
+    target.status = 200
+    await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 6, dropped: 0}), {
+      timeout: 3_000,
+      interval: 10,
+    })
+
+    // #then every span arrived once, in order, and each change was announced once with the counts of the moment
+    expect(idsOf(target.accepted())).toEqual(sent.map(item => item.spanId))
+    expect(paused.mock.calls).toEqual([[{exported: 0, dropped: 0}]])
+    expect(resumed).toHaveBeenCalledTimes(1)
+  }, 15_000)
+
+  it('doubles the pause after each failed try, up to the cap, and announces the pause once', async () => {
+    // #given a collector that never recovers
+    const at: number[] = []
+    const target = await sink({
+      respond: () => {
+        at.push(performance.now())
+        return {status: 503}
+      },
+    })
+    const paused = vi.fn()
+    const resumed = vi.fn()
+    const exporter = exporterFor({url: target.url, limits: PAUSING, onPaused: paused, onResumed: resumed})
+    exporter.export(span())
+
+    // #when the three tries and four paused ones have gone out
+    await vi.waitFor(() => expect(at.length).toBeGreaterThanOrEqual(7), {timeout: 8_000, interval: 10})
+
+    // #then the pauses are 200, 400, 800 and 800 ms (a timer may fire a millisecond or two early)
+    const gaps = at.slice(3, 7).map((time, index) => time - (at[index + 2] as number))
+    expect(gaps[0]).toBeGreaterThanOrEqual(195)
+    expect(gaps[0]).toBeLessThan(380)
+    expect(gaps[1]).toBeGreaterThanOrEqual(395)
+    expect(gaps[1]).toBeLessThan(750)
+    expect(gaps[2]).toBeGreaterThanOrEqual(795)
+    expect(gaps[3]).toBeGreaterThanOrEqual(795)
+    expect(gaps[3]).toBeLessThan(1_400)
+    expect(paused).toHaveBeenCalledTimes(1)
+    expect(resumed).not.toHaveBeenCalled()
+  }, 20_000)
+
+  it('keeps a batch refused for now and delivers it on the next try', async () => {
+    // #given a collector that answers 503 once
+    const target = await sink({respond: n => ({status: n === 1 ? 503 : 200})})
+    const exporter = exporterFor({url: target.url, limits: PAUSING})
+
+    // #when
+    const item = span()
+    exporter.export(item)
+    await vi.waitFor(() => expect(exporter.counts().exported).toBe(1), {timeout: 3_000, interval: 10})
+
+    // #then the same span went twice and is counted once, as exported
+    expect(target.requests.map(request => request.status)).toEqual([503, 200])
+    expect(idsOf(target.accepted())).toEqual([item.spanId])
+    expect(exporter.counts()).toEqual({exported: 1, dropped: 0})
+  })
+
+  it.each([400, 401, 403, 413, 422])('never sends a batch refused with %i again', async status => {
+    // #given a collector that refuses the first request for good
+    const target = await sink({respond: n => ({status: n === 1 ? status : 200})})
+    const exporter = exporterFor({url: target.url, limits: {...PAUSING, maxBatchSpans: 1}})
+    const [refused, accepted] = spans(2)
+
+    // #when
+    exporter.export(refused as ScrubbedSpan)
+    exporter.export(accepted as ScrubbedSpan)
+    await vi.waitFor(() => expect(exporter.counts().exported).toBe(1), {timeout: 3_000, interval: 10})
+
+    // #then
+    expect(target.requests).toHaveLength(2)
+    expect(idsOf(target.accepted())).toEqual([(accepted as ScrubbedSpan).spanId])
+    expect(exporter.counts()).toEqual({exported: 1, dropped: 1})
+  })
+
+  it('tries a revoked token at the pace of the pause, never in a loop', async () => {
+    // #given a collector that refuses the credential, and more spans than three batches
+    const target = await sink({respond: () => ({status: 401})})
+    const exporter = exporterFor({url: target.url, limits: HELD})
+    for (const item of spans(10)) exporter.export(item)
+
+    // #when
+    await sleep(600)
+
+    // #then three requests, three batches gone for good, and the rest waiting
+    expect(target.requests).toHaveLength(3)
+    expect(exporter.counts()).toEqual({exported: 0, dropped: 6})
+  })
+
+  it('gives up on a span after its tries, so one batch that never goes through cannot hold back the rest', async () => {
+    // #given a destination that answers 503 to any request holding one particular span, and 200 to the rest
+    const target = await sink({respond: (_n, request) => ({status: request.text.includes('too-slow') ? 503 : 200})})
+    const exporter = exporterFor({url: target.url, limits: {...PAUSING, maxBatchSpans: 1, maxSpanTries: 4}})
+    const [first, second] = spans(2)
+
+    // #when that span is at the head of the queue
+    exporter.export(span({name: 'too-slow'}))
+    exporter.export(first as ScrubbedSpan)
+    exporter.export(second as ScrubbedSpan)
+    await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 2, dropped: 1}), {timeout: 4_000})
+
+    // #then it was tried four times, then dropped, and the two behind it arrived
+    expect(target.requests.filter(request => request.status === 503)).toHaveLength(4)
+    expect(idsOf(target.accepted())).toEqual([(first as ScrubbedSpan).spanId, (second as ScrubbedSpan).spanId])
+  }, 15_000)
+
+  it('does not use up a span’s tries while the network cannot reach the destination', async () => {
+    // #given a destination that refuses the connection, and a span allowed two tries
+    const gone = await startOtlpSink()
+    const port = Number(new URL(gone.url).port)
+    await gone.stop()
+    const paused = vi.fn()
+    const exporter = exporterFor({
+      url: gone.url,
+      limits: {...PAUSING, retryPauseMs: 50, maxRetryPauseMs: 50, maxSpanTries: 2},
+      onPaused: paused,
+    })
+    const item = span()
+    exporter.export(item)
+
+    // #when many tries have been refused and the destination comes back
+    await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: 3_000, interval: 5})
+    await sleep(500)
+    const target = await sink({port})
+
+    // #then the span arrives
+    await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 1, dropped: 0}), {timeout: 3_000})
+    expect(idsOf(target.accepted())).toEqual([item.spanId])
+  }, 15_000)
+
+  it('keeps the newest spans within the span limit while failing, and counts the oldest as dropped', async () => {
+    // #given a failing collector and a queue of three
+    const target = await switchable(503)
+    const paused = vi.fn()
+    const exporter = exporterFor({
+      url: target.url,
+      limits: {...PAUSING, maxQueueSpans: 3, maxBatchSpans: 1},
+      onPaused: paused,
+    })
+    const sent = spans(6)
+    exporter.export(sent[0] as ScrubbedSpan)
+    await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: 3_000, interval: 5})
+
+    // #when five more spans arrive during the pause, and the collector recovers
+    for (const item of sent.slice(1)) exporter.export(item)
+    expect(exporter.counts()).toEqual({exported: 0, dropped: 3})
+    target.status = 200
+    await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 3, dropped: 3}), {
+      timeout: 3_000,
+      interval: 10,
+    })
+
+    // #then the newest three arrived
+    expect(idsOf(target.accepted())).toEqual(sent.slice(3).map(item => item.spanId))
+  }, 15_000)
+
+  it('drops the oldest to stay inside the byte budget while failing', async () => {
+    // #given a budget that holds two spans of about 10.5 KB, and a failing collector
+    const target = await switchable(503)
+    const paused = vi.fn()
+    const exporter = exporterFor({
+      url: target.url,
+      limits: {...PAUSING, maxQueueBytes: 22_000, maxBatchSpans: 1},
+      onPaused: paused,
+    })
+    const sent = spans(4, {attributes: {'gen_ai.input.messages': 'x'.repeat(10_000)}})
+    exporter.export(sent[0] as ScrubbedSpan)
+    await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: 3_000, interval: 5})
+
+    // #when
+    for (const item of sent.slice(1)) exporter.export(item)
+    target.status = 200
+    await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 2, dropped: 2}), {
+      timeout: 3_000,
+      interval: 10,
+    })
+
+    // #then
+    expect(idsOf(target.accepted())).toEqual(sent.slice(2).map(item => item.spanId))
+  }, 15_000)
+
+  it('does not wait for the pause at shutdown: one try, then the rest is dropped', async () => {
+    // #given a paused exporter whose pause is a minute long, the collector still down
+    const target = await sink({respond: () => ({status: 503})})
+    const paused = vi.fn()
+    const exporter = exporterFor({url: target.url, limits: HELD, onPaused: paused})
+    for (const item of spans(8)) exporter.export(item)
+    await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: 3_000, interval: 5})
+
+    // #when
+    const started = Date.now()
+    const counts = await exporter.close(5_000)
+
+    // #then
+    expect(Date.now() - started).toBeLessThan(1_500)
+    expect(target.requests).toHaveLength(4)
+    expect(counts).toEqual({exported: 0, dropped: 8})
+  })
+
+  it('delivers what waited when the collector is back by shutdown, though the pause has not ended', async () => {
+    // #given a paused exporter
+    const target = await switchable(503)
+    const paused = vi.fn()
+    const resumed = vi.fn()
+    const exporter = exporterFor({url: target.url, limits: HELD, onPaused: paused, onResumed: resumed})
+    const sent = spans(8)
+    for (const item of sent) exporter.export(item)
+    await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: 3_000, interval: 5})
+
+    // #when the collector recovers and the exporter closes
+    target.status = 200
+    const counts = await exporter.close(3_000)
+
+    // #then
+    expect(counts).toEqual({exported: 8, dropped: 0})
+    expect(idsOf(target.accepted())).toEqual(sent.map(item => item.spanId))
+    expect(resumed).toHaveBeenCalledTimes(1)
+  })
+
+  it('sends nothing after close, though the pause would have ended', async () => {
+    // #given a paused exporter
+    const target = await switchable(503)
+    const paused = vi.fn()
+    const exporter = exporterFor({url: target.url, limits: PAUSING, onPaused: paused})
+    exporter.export(span())
+    await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: 3_000, interval: 5})
+    await exporter.close(1_000)
+    const atClose = target.requests.length
+
+    // #when
+    target.status = 200
+    await sleep(600)
+
+    // #then
+    expect(target.requests).toHaveLength(atClose)
+    expect(exporter.counts()).toEqual({exported: 0, dropped: 1})
+  })
+})
+
+describe('an outage and recovery, end to end against a local server', () => {
+  const OUTAGE = {
+    batchIntervalMs: 10,
+    requestTimeoutMs: 400,
+    maxConsecutiveFailures: 3,
+    retryPauseMs: 150,
+    maxRetryPauseMs: 600,
+  }
+
+  const arrived = (...targets: OtlpSink[]): string[] =>
+    targets.flatMap(target => target.accepted().flatMap(request => spansOf(request).map(item => item.name)))
+
+  it('200, then 503 for a while, then 200 again: every span arrives, in order', async () => {
+    // #given a healthy collector
+    let status = 200
+    const target = await sink({respond: () => ({status})})
+    const resumed = vi.fn()
+    const exporter = exporterFor({url: target.url, limits: OUTAGE, onResumed: resumed})
+    const refused = (): number => target.requests.filter(item => item.status === 503).length
+    let next = 0
+    const emit = (count: number): void => {
+      for (let index = 0; index < count; index += 1) {
+        next += 1
+        exporter.export(span({name: `span-${next}`}))
+      }
+    }
+    emit(3)
+    await vi.waitFor(() => expect(exporter.counts().exported).toBe(3), {timeout: 3_000, interval: 10})
+
+    // #when it answers 503 while spans keep coming, past two pauses, and then answers 200 again
+    status = 503
+    emit(3)
+    await vi.waitFor(() => expect(refused()).toBeGreaterThanOrEqual(3), {timeout: 3_000, interval: 5})
+    emit(3)
+    // Two more tries, each after a pause (the old code never makes them: it has given up).
+    await sleep(700)
+    emit(3)
+    status = 200
+    await vi.waitFor(() => expect(exporter.counts().exported).toBe(12), {timeout: 5_000, interval: 10})
+    emit(2)
+    const counts = await exporter.close(3_000)
+
+    // #then
+    expect(arrived(target)).toEqual(Array.from({length: 14}, (_, index) => `span-${index + 1}`))
+    expect(counts).toEqual({exported: 14, dropped: 0})
+    expect(resumed).toHaveBeenCalledTimes(1)
+  }, 30_000)
+
+  it('server fully down (connection refused) past the queue limit: the newest arrive once it is back', async () => {
+    // #given a healthy collector, and a queue of four
+    const before = await sink()
+    const port = Number(new URL(before.url).port)
+    const exporter = exporterFor({url: before.url, limits: {...OUTAGE, maxQueueSpans: 4}})
+    exporter.export(span({name: 'span-1'}))
+    exporter.export(span({name: 'span-2'}))
+    await vi.waitFor(() => expect(exporter.counts().exported).toBe(2), {timeout: 3_000, interval: 10})
+
+    // #when the server goes away and eight more spans arrive
+    await before.stop()
+    exporter.export(span({name: 'span-3'}))
+    // Long enough for three tries to be refused.
+    await sleep(500)
+    for (let n = 4; n <= 10; n += 1) exporter.export(span({name: `span-${n}`}))
+    await sleep(500)
+    const after = await sink({port})
+    await vi.waitFor(() => expect(exporter.counts().exported).toBe(6), {timeout: 5_000, interval: 10})
+
+    // #then the four newest were delivered, and the four older ones are counted as dropped
+    expect(arrived(before)).toEqual(['span-1', 'span-2'])
+    expect(arrived(after)).toEqual(['span-7', 'span-8', 'span-9', 'span-10'])
+    expect(await exporter.close(1_000)).toEqual({exported: 6, dropped: 4})
   }, 30_000)
 })

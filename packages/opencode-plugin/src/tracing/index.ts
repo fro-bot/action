@@ -122,8 +122,14 @@ export async function startTracing(
     headers: local ? settings.headers : {},
     // Action mode only: a local collector did not ask for the header.
     reportCounts: !local,
-    onStopped: () => {
-      log('tracing stopped exporting after repeated failures')
+    // Counts only: no error text, which can carry the destination or the credential.
+    onPaused: ({exported, dropped}) => {
+      log(
+        `tracing paused after repeated failed exports, will try again (exported ${exported} spans, dropped ${dropped})`,
+      )
+    },
+    onResumed: ({exported, dropped}) => {
+      log(`tracing resumed (exported ${exported} spans, dropped ${dropped})`)
     },
   })
   // Snapshots pending export are counted apart from the exporter's queue; the pipeline frees each as its span leaves.
