@@ -45,6 +45,7 @@ import {createChannelQueue} from '../packages/gateway/src/execute/queue.js'
 import {recoverStaleRuns} from '../packages/gateway/src/execute/recovery.js'
 import {createRepoQuiescenceChecker} from '../packages/gateway/src/execute/repo-quiescence.js'
 import {launchWork} from '../packages/gateway/src/execute/run.js'
+import {toRuntimeLogger} from '../packages/gateway/src/execute/runtime-logger.js'
 import {isRunOwnedByThisProcess} from '../packages/gateway/src/execute/stranded-run-sweep.js'
 import {createWorkspaceClient} from '../packages/gateway/src/workspace-api/client.js'
 
@@ -583,7 +584,7 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
         holder_id: 'discord-gateway',
         details: {},
       },
-      silentLogger as unknown as Parameters<typeof createRun>[4],
+      toRuntimeLogger(silentLogger),
     )
     const lockKey = getLockKey(store.config, 'acme/widget')
     if (!lockKey.success) throw lockKey.error
