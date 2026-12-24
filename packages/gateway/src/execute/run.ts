@@ -681,6 +681,11 @@ const SERVER_UNCONFIRMED_REPLY =
   'The workspace could not confirm that OpenCode stopped after this task, so this repository stays reserved while it retries. If that persists, the operator needs to restart the workspace container.'
 const SERVER_UNCONFIRMED_AFTER_FAILURE_REPLY =
   'The task failed, and the workspace could not confirm that OpenCode stopped. This repository stays reserved while it retries. If that persists, the operator needs to restart the workspace container.'
+// The same two once the gateway is shutting down: this process will not retry.
+const UNCONFIRMED_ON_RESTART_REPLY =
+  'The service is restarting, and the workspace could not confirm that OpenCode stopped. This repository may stay reserved for a while. If it stays busy, the operator needs to restart the workspace container.'
+const INTERRUPTED_UNCONFIRMED_REPLY =
+  'The task was interrupted because the service is restarting, and the workspace could not confirm that OpenCode stopped. This repository may stay reserved for a while, so re-send your request later. If it stays busy, the operator needs to restart the workspace container.'
 
 // ---------------------------------------------------------------------------
 // Gateway in-flight set — every run this module has started and not seen settle
@@ -1383,6 +1388,11 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // A lower bound: computed before the terminal write's retries, which delay the hold's real start.
       quarantineHoldUntil: new Date(Date.now() + QUARANTINE_HOLD_WINDOW_MS).toISOString(),
     })
+    /**
+     * Whether this gateway has begun shutting down. A deploy restarts the workspace at the same time, so a run can lose
+     * its server before `shutdownSignal` aborts it.
+     */
+    const isShutDown = (): boolean => deps.isShuttingDown?.() === true || deps.shutdownSignal?.aborted === true
     /** Start the hold of a quarantined run: it owns the heartbeat, the lock and the slot from here. */
     const holdUntilServerStopped = (server: RunServer, heldLockEtag: string): void => {
       scheduleQuarantineRelease({
@@ -2013,7 +2023,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       //   'delegated' → controller deleted the status (or typing-only); flush via sink as normal.
       appendProvenanceLineToBuffer()
       // In the buffer, so it reaches both transports with the answer.
-      if (quarantined) replySink.append(`\n\n${SERVER_UNCONFIRMED_REPLY}`)
+      if (quarantined) replySink.append(`\n\n${isShutDown() ? UNCONFIRMED_ON_RESTART_REPLY : SERVER_UNCONFIRMED_REPLY}`)
       const finalText = replySink.buffered()
       const answerResult = await statusSink.resolveToAnswer(finalText)
       if (answerResult.transition === 'delegated') {
@@ -2065,8 +2075,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         wasCancelled === true ? 'run: execution aborted by operator cancel' : 'run: execution failed',
       )
 
-      // A gateway shutdown ended the run, whatever error that surfaced as.
-      const wasShutDown = deps.shutdownSignal?.aborted === true
+      // A gateway shutdown ended the run, whatever error that surfaced as. Read once, so the record and the reply agree.
+      // An operator cancel keeps its own outcome.
+      const wasShutDown = isShutDown()
 
       // A server only exists once the lock is held, so the etag is set whenever there is a stop to confirm.
       if (serverStop.confirmed === false && runServer !== undefined && lockEtag !== null) {
@@ -2083,12 +2094,13 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
         statusSink.setReaction('failed')
 
-        const quarantineFailureKind = extractRunCoreKind(execError)
+        const interrupted = wasShutDown && wasCancelled === false
+        const quarantineFailureKind = interrupted ? undefined : extractRunCoreKind(execError)
         // failureKind and, for a provider failure, the wire reason: built once so the 412 retry below
         // (which reuses this patch) persists the reason exactly like the first attempt.
         const quarantineDetailsPatch: Record<string, unknown> = {
           ...quarantineHoldPatch(),
-          ...failureDetailsPatch(execError),
+          ...(interrupted ? undefined : failureDetailsPatch(execError)),
         }
         // The heartbeat is deliberately still running here, so its ticks keep moving the stored ETag under this
         // write: the retrying helper re-reads and retries with a fresh one, so the quarantine flag is not silently
@@ -2136,7 +2148,13 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         void deps.operatorPushDispatcher?.dispatchRunFailed(runId, toOperatorFailureKind(quarantineFailureKind))
 
         const quarantineMessage = withProvenanceLine(
-          startFailure === undefined ? SERVER_UNCONFIRMED_AFTER_FAILURE_REPLY : formatStartFailureReply(startFailure),
+          wasShutDown
+            ? interrupted
+              ? INTERRUPTED_UNCONFIRMED_REPLY
+              : UNCONFIRMED_ON_RESTART_REPLY
+            : startFailure === undefined
+              ? SERVER_UNCONFIRMED_AFTER_FAILURE_REPLY
+              : formatStartFailureReply(startFailure),
         )
         const quarantineReplyResult = await statusSink.resolveToFailure(quarantineMessage).catch((error: unknown) => {
           logger.warn(
@@ -2304,7 +2322,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
         // Transition to FAILED (best-effort), carrying the classified failure kind
         // atomically with the phase write so the operator projections can read it back.
-        // A shutdown's abort surfaces as a timeout, which the record must not claim: like startup recovery, say nothing.
+        // A shutdown surfaces as a timeout or a lost server, which the record must not claim: like startup recovery, say
+        // nothing.
         const inFlightFailureKind = wasShutDown ? undefined : extractRunCoreKind(execError)
         const inFlightDetailsPatch = wasShutDown ? undefined : failureDetailsPatch(execError)
         const inFlightFailedOptions =

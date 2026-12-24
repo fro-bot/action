@@ -6,7 +6,6 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {abortRegistry} from './abort-registry.js'
 import {createConcurrencyRegistry} from './concurrency.js'
 import {createChannelQueue} from './queue.js'
-import {RunCoreError} from './run-core-shared.js'
 import {
   awaitLaunchWorkRun,
   buildMockRunState,
@@ -20,6 +19,10 @@ import {
   mockRuntime,
   setupHappyPath,
 } from './test-helpers.js'
+
+// The class `run.ts` sees (test-helpers mocks the module). A static import here gets the real one instead, which
+// `instanceof` does not match, so the failure would be classified as unknown.
+const {RunCoreError} = await import('./run-core-shared.js')
 
 // ---------------------------------------------------------------------------
 // One OpenCode server per run: started under the repo lock, stopped on every way out, and the lock released only
@@ -158,6 +161,16 @@ describe('a shutdown sees every run', () => {
     await waiting.drained
   })
 })
+
+/** A gateway that begins shutting down during the turn, which then fails before anything aborts it. */
+async function launchFailingDuringShutdown(overrides: Partial<RunMentionDeps> = {}) {
+  let shuttingDown = false
+  mockRunOpenCodeCoreV2.mockImplementation(async () => {
+    shuttingDown = true
+    throw new RunCoreError('stream-ended', 'lost')
+  })
+  return launch({isShuttingDown: () => shuttingDown, shutdownSignal: new AbortController().signal, ...overrides})
+}
 
 describe('the run’s OpenCode server', () => {
   beforeEach(() => {
@@ -369,7 +382,105 @@ describe('the run’s OpenCode server', () => {
     expect(lockReleases()).toBe(1)
   })
 
+  it.each(['stopped', 'exited'] as const)(
+    'reports a server lost while shutting down, before the abort, as an interruption (stop: %s)',
+    async outcome => {
+      // #given a deploy: the workspace ends the server before the gateway aborts its runs
+      const {request} = await launchFailingDuringShutdown({stopOpencode: makeStopOpencodeFn(outcome)})
+
+      // #then
+      expect(replies(request)).toMatch(/interrupted because the service is restarting/)
+      expect(replies(request)).not.toMatch(/failed|stopped unexpectedly|closed unexpectedly/)
+      expect(phases()).toContain('FAILED')
+      expect(patchFor('FAILED')).toBeUndefined()
+      expect(lockReleases()).toBe(1)
+    },
+  )
+
+  it('reports the same failure as itself when not shutting down', async () => {
+    // #given
+    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('stream-ended', 'lost'))
+
+    // #when
+    const {request} = await launch({isShuttingDown: () => false})
+
+    // #then
+    expect(replies(request)).toMatch(/The task stream closed unexpectedly/)
+    expect(replies(request)).not.toMatch(/restarting/)
+    expect(patchFor('FAILED')).toMatchObject({failureKind: 'stream-ended'})
+  })
+
+  it('keeps a cancel’s own outcome while shutting down', async () => {
+    // #given
+    mockRunOpenCodeCoreV2.mockImplementation(async ({runId = ''}) => {
+      abortRegistry.abort(runId, 'operator cancel')
+      throw new RunCoreError('timeout', 'aborted')
+    })
+
+    // #when
+    const {request} = await launch({isShuttingDown: () => true})
+
+    // #then
+    expect(phases()).toContain('CANCELLED')
+    expect(phases()).not.toContain('FAILED')
+    expect(replies(request)).toBe('')
+  })
+
   describe('a stop that cannot be confirmed', () => {
+    const thread = (held: Awaited<ReturnType<typeof launchHeld>>): string =>
+      replies(held.request) + held.request._replySink._appended.join('')
+
+    it.each([
+      {
+        turn: 'a failed turn',
+        says: /interrupted because the service is restarting/,
+        neverSays: /retries|The task failed/,
+        phase: 'FAILED',
+      },
+      {
+        turn: 'a completed turn',
+        says: /The service is restarting/,
+        neverSays: /retries|The task failed|interrupted/,
+        phase: 'COMPLETED',
+      },
+      {
+        turn: 'a cancelled turn',
+        says: /The service is restarting/,
+        neverSays: /retries|The task failed|interrupted/,
+        phase: 'FAILED',
+      },
+    ])('while shutting down, holds after $turn and promises no retries', async ({turn, says, neverSays, phase}) => {
+      // #given
+      mockRunOpenCodeCoreV2.mockImplementation(async ({runId = ''}) => {
+        if (turn === 'a completed turn') return
+        if (turn === 'a cancelled turn') abortRegistry.abort(runId, 'operator cancel')
+        throw new RunCoreError('session-error', 'boom')
+      })
+
+      // #when
+      const held = await launchHeld({isShuttingDown: () => true})
+
+      // #then the hold is unchanged
+      expect(patchFor(phase)).toMatchObject({quarantined: true})
+      expect(lockReleases()).toBe(0)
+      // #and the thread is told about the restart, not about retries; only a failure is called an interruption
+      expect(thread(held)).toMatch(says)
+      expect(thread(held)).toMatch(/restart the workspace container/)
+      expect(thread(held)).not.toMatch(neverSays)
+    })
+
+    it('records no failure kind for a run held while shutting down', async () => {
+      // #given
+      mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'boom'))
+
+      // #when
+      await launchHeld({isShuttingDown: () => true})
+
+      // #then
+      expect(patchFor('FAILED')).toMatchObject({quarantined: true})
+      expect(patchFor('FAILED')).not.toHaveProperty('failureKind')
+    })
+
     it('keeps the lock after a cancel during the start', async () => {
       // #given a start that never answers, cancelled, with a stop the workspace cannot confirm
       const startOpencode = vi.fn<RunMentionDeps['startOpencode']>(async ({runId}) => {
