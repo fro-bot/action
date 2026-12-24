@@ -68,6 +68,9 @@ services:
       # live-status (default): posts a single live status message + typing indicator while the agent works.
       # typing-only: shows only the typing indicator (quieter; no status message).
       # GATEWAY_STATUS_MODE: live-status
+      # Optional — how many tasks may run at once (default 2). Each has its own OpenCode server in the
+      # workspace container: read "Memory" in deploy/README.md before raising it.
+      # GATEWAY_MAX_CONCURRENT_RUNS: 2
       HTTPS_PROXY: http://mitmproxy:8080
       HTTP_PROXY: http://mitmproxy:8080
       NO_PROXY: workspace,localhost,127.0.0.1

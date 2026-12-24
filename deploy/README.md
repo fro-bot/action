@@ -725,6 +725,21 @@ GATEWAY_STATUS_MODE=typing-only
 
 Absent or empty → `live-status` applies.
 
+## Memory
+
+Each running task has its own OpenCode server in the `workspace` container, about 160–220 MiB when idle. None runs between tasks.
+
+Peak anonymous memory, measured with the built image at 1 GiB, no swap, 1 CPU, a fake model provider and small repositories:
+
+| Tasks working at once | Peak          | Kernel out-of-memory kill |
+| --------------------- | ------------- | ------------------------- |
+| 2                     | 824–840 MiB   | none in 4 tries           |
+| 3                     | 1002–1011 MiB | in 3 of 4 tries           |
+
+Real transcripts and repositories need more, so treat these as a minimum. When the kernel kills a server, that task fails with a message and the others carry on.
+
+`GATEWAY_MAX_CONCURRENT_RUNS` (on the `gateway` service, default `2`) sets how many tasks run at once. Raise it only together with the memory the `workspace` container may use. A mention over the limit is refused with the "at capacity" reply, not queued; only a channel that already has mentions waiting keeps queuing them.
+
 ## Persistent Volumes
 
 The stack uses two named Docker volumes that survive container recreation and daemon upgrades:

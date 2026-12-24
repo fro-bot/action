@@ -9,6 +9,7 @@ import {isIP} from 'node:net'
 
 import {GatewayIntentBits} from 'discord.js'
 import {Effect, Either} from 'effect'
+import {DEFAULT_MAX_CONCURRENT_RUNS} from './execute/concurrency.js'
 import {totalRecoveryBudgetMs} from './execute/recovery-budget.js'
 import {loadObjectStoreSettings} from './object-store-config.js'
 import {readMultilineSecret, readOptionalMultilineSecret, readOptionalSecret, readSecret} from './secrets.js'
@@ -451,7 +452,7 @@ export function loadGatewayConfig(): GatewayConfig {
   const triggerRoleId = readOptionalSecret('GATEWAY_TRIGGER_ROLE_ID')
   const binderAllowlist = parseBinderAllowlist(readOptionalMultilineSecret('GATEWAY_BINDER_ALLOWLIST'))
 
-  const rawMaxConcurrent = readOptionalSecret('GATEWAY_MAX_CONCURRENT_RUNS') ?? '3'
+  const rawMaxConcurrent = readOptionalSecret('GATEWAY_MAX_CONCURRENT_RUNS') ?? String(DEFAULT_MAX_CONCURRENT_RUNS)
   if (/^[1-9]\d*$/.test(rawMaxConcurrent) === false) {
     throw new Error(`Invalid GATEWAY_MAX_CONCURRENT_RUNS value: "${rawMaxConcurrent}" (must be a positive integer)`)
   }

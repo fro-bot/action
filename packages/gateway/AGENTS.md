@@ -249,7 +249,7 @@ Both ports are loopback-bound inside the sandbox network. The egress proxy (`mit
 
 Each channel runs tasks serially via a per-channel FIFO queue. When a mention arrives:
 
-- **cap** — global `GATEWAY_MAX_CONCURRENT_RUNS` limit reached → terminal "at capacity, try again shortly" reply. No queue entry is created.
+- **cap** — global `GATEWAY_MAX_CONCURRENT_RUNS` limit reached (default `DEFAULT_MAX_CONCURRENT_RUNS`, 2: each run has its own OpenCode server, so the workspace's memory bounds it) → terminal "at capacity, try again shortly" reply. No queue entry is created. Checked before **busy**, so it also answers a mention in a channel with a running task and nothing queued.
 - **busy** — this channel already has an active run → the new task is enqueued (up to the per-channel queue depth). The user receives a "Queued" ack and the task starts automatically when the current run finishes.
 - **pending work present** — even if a slot appears free, a new mention is enqueued rather than starting immediately, so older queued work is never leapfrogged.
 - **waiting** — the repo lock is held by another run → "another task in progress for this repo, try again when it completes".

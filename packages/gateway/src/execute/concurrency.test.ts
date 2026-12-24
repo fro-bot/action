@@ -3,8 +3,17 @@ import {describe, expect, it} from 'vitest'
 import {createConcurrencyRegistry, DEFAULT_MAX_CONCURRENT_RUNS} from './concurrency.js'
 
 describe('createConcurrencyRegistry', () => {
-  it('exports DEFAULT_MAX_CONCURRENT_RUNS = 3', () => {
-    expect(DEFAULT_MAX_CONCURRENT_RUNS).toBe(3)
+  it('allows two runs at once by default', () => {
+    // #given
+    const registry = createConcurrencyRegistry()
+
+    // #then
+    expect(DEFAULT_MAX_CONCURRENT_RUNS).toBe(2)
+    expect([registry.tryAcquire('ch-1'), registry.tryAcquire('ch-2'), registry.tryAcquire('ch-3')]).toEqual([
+      'ok',
+      'ok',
+      'cap',
+    ])
   })
 
   it('allows acquisition up to max (global cap)', () => {

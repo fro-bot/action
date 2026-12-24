@@ -1989,7 +1989,7 @@ describe('loadGatewayConfig — webhook secret, presence channel, http port', ()
     })
   })
 
-  it('defaults maxConcurrentRuns to 3 when GATEWAY_MAX_CONCURRENT_RUNS is unset', () => {
+  it('defaults maxConcurrentRuns to 2 when GATEWAY_MAX_CONCURRENT_RUNS is unset', () => {
     // #given
     setRequiredEnv()
 
@@ -1997,7 +1997,7 @@ describe('loadGatewayConfig — webhook secret, presence channel, http port', ()
     const config = loadGatewayConfig()
 
     // #then
-    expect(config.maxConcurrentRuns).toBe(3)
+    expect(config.maxConcurrentRuns).toBe(2)
   })
 
   it('reads GATEWAY_MAX_CONCURRENT_RUNS from env', () => {
