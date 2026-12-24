@@ -225,6 +225,7 @@ jobs:
           bunx vitest run --testTimeout=30000 --hookTimeout=60000 \
             apps/workspace-agent/src/opencode-server-v2.integration.test.ts \
             packages/gateway/src/execute/run-core-v2.e2e.test.ts \
+            scripts/gateway-workspace-server.e2e.test.ts \
             packages/runtime/src/agent/server-v2.integration.test.ts \
             src/harness/phases/execute-v2.integration.test.ts \
             src/harness/phases/key-proxy.integration.test.ts \

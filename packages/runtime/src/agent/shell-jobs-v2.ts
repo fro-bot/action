@@ -12,8 +12,8 @@ import {isShellLedgerKey, shellIdFromLedgerKey} from './ownership-ledger.js'
  * server. See `shell-notice.ts` for what a background shell is.
  *
  * This is ownership bookkeeping (what the ledger shows, what `waitReason` says), not a release decision. A run is
- * released on the directory staying quiet (`directory-quiescence-v2.ts`), and a stop kills whatever shells the directory
- * shows (`root-stop-v2.ts`), owned or not.
+ * complete on the directory staying quiet (`directory-quiescence-v2.ts`), and a stop ends whatever shells the directory
+ * shows, owned or not.
  */
 
 /** The three shell calls these functions need; the real V2 client satisfies it. */

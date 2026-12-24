@@ -1540,7 +1540,7 @@ describe('early-abort gates terminalize to FAILED', () => {
         holder: {holder_id: 'other-gateway'} as never,
         confirmation: {
           kind: 'busy',
-          source: 'opencode-session-status',
+          source: 'workspace-server-stop',
           directory: '/d',
           checkedAt: 't',
           sessionIds: ['s'],

@@ -61,6 +61,8 @@ function makeDeps(overrides?: Partial<FroBotDeps>): FroBotDeps {
       recover: vi.fn(),
       listBackups: vi.fn(),
       deleteBackup: vi.fn(),
+      startOpencode: vi.fn(),
+      stopOpencode: vi.fn(),
     },
     installUrl: 'https://github.com/apps/fro-bot-agent/installations/new',
     logger: {info: vi.fn(), warn: vi.fn(), error: vi.fn()},
@@ -141,8 +143,8 @@ describe('/fro-bot recover-checkout — authorization', () => {
   })
 
   it.each([
-    ['workspace-busy', /still shows running sessions/],
-    ['workspace-unknown', /could not be confirmed/],
+    ['workspace-busy', /its run is still active/],
+    ['workspace-unknown', /could not confirm that the old run’s OpenCode server stopped/],
   ] as const)(
     '%s: named blocked reply, passes the shared checker, and never reaches the workspace recovery endpoints',
     async (reason, pattern) => {

@@ -501,7 +501,7 @@ export function loadGatewayConfig(): GatewayConfig {
     )
   }
 
-  // Soft warning: automatic recovery of a dirty checkout needs the quiescence check plus every workspace
+  // Soft warning: automatic recovery of a dirty checkout needs two token mints plus every workspace
   // call at its ceiling (execute/recovery-budget.ts) left in the run's budget. A shorter hard ceiling
   // is valid, but the feature can then never run, and a dirty checkout is refused as before.
   const recoveryBudgetMs = totalRecoveryBudgetMs()

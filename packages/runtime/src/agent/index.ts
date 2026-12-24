@@ -42,7 +42,6 @@ export {
   DIRECTORY_QUIESCENCE_MIN_SPAN_MS,
   DIRECTORY_QUIESCENCE_READ_TIMEOUT_MS,
   DIRECTORY_QUIESCENCE_REQUIRED_OBSERVATIONS,
-  listActiveSessionIdsInDirectoryV2,
   observeDirectoryV2,
   ownedSessionIdsOf,
 } from './directory-quiescence-v2.js'

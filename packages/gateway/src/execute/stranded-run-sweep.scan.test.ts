@@ -43,7 +43,13 @@ function makePass(config: CoordinationConfig, repos: readonly string[], logger: 
       coordinationConfig: config,
       identity: 'gw',
       bindingsStore: makeBindings(repos),
-      checkRepoQuiescence: vi.fn(),
+      // the dead run's server is confirmed stopped
+      checkRepoQuiescence: vi.fn().mockResolvedValue({
+        kind: 'clear',
+        source: 'workspace-server-stop',
+        directory: '/workspace/repos/acme/fast',
+        checkedAt: '2026-04-24T18:00:00.000Z',
+      }),
       resolveThread: vi.fn().mockResolvedValue(null),
       logger,
     },

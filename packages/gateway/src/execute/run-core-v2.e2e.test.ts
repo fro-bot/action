@@ -13,7 +13,7 @@
  *
  * Two more runs background a short `shell` job (bgshell probes p20 and p22): one completes after the job's notice and
  * the root turn it wakes, with the job's marker written; the other hits the wall-clock deadline while draining, and the
- * job is killed by `DELETE /api/shell/:id` before it can write its marker.
+ * server stop that follows kills the job before it can write its marker.
  *
  * A run on the workspace's own config has a Code Mode script start an `agent()` child, which outlasts the inactivity
  * window and raises an approval: the run waits for it, routes the approval, and keeps its text out of the reply.
@@ -220,6 +220,7 @@ interface StockServer {
   /** The loopback base URL and bearer, for a call the gateway never makes (reading the saved-permission store). */
   readonly baseUrl: string
   readonly authorization: string
+  readonly shutdown: () => Promise<unknown>
 }
 
 /**
@@ -274,7 +275,14 @@ async function startStockServer(
     baseUrl: server.url,
     headers: {authorization: server.authorizationHeader()},
   })
-  return {repo, provider, client, baseUrl: server.url, authorization: server.authorizationHeader()}
+  return {
+    repo,
+    provider,
+    client,
+    baseUrl: server.url,
+    authorization: server.authorizationHeader(),
+    shutdown: async () => server.shutdown(),
+  }
 }
 
 /** A coordinator that answers every approval `once` through the same reply route the gateway uses. */
@@ -425,7 +433,7 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
     expect(await stock.client.listShells({directory: stock.repo})).toEqual({success: true, data: []})
   }, 120_000)
 
-  it('kills the backgrounded shell at the wall-clock deadline: no marker is written', async () => {
+  it('a server stop after the wall-clock deadline kills the backgrounded shell: no marker is written', async () => {
     // #given — an 8 s job and a 4 s deadline
     let marker = ''
     const stock = await startStockServer(repo => {
@@ -457,14 +465,13 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
     )
     clearTimeout(deadline)
 
-    // #then — a drain that ran out of time. The kill's error notice woke the root; the stop interrupted it and the
-    // directory then stayed quiet for the whole window, so the stop is confirmed and the run is not quarantined.
+    // #then — a drain that ran out of time, with the job still running: the core stops nothing itself
     expect(outcome).toBeInstanceOf(RunCoreError)
     expect((outcome as RunCoreError).kind).toBe('drain-timeout')
-    expect((outcome as RunCoreError).quarantined).toBe(false)
-    expect(await stock.client.listShells({directory: stock.repo})).toEqual({success: true, data: []})
+    expect(existsSync(marker)).toBe(false)
 
-    // #when — long enough for the job to have finished had it been left alone
+    // #when — the run's server is stopped, then long enough for the job to have finished had it been left alone
+    await stock.shutdown()
     await sleep(8_000)
 
     // #then

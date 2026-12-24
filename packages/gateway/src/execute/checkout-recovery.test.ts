@@ -11,13 +11,7 @@ import {describe, expect, it, vi} from 'vitest'
 import {INSTALLATION_TOKEN_MINT_TIMEOUT_MS} from '../github/app-client.js'
 import {totalRecoveryCeilingMs} from '../workspace-api/client.js'
 import {settleAmbiguousRecovery, totalRecoveryBudgetMs, tryAutoRecoverDirtyCheckout} from './checkout-recovery.js'
-import {REPO_QUIESCENCE_TIMEOUT_MS} from './recovery-budget.js'
-import {
-  DEFAULT_BACKUP_ID,
-  DEFAULT_PREVIEW_FINGERPRINT,
-  makeQuiescenceFn,
-  makeRecoveryPreviewData,
-} from './test-helpers.js'
+import {DEFAULT_BACKUP_ID, DEFAULT_PREVIEW_FINGERPRINT, makeRecoveryPreviewData} from './test-helpers.js'
 
 const REQUEST: AutoRecoverRequest = {
   owner: 'acme',
@@ -40,26 +34,22 @@ function recoverOk(): ExecuteRecoveryResult {
 
 function makeDeps(
   overrides: {
-    readonly quiescence?: ReturnType<typeof makeQuiescenceFn>
     readonly preview?: ReturnType<typeof vi.fn>
     readonly recover?: ReturnType<typeof vi.fn>
     readonly listBackups?: ReturnType<typeof vi.fn>
   } = {},
 ) {
-  const checkRepoQuiescence = overrides.quiescence ?? makeQuiescenceFn('clear')
   const previewRecovery = overrides.preview ?? vi.fn().mockResolvedValue(ok(makeRecoveryPreviewData()))
   const recover = overrides.recover ?? vi.fn().mockResolvedValue(ok(recoverOk()))
   const listBackups = overrides.listBackups ?? vi.fn().mockResolvedValue(ok({kind: 'ok', backups: [], totalBytes: 0}))
   const logger = makeLogger()
   return {
     deps: {
-      checkRepoQuiescence: checkRepoQuiescence as never,
       previewRecovery: previewRecovery as never,
       recover: recover as never,
       listBackups: listBackups as never,
       logger,
     },
-    checkRepoQuiescence,
     previewRecovery,
     recover,
     listBackups,
@@ -80,24 +70,18 @@ async function run(
 }
 
 describe('tryAutoRecoverDirtyCheckout: the happy sequence', () => {
-  it('checks quiescence, previews, then recovers with the preview fingerprint and the run id', async () => {
+  it('previews, then recovers with the preview fingerprint and the run id', async () => {
     // #given / #when
     const {outcome, h} = await run()
 
     // #then
     expect(outcome).toEqual({kind: 'recovered', backupId: DEFAULT_BACKUP_ID})
-    expect(h.checkRepoQuiescence).toHaveBeenCalledOnce()
-    expect(h.checkRepoQuiescence.mock.calls[0]?.[0]).toMatchObject({repo: 'acme/widget'})
     expect(h.previewRecovery).toHaveBeenCalledWith('acme', 'widget')
     expect(h.recover).toHaveBeenCalledExactlyOnceWith('acme', 'widget', {
       fingerprint: DEFAULT_PREVIEW_FINGERPRINT,
       runId: 'run-1',
     })
-    const order = [
-      h.checkRepoQuiescence.mock.invocationCallOrder[0],
-      h.previewRecovery.mock.invocationCallOrder[0],
-      h.recover.mock.invocationCallOrder[0],
-    ]
+    const order = [h.previewRecovery.mock.invocationCallOrder[0], h.recover.mock.invocationCallOrder[0]]
     expect(order).toEqual([...order].sort((a, b) => (a ?? 0) - (b ?? 0)))
   })
 
@@ -134,7 +118,6 @@ describe('tryAutoRecoverDirtyCheckout: budget gate', () => {
 
     // #then
     expect(outcome).toEqual({kind: 'declined', reason: 'budget-insufficient'})
-    expect(h.checkRepoQuiescence).not.toHaveBeenCalled()
     expect(h.previewRecovery).not.toHaveBeenCalled()
     expect(h.recover).not.toHaveBeenCalled()
     expect(h.listBackups).not.toHaveBeenCalled()
@@ -153,12 +136,12 @@ describe('tryAutoRecoverDirtyCheckout: budget gate', () => {
 })
 
 describe('totalRecoveryBudgetMs', () => {
-  it('is the quiescence check, TWO token mints and every workspace call (default sum 569s)', () => {
-    // #given the default ceilings: 4s quiescence + 30s mint for /recover + 30s mint for the follow-up
+  it('is TWO token mints and every workspace call (default sum 565s)', () => {
+    // #given the default ceilings: 30s mint for /recover + 30s mint for the follow-up
     // /update + 45s preview + 300s recover + 60s backup lookup + 100s update
     // #when / #then
-    expect(totalRecoveryBudgetMs()).toBe(4_000 + 30_000 + 30_000 + 45_000 + 300_000 + 60_000 + 100_000)
-    expect(totalRecoveryBudgetMs()).toBe(569_000)
+    expect(totalRecoveryBudgetMs()).toBe(30_000 + 30_000 + 45_000 + 300_000 + 60_000 + 100_000)
+    expect(totalRecoveryBudgetMs()).toBe(565_000)
   })
 
   it('counts the mint twice: recovery mints for /recover and again for the follow-up /update', () => {
@@ -170,17 +153,13 @@ describe('totalRecoveryBudgetMs', () => {
       listBackupsTimeoutMs: 0,
     }
 
-    // #when / #then what is left is the quiescence check and exactly two mints
-    expect(totalRecoveryBudgetMs(zero)).toBe(REPO_QUIESCENCE_TIMEOUT_MS + 2 * INSTALLATION_TOKEN_MINT_TIMEOUT_MS)
-    expect(totalRecoveryBudgetMs()).toBeGreaterThan(
-      REPO_QUIESCENCE_TIMEOUT_MS + INSTALLATION_TOKEN_MINT_TIMEOUT_MS + totalRecoveryCeilingMs(),
-    )
+    // #when / #then what is left is exactly two mints
+    expect(totalRecoveryBudgetMs(zero)).toBe(2 * INSTALLATION_TOKEN_MINT_TIMEOUT_MS)
+    expect(totalRecoveryBudgetMs()).toBeGreaterThan(INSTALLATION_TOKEN_MINT_TIMEOUT_MS + totalRecoveryCeilingMs())
   })
 
-  it('derives the quiescence and mint terms from their exported constants, not literals', () => {
-    expect(totalRecoveryBudgetMs()).toBe(
-      REPO_QUIESCENCE_TIMEOUT_MS + 2 * INSTALLATION_TOKEN_MINT_TIMEOUT_MS + totalRecoveryCeilingMs(),
-    )
+  it('derives the mint terms from their exported constant, not a literal', () => {
+    expect(totalRecoveryBudgetMs()).toBe(2 * INSTALLATION_TOKEN_MINT_TIMEOUT_MS + totalRecoveryCeilingMs())
   })
 
   it('follows the ceilings the client was configured with, keeping the mint terms fixed', () => {
@@ -193,36 +172,7 @@ describe('totalRecoveryBudgetMs', () => {
     }
 
     // #when / #then
-    expect(totalRecoveryBudgetMs(options)).toBe(
-      REPO_QUIESCENCE_TIMEOUT_MS + 2 * INSTALLATION_TOKEN_MINT_TIMEOUT_MS + 10_000,
-    )
-  })
-})
-
-describe('tryAutoRecoverDirtyCheckout: quiescence gate', () => {
-  it.each([
-    ['busy', 'workspace-busy'],
-    ['unknown', 'workspace-unknown'],
-  ] as const)('%s quiescence declines as %s and never previews or recovers', async (kind, reason) => {
-    // #given / #when
-    const {outcome, h} = await run({quiescence: makeQuiescenceFn(kind)})
-
-    // #then
-    expect(outcome).toEqual({kind: 'declined', reason})
-    expect(h.previewRecovery).not.toHaveBeenCalled()
-    expect(h.recover).not.toHaveBeenCalled()
-  })
-
-  it('a throwing quiescence check declines as unknown (fail closed)', async () => {
-    // #given
-    const quiescence = vi.fn().mockRejectedValue(new Error('opencode unreachable'))
-
-    // #when
-    const {outcome, h} = await run({quiescence: quiescence as never})
-
-    // #then
-    expect(outcome).toEqual({kind: 'declined', reason: 'workspace-unknown'})
-    expect(h.previewRecovery).not.toHaveBeenCalled()
+    expect(totalRecoveryBudgetMs(options)).toBe(2 * INSTALLATION_TOKEN_MINT_TIMEOUT_MS + 10_000)
   })
 })
 
@@ -381,7 +331,7 @@ describe('tryAutoRecoverDirtyCheckout: a recover that never sent a request (toke
   })
 
   it('logs no cause on any other decline', async () => {
-    const {h} = await run({quiescence: makeQuiescenceFn('busy')})
+    const {h} = await run({preview: vi.fn().mockResolvedValue(err({kind: 'timeout'}))})
     expect(h.logger.warn.mock.calls[0]?.[0]).not.toHaveProperty('cause')
   })
 })
@@ -448,7 +398,7 @@ describe('tryAutoRecoverDirtyCheckout: logging', () => {
     })
   })
 
-  it.each([['declined', {quiescence: makeQuiescenceFn('busy')}, 'workspace-busy']] as const)(
+  it.each([['declined', {preview: vi.fn().mockResolvedValue(err({kind: 'timeout'}))}, 'preview-unavailable']] as const)(
     'logs a %s outcome at warn with the reason and nothing path-like',
     async (outcomeKind, overrides, reason) => {
       // #given / #when
@@ -567,7 +517,7 @@ describe('settleAmbiguousRecovery: the backup lookup after an ambiguous outcome'
 describe('tryAutoRecoverDirtyCheckout: no backup lookup of its own', () => {
   it.each([
     ['recovered', {}, 1],
-    ['declined', {quiescence: makeQuiescenceFn('busy')}, 1],
+    ['declined', {preview: vi.fn().mockResolvedValue(err({kind: 'timeout'}))}, 1],
     // an ambiguous outcome is logged later, by settleAmbiguousRecovery, with the lookup result
     ['ambiguous', {recover: vi.fn().mockResolvedValue(err({kind: 'timeout'}))}, 0],
   ])('a %s outcome never looks anything up (warnings written: %#)', async (_label, overrides, warnings) => {

@@ -306,6 +306,8 @@ function makeBrowserGuardStubDeps(): OperatorServerDeps {
       statusMode: 'live-status' as const,
       ensureClone: vi.fn(async () => ({success: true as const, data: '/workspace'})),
       readyz: vi.fn(async () => ({success: true as const, data: {ready: true as const, opencode: 'ready' as const}})),
+      startOpencode: vi.fn().mockResolvedValue({success: true, data: undefined}),
+      stopOpencode: vi.fn().mockResolvedValue({success: true, data: 'stopped'}),
       update: vi.fn(async () => ({
         success: true as const,
         data: {

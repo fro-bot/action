@@ -2,8 +2,11 @@ import type {ConfirmExpiredHolder, CoordinationConfig, LockLogger, LockRecord, R
 
 import {getRunKey, parseRunState} from './run-state.js'
 
-/** Deadline for the corroboration callback; slower or hung callbacks block the takeover. */
-export const CONFIRMATION_DEADLINE_MS = 5_000
+/**
+ * Deadline for the corroboration callback; slower or hung callbacks block the takeover. Longer than the 30 s the
+ * gateway allows for stopping the holder's server.
+ */
+export const CONFIRMATION_DEADLINE_MS = 35_000
 /** Deadline for the diagnostic RunState read; it never authorizes or blocks a takeover. */
 export const EVIDENCE_DEADLINE_MS = 2_000
 /** Max session ids written to an audit event. */
@@ -54,12 +57,12 @@ function isString(value: unknown): value is string {
 function normalizeQuiescence(value: unknown): RepoQuiescence {
   if (typeof value !== 'object' || value == null) return unknownQuiescence('confirmation-malformed')
   const candidate = value as Record<string, unknown>
-  const sourceOk = candidate.source === 'opencode-session-status'
+  const sourceOk = candidate.source === 'workspace-server-stop'
 
   if (candidate.kind === 'clear' && sourceOk && isString(candidate.directory) && isString(candidate.checkedAt)) {
     return {
       kind: 'clear',
-      source: 'opencode-session-status',
+      source: 'workspace-server-stop',
       directory: candidate.directory,
       checkedAt: candidate.checkedAt,
     }
@@ -74,7 +77,7 @@ function normalizeQuiescence(value: unknown): RepoQuiescence {
   ) {
     return {
       kind: 'busy',
-      source: 'opencode-session-status',
+      source: 'workspace-server-stop',
       directory: candidate.directory,
       checkedAt: candidate.checkedAt,
       sessionIds: candidate.sessionIds,
@@ -82,7 +85,7 @@ function normalizeQuiescence(value: unknown): RepoQuiescence {
   }
   if (
     candidate.kind === 'unknown' &&
-    (candidate.source === 'opencode-session-status' || candidate.source === 'unavailable') &&
+    (candidate.source === 'workspace-server-stop' || candidate.source === 'unavailable') &&
     (candidate.directory === null || isString(candidate.directory)) &&
     isString(candidate.reason)
   ) {

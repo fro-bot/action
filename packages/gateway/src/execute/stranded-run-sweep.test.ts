@@ -272,7 +272,7 @@ describe('createStrandedRunPass', () => {
     vi.useRealTimers()
   })
 
-  it('recovers only EXECUTING and ACKNOWLEDGED runs, never PENDING, skips owned ones, ignores the workspace gate, and posts the neutral note', async () => {
+  it('recovers only EXECUTING and ACKNOWLEDGED runs, never PENDING, skips owned ones, and posts the neutral note', async () => {
     // #given
     const recoverDeps = {identity: 'gw'} as unknown as RecoverStaleRunsDeps
     const isOwned = vi.fn((runId: string) => runId === 'owned')
@@ -289,7 +289,6 @@ describe('createStrandedRunPass', () => {
       {
         phases: ReadonlySet<string>
         isOwned: (runId: string) => boolean
-        requireQuiescence: boolean
         note: string
         modifiedSince: Date
         observeTerminal: (state: unknown) => void
@@ -298,7 +297,6 @@ describe('createStrandedRunPass', () => {
     ]
     expect(passedDeps).toBe(recoverDeps)
     expect([...options.phases].sort()).toEqual(['ACKNOWLEDGED', 'EXECUTING'])
-    expect(options.requireQuiescence).toBe(false)
     expect(options.note).toBe(STRANDED_RUN_NOTE)
     expect(options.modifiedSince.getTime()).toBe(Date.now() - STRANDED_RUN_READ_WINDOW_MS)
     expect(STRANDED_RUN_READ_WINDOW_MS).toBe(60 * 60_000)

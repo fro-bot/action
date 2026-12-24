@@ -166,6 +166,8 @@ function makeRunMentionDeps(): MentionDeps['run'] {
     persona: null,
     ensureClone: vi.fn().mockResolvedValue({success: true as const, data: '/workspace/repos/acme/widget'}),
     readyz: vi.fn().mockResolvedValue({success: true as const, data: {ready: true, opencode: 'ready'}}),
+    startOpencode: vi.fn().mockResolvedValue({success: true, data: undefined}),
+    stopOpencode: vi.fn().mockResolvedValue({success: true, data: 'stopped'}),
     update: vi.fn().mockResolvedValue({
       success: true as const,
       data: {

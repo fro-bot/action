@@ -214,6 +214,41 @@ export type ListBackupsWorkspaceError = WorkspaceTransportError
 /** Errors `WorkspaceClient.deleteBackup()` can return. */
 export type DeleteBackupWorkspaceError = WorkspaceTransportError
 
+/** POST /opencode/start body: start the OpenCode server of one run on one repository's checkout. */
+export interface StartOpencodeRequest {
+  readonly owner: string
+  readonly repo: string
+  readonly runId: string
+}
+
+/** The workspace's start refusals, other than `repository-busy`. Mirrors the workspace's `StartRunResult`. */
+export type StartOpencodeRefusal =
+  | 'no-checkout'
+  | 'run-mismatch'
+  | 'stopped'
+  | 'server-exited'
+  | 'not-ready'
+  | 'shutting-down'
+  | 'server-start-failed'
+  | 'prepare-failed'
+  | 'permission-gate'
+  | 'credential-missing'
+  | 'model-config-invalid'
+  | 'exit-unconfirmed'
+
+/** Errors `WorkspaceClient.startOpencode()` can return. */
+export type StartOpencodeError =
+  | {readonly kind: 'start-refused'; readonly code: StartOpencodeRefusal}
+  /** Another run has this repository's server. */
+  | {readonly kind: 'repository-busy'; readonly runId: string}
+  | WorkspaceTransportError
+
+/** What a confirmed stop found: stopped now, already dead on its own, or no server for the run. */
+export type StoppedServer = 'stopped' | 'exited' | 'none'
+
+/** Errors `WorkspaceClient.stopOpencode()` can return. None of them confirms that the server is gone. */
+export type StopOpencodeError = {readonly kind: 'exit-unconfirmed'} | WorkspaceTransportError
+
 /** POST /update request body. */
 export interface UpdateRequest {
   readonly owner: string

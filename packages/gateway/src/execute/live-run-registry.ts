@@ -11,8 +11,8 @@
 const liveRunRepos = new Map<string, string>()
 
 /**
- * Live runs that quarantined: their termination barrier could not confirm the owned sessions stopped, so the repo lock
- * and channel slot are held (and the quarantine watch keeps interrupting) until the hold window ends. A subset of
+ * Live runs that quarantined: their server's stop could not be confirmed, so the repo lock
+ * and channel slot are held (and the stop is retried) until the hold window ends. A subset of
  * the live set; cleared with it. In-memory only, and set even when the quarantine's own FAILED write never landed, so
  * it is the one signal that a still-EXECUTING record belongs to a run that must not be cancelled.
  */

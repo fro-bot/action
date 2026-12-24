@@ -146,8 +146,8 @@ describe('runOpenCodeCoreV2: the session title read when the run ends', () => {
     expect(onSessionTitle).not.toHaveBeenCalled()
   })
 
-  it('does not wait for the read', async () => {
-    // #given — a read that answers long after the run is over
+  it('waits for the read, since the server stops once the run returns', async () => {
+    // #given — a read that answers after the turn is over
     const {run, onSessionTitle} = titled()
     let answer: (() => void) | undefined
     vi.mocked(run.client.getSession).mockImplementation(
@@ -161,10 +161,10 @@ describe('runOpenCodeCoreV2: the session title read when the run ends', () => {
     await finish(run)
 
     // #then
-    expect(succeeded(run)).toBe(true)
-    expect(onSessionTitle).not.toHaveBeenCalled()
+    expect(succeeded(run)).toBe(false)
     answer?.()
     await vi.advanceTimersByTimeAsync(0)
+    expect(succeeded(run)).toBe(true)
     expect(onSessionTitle).toHaveBeenCalledExactlyOnceWith('late title')
   })
 

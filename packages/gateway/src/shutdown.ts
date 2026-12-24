@@ -6,6 +6,12 @@ import process from 'node:process'
 
 export const DEFAULT_DRAIN_MS = 25_000
 
+/**
+ * How long a shutdown lets runs finish before they are aborted to stop their OpenCode servers. Short, because Compose
+ * kills the container 10 s after SIGTERM by default: what is left has to cover the stop and the reply.
+ */
+export const SHUTDOWN_STOP_RUNS_AFTER_MS = 5_000
+
 // Todo 008: module-level guard so two installShutdownHandlers calls share state.
 // The first handler to see a signal owns the destroy chain; subsequent calls are no-ops.
 let shuttingDown = false

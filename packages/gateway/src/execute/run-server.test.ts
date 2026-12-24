@@ -1,0 +1,263 @@
+import type {Result} from '@fro-bot/runtime'
+import type {GatewayLogger} from '../discord/client.js'
+import type {StartOpencodeError, StopOpencodeError, StoppedServer} from '../workspace-api/types.js'
+
+import {err, ok} from '@fro-bot/runtime'
+import {describe, expect, it, vi} from 'vitest'
+
+import {createRunServer} from './run-server.js'
+
+type StartAnswer = Result<void, StartOpencodeError>
+type StopAnswer = Result<StoppedServer, StopOpencodeError>
+
+function makeLogger(): GatewayLogger {
+  return {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()}
+}
+
+function makeServer(
+  options: {
+    readonly starts?: readonly StartAnswer[]
+    readonly stops?: Readonly<Record<string, StopAnswer>>
+    readonly owned?: readonly string[]
+  } = {},
+) {
+  const starts = [...(options.starts ?? [])]
+  const calls: string[] = []
+  const start = vi.fn(async ({runId}: {readonly runId: string}): Promise<StartAnswer> => {
+    calls.push(`start ${runId}`)
+    return starts.shift() ?? ok(undefined)
+  })
+  const stop = vi.fn(async (runId: string): Promise<StopAnswer> => {
+    calls.push(`stop ${runId}`)
+    return options.stops?.[runId] ?? ok('stopped')
+  })
+  const server = createRunServer({
+    calls: {start, stop},
+    owner: 'acme',
+    repo: 'widget',
+    runId: 'run-1',
+    isRunOwned: runId => (options.owned ?? []).includes(runId),
+    logger: makeLogger(),
+  })
+  return {server, start, stop, calls}
+}
+
+const signal = (): AbortSignal => new AbortController().signal
+
+const busy = (runId: string): StartAnswer => err({kind: 'repository-busy', runId})
+
+describe('createRunServer', () => {
+  it('starts the run’s server and confirms it stopped', async () => {
+    // #given
+    const {server, start, calls} = makeServer()
+
+    // #when
+    const started = await server.start(signal())
+    const stopped = await server.stop()
+
+    // #then
+    expect(started.success).toBe(true)
+    expect(start).toHaveBeenCalledWith({owner: 'acme', repo: 'widget', runId: 'run-1'})
+    expect(stopped).toEqual({confirmed: true, exited: false})
+    expect(calls).toEqual(['start run-1', 'stop run-1'])
+  })
+
+  it('needs no stop when no start was sent', async () => {
+    // #given
+    const {server, calls} = makeServer()
+
+    // #when
+    const stopped = await server.stop()
+
+    // #then
+    expect(stopped).toEqual({confirmed: true, exited: false})
+    expect(calls).toEqual([])
+  })
+
+  it('reports that the run’s own server had died', async () => {
+    // #given
+    const {server} = makeServer({stops: {'run-1': ok('exited')}})
+    await server.start(signal())
+
+    // #when / #then
+    await expect(server.stop()).resolves.toEqual({confirmed: true, exited: true})
+  })
+
+  it.each([
+    ['exit-unconfirmed', {kind: 'exit-unconfirmed'}],
+    ['unreachable', {kind: 'network-error'}],
+  ] as const)('stays unconfirmed (%s) until a later stop confirms', async (_name, error) => {
+    // #given
+    const stops: Record<string, StopAnswer> = {'run-1': err(error)}
+    const {server} = makeServer({stops})
+    await server.start(signal())
+
+    // #when / #then
+    await expect(server.stop()).resolves.toMatchObject({confirmed: false})
+    stops['run-1'] = ok('none')
+    await expect(server.stop()).resolves.toMatchObject({confirmed: true})
+  })
+
+  it.each([{kind: 'start-refused', code: 'credential-missing'}, {kind: 'timeout'}, {kind: 'network-error'}] as const)(
+    'sends a stop after a failed start (%o)',
+    async failure => {
+      // #given
+      const {server, calls} = makeServer({starts: [err(failure)]})
+
+      // #when
+      const started = await server.start(signal())
+      await server.stop()
+
+      // #then
+      expect(started).toEqual(err(failure))
+      expect(calls).toEqual(['start run-1', 'stop run-1'])
+    },
+  )
+
+  it('stops a leftover server that holds the repository, then starts once more', async () => {
+    // #given
+    const {server, calls} = makeServer({starts: [busy('run-0')]})
+
+    // #when
+    const started = await server.start(signal())
+    await server.stop()
+
+    // #then the leftover is stopped before the second start
+    expect(started.success).toBe(true)
+    expect(calls).toEqual(['start run-1', 'stop run-0', 'start run-1', 'stop run-1'])
+  })
+
+  it('never stops a leftover this process owns', async () => {
+    // #given
+    const {server, calls} = makeServer({starts: [busy('run-live'), busy('run-live')], owned: ['run-live']})
+
+    // #when
+    const started = await server.start(signal())
+    await server.stop()
+
+    // #then
+    expect(started).toEqual(busy('run-live'))
+    expect(calls).not.toContain('stop run-live')
+  })
+
+  it('fails on a second refusal and stops the server it named', async () => {
+    // #given
+    const {server, calls} = makeServer({starts: [busy('run-0'), busy('run-9')]})
+
+    // #when
+    const started = await server.start(signal())
+    const stopped = await server.stop()
+
+    // #then
+    expect(started).toEqual(busy('run-9'))
+    expect(calls).toContain('stop run-9')
+    expect(stopped.confirmed).toBe(true)
+  })
+
+  it('stays unconfirmed while a leftover server cannot be stopped', async () => {
+    // #given
+    const {server} = makeServer({
+      starts: [busy('run-0'), busy('run-0')],
+      stops: {'run-0': err({kind: 'exit-unconfirmed'})},
+    })
+
+    // #when
+    await server.start(signal())
+
+    // #then the lock must not be released over a server that may still run
+    await expect(server.stop()).resolves.toMatchObject({confirmed: false})
+  })
+
+  it('reports an unconfirmed exit when the leftover server cannot be stopped', async () => {
+    // #given the workspace keeps answering busy for a repository whose old server will not die
+    const {server} = makeServer({
+      starts: [busy('run-0'), busy('run-0')],
+      stops: {'run-0': err({kind: 'exit-unconfirmed'})},
+    })
+
+    // #when / #then only a container restart helps, so that is what the run is told
+    await expect(server.start(signal())).resolves.toEqual(err({kind: 'start-refused', code: 'exit-unconfirmed'}))
+  })
+
+  it.each([400, 401, 413])('needs no stop after a %i: the workspace processed nothing', async status => {
+    // #given
+    const {server, calls} = makeServer({starts: [err({kind: 'http-error', status})]})
+
+    // #when
+    await server.start(signal())
+
+    // #then
+    await expect(server.stop()).resolves.toMatchObject({confirmed: true})
+    expect(calls).toEqual(['start run-1'])
+  })
+
+  it('never reads a stop call that throws as confirmed', async () => {
+    // #given
+    const server = createRunServer({
+      calls: {
+        start: async () => ok(undefined),
+        stop: async () => {
+          throw new Error('boom')
+        },
+      },
+      owner: 'acme',
+      repo: 'widget',
+      runId: 'run-1',
+      isRunOwned: () => false,
+      logger: makeLogger(),
+    })
+    await server.start(signal())
+
+    // #when / #then
+    await expect(server.stop()).resolves.toMatchObject({confirmed: false})
+  })
+
+  it('sends nothing for a run that is already cancelled', async () => {
+    // #given
+    const {server, calls} = makeServer()
+
+    // #when
+    const started = await server.start(AbortSignal.abort())
+
+    // #then
+    expect(started).toEqual(err({kind: 'cancelled'}))
+    expect(calls).toEqual([])
+  })
+
+  it('cancels a start in progress with a stop, and stops again once the start has answered', async () => {
+    // #given a start that answers only after the test releases it
+    let release: (answer: StartAnswer) => void = () => undefined
+    const calls: string[] = []
+    const server = createRunServer({
+      calls: {
+        start: async () => {
+          calls.push('start')
+          return new Promise<StartAnswer>(resolve => {
+            release = resolve
+          })
+        },
+        stop: async () => {
+          calls.push('stop')
+          return ok('none')
+        },
+      },
+      owner: 'acme',
+      repo: 'widget',
+      runId: 'run-1',
+      isRunOwned: () => false,
+      logger: makeLogger(),
+    })
+    const controller = new AbortController()
+    const starting = server.start(controller.signal)
+
+    // #when the run is cancelled, and the workspace got the start only after that stop
+    controller.abort()
+    release(ok(undefined))
+    const started = await starting
+    await server.stop()
+
+    // #then the late server is stopped too
+    expect(started).toEqual(err({kind: 'cancelled'}))
+    expect(calls).toEqual(['start', 'stop', 'stop'])
+  })
+})

@@ -193,7 +193,7 @@ describe('acquireMaintenanceRun', () => {
   it.each([
     [
       'busy',
-      {kind: 'busy', source: 'opencode-session-status', directory: '/d', checkedAt: 't', sessionIds: ['s']},
+      {kind: 'busy', source: 'workspace-server-stop', directory: '/d', checkedAt: 't', sessionIds: ['s']},
       'workspace-busy',
     ],
     ['unknown', {kind: 'unknown', source: 'unavailable', directory: null, reason: 'x'}, 'workspace-unknown'],
