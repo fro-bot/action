@@ -1067,6 +1067,25 @@ describe('createOpencodeRunsV2', () => {
       expect(kindOf(runs, 'run-1')).toBe('unknown')
     })
 
+    it.each([
+      ['killed as the stop arrives', {outcome: 'graceful', code: null, signal: 'SIGKILL'}],
+      ['failed as the stop arrives', {outcome: 'graceful', code: 1, signal: null}],
+      ['gone before the stop reached it', {outcome: 'already-exited', code: 0, signal: null}],
+    ] as const)('is reported by the stop that finds it first: %s', async (_name, exit) => {
+      // #given a stop that comes before the exit was noticed
+      const fake = createHandle({authorization: 'Basic one'})
+      fake.shutdown.mockImplementation(async () => ({
+        interrupts: {stopped: [], notRunning: [], unconfirmed: []},
+        exit,
+      }))
+      const {boot} = setup({servers: [fake]})
+      const runs = await boot()
+      await runs.start(WIDGET)
+
+      // #when / #then
+      expect(await runs.stop('run-1')).toEqual({ok: true, server: 'exited'})
+    })
+
     it('does not hold its repository: a new run starts, and the earlier run id is refused', async () => {
       // #given a run whose server died
       const first = createHandle({authorization: 'Basic first'})

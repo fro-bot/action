@@ -466,8 +466,8 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     return undefined
   }
 
-  /** Interrupt what is running, then close stdin and confirm the exit. False when the exit was not confirmed. */
-  const stopServer = async (handle: OpenCodeV2ServerHandle): Promise<boolean> => {
+  /** Interrupt what is running, close stdin and confirm the exit. `exited`: the server had died on its own. */
+  const stopServer = async (handle: OpenCodeV2ServerHandle): Promise<'stopped' | 'exited' | 'unconfirmed'> => {
     const ownedSessionIds = await listActiveSessionIds(handle, logger)
     try {
       const result = await handle.shutdown({ownedSessionIds})
@@ -476,10 +476,13 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
         interrupted: result.interrupts.stopped.length,
         unconfirmed: result.interrupts.unconfirmed.length,
       })
-      return result.exit.outcome !== 'unconfirmed'
+      const {outcome, code} = result.exit
+      if (outcome === 'unconfirmed') return 'unconfirmed'
+      // A stop can arrive before the exit of a server that died is noticed. One that this stop ended exits with 0.
+      return outcome === 'already-exited' || (outcome === 'graceful' && code !== 0) ? 'exited' : 'stopped'
     } catch (error) {
       logger.error('opencode-server-v2: shutdown failed', {message: error instanceof Error ? error.message : 'unknown'})
-      return false
+      return 'unconfirmed'
     }
   }
 
@@ -549,7 +552,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     const abandon = async (failure: StartRunResult): Promise<{readonly failure: StartRunResult}> => {
       // Read before `stopServer`, whose own shutdown ends the process.
       const exitedByItself = died
-      if (handle !== undefined && !(await stopServer(handle))) run.phase = 'unconfirmed'
+      if (handle !== undefined && (await stopServer(handle)) === 'unconfirmed') run.phase = 'unconfirmed'
       await release()
       if (signal.aborted) return {failure: {ok: false, error: 'stopped'}}
       return {failure: exitedByItself ? {ok: false, error: 'server-exited'} : failure}
@@ -739,13 +742,14 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     // A start that was cut short has stopped its own server and removed its files.
     const {server} = run
     if (server === undefined) return {ok: true, server: 'stopped'}
-    if (!hadExited && !(await stopServer(server.handle))) {
+    const ended = hadExited ? 'exited' : await stopServer(server.handle)
+    if (ended === 'unconfirmed') {
       run.phase = 'unconfirmed'
       return {ok: false, error: 'exit-unconfirmed'}
     }
     await server.release()
     runs.delete(run.runId)
-    return {ok: true, server: hadExited ? 'exited' : 'stopped'}
+    return {ok: true, server: ended}
   }
 
   const stop = async (runId: string): Promise<StopRunResult> => {
