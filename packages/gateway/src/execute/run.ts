@@ -2040,7 +2040,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       if (completedStateForNotify !== undefined) {
         notifyObserverBestEffort(deps, completedStateForNotify)
       }
-      if (quarantined && runServer !== undefined) holdUntilServerStopped(runServer, lockEtag)
+      if (quarantined) holdUntilServerStopped(runServer, lockEtag)
     } catch (execError: unknown) {
       // ── Error classification ───────────────────────────────────────────────
 
