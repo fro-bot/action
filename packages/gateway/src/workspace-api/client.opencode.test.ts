@@ -179,6 +179,31 @@ describe('WorkspaceClient.stopOpencode', () => {
     expect(result).toEqual(err({kind: 'parse-error'}))
   })
 
+  it.each(['stopped', 'exited', 'none'])(
+    'reports a stop answered by a workspace that is shutting down (%s)',
+    async server => {
+      // #given
+      answer(200, {ok: true, server, shuttingDown: true})
+
+      // #when
+      const result = await client().stopOpencode('run-1')
+
+      // #then
+      expect(result).toEqual(ok('shutting-down'))
+    },
+  )
+
+  it('keeps an unconfirmed exit unconfirmed when the workspace is shutting down', async () => {
+    // #given
+    answer(500, {ok: false, error: 'exit-unconfirmed', shuttingDown: true})
+
+    // #when
+    const result = await client().stopOpencode('run-1')
+
+    // #then
+    expect(result).toEqual(err({kind: 'exit-unconfirmed', shuttingDown: true}))
+  })
+
   it('reports an unknown route as an HTTP error, not a stop', async () => {
     // #given
     answer(404, {ok: false, error: 'not-found'})

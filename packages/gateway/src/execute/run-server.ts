@@ -24,6 +24,8 @@ export interface RunServerStop {
   readonly confirmed: boolean
   /** This run's server had died on its own. */
   readonly exited: boolean
+  /** The workspace said it is shutting down: the service is restarting. */
+  readonly restarting: boolean
 }
 
 export interface RunServer {
@@ -49,10 +51,15 @@ export function createRunServer(options: RunServerOptions): RunServer {
   // Run ids whose server may exist: this run once a start is sent, and a leftover one a start reported.
   const unconfirmed = new Set<string>()
   let exited = false
+  let restarting = false
 
   /** `undefined` when the stop is confirmed. */
   async function stopServer(id: string): Promise<StopOpencodeError['kind'] | 'threw' | undefined> {
     const result = await calls.stop(id).catch(() => undefined)
+    if (result?.success === true && result.data === 'shutting-down') restarting = true
+    if (result?.success === false && result.error.kind === 'exit-unconfirmed' && result.error.shuttingDown === true) {
+      restarting = true
+    }
     if (result === undefined || result.success === false) {
       const failure = result === undefined ? 'threw' : result.error.kind
       logger.warn({runId, stoppedRunId: id, err: failure}, 'run-server: stop not confirmed')
@@ -82,6 +89,11 @@ export function createRunServer(options: RunServerOptions): RunServer {
     // The race also handles a rejection of the start it leaves behind.
     const result = await Promise.race([calls.start({owner, repo, runId}), stoppedByAbort])
     signal.removeEventListener('abort', cancel)
+    // The workspace is ending every process in its container: there is no server to stop, and no one to ask.
+    if (result.success === false && result.error.kind === 'start-refused' && result.error.code === 'shutting-down') {
+      restarting = true
+      unconfirmed.delete(runId)
+    }
     if (cancelled()) return err({kind: 'cancelled'})
     // Refused before the request was read (bad request, bad bearer, body too large): no server was asked for.
     if (result.success === false && result.error.kind === 'http-error' && NOT_PROCESSED.has(result.error.status)) {
@@ -111,7 +123,7 @@ export function createRunServer(options: RunServerOptions): RunServer {
 
     stop: async () => {
       await Promise.all([...unconfirmed].map(stopServer))
-      return {confirmed: unconfirmed.size === 0, exited}
+      return {confirmed: unconfirmed.size === 0, exited, restarting}
     },
   }
 }

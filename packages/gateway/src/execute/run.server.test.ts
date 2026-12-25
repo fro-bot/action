@@ -226,7 +226,6 @@ describe('the run’s OpenCode server', () => {
     [{kind: 'start-refused', code: 'server-start-failed'}, /OpenCode did not start\. Please try again\./],
     [{kind: 'start-refused', code: 'server-exited'}, /stopped while it was starting/],
     [{kind: 'start-refused', code: 'not-ready'}, /not ready to start tasks/],
-    [{kind: 'start-refused', code: 'shutting-down'}, /not ready to start tasks/],
     [{kind: 'start-refused', code: 'no-checkout'}, /lost this repository’s checkout/],
     [{kind: 'start-refused', code: 'prepare-failed'}, /could not start OpenCode/],
     [{kind: 'start-refused', code: 'permission-gate'}, /could not start OpenCode/],
@@ -259,6 +258,64 @@ describe('the run’s OpenCode server', () => {
     // no internal detail reaches the thread
     expect(replies(request)).not.toContain(runId)
     expect(replies(request)).not.toContain('run-other')
+  })
+
+  // The workspace can stop before this gateway has heard anything: a deploy stops it first.
+  it('tells the thread the service is restarting when the workspace closes during a turn', async () => {
+    // #given the stream is lost, and the stop is answered by a workspace that is shutting down
+    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('stream-ended', 'lost'))
+
+    // #when
+    const {request} = await launch({isShuttingDown: () => false, stopOpencode: makeStopOpencodeFn('shutting-down')})
+
+    // #then
+    expect(replies(request)).toMatch(/interrupted because the service is restarting/)
+    expect(replies(request)).not.toMatch(/failed|closed unexpectedly|stopped unexpectedly/)
+    expect(phases()).toContain('FAILED')
+    expect(patchFor('FAILED')).toBeUndefined()
+    expect(lockReleases()).toBe(1)
+  })
+
+  it('says the same, and holds nothing, when the workspace closes during a start', async () => {
+    // #given a start refused by the shutdown, and a workspace that can no longer be reached
+    const startOpencode = vi.fn<RunMentionDeps['startOpencode']>(async () =>
+      err({kind: 'start-refused', code: 'shutting-down'}),
+    )
+    const stopOpencode = vi.fn<RunMentionDeps['stopOpencode']>(async () => err({kind: 'network-error'}))
+
+    // #when
+    const {request} = await launch({startOpencode, stopOpencode, isShuttingDown: () => false})
+
+    // #then
+    expect(replies(request)).toMatch(/interrupted because the service is restarting/)
+    expect(replies(request)).not.toMatch(/not ready|could not/)
+    expect(patchFor('FAILED')).toBeUndefined()
+    expect(stopOpencode).not.toHaveBeenCalled()
+    expect(lockReleases()).toBe(1)
+  })
+
+  it('keeps a cancel’s own outcome when the workspace is closing', async () => {
+    // #given
+    mockRunOpenCodeCoreV2.mockImplementation(async ({runId = ''}) => {
+      abortRegistry.abort(runId, 'operator cancel')
+      throw new RunCoreError('timeout', 'aborted')
+    })
+
+    // #when
+    const {request} = await launch({stopOpencode: makeStopOpencodeFn('shutting-down')})
+
+    // #then
+    expect(phases()).toContain('CANCELLED')
+    expect(phases()).not.toContain('FAILED')
+    expect(replies(request)).toBe('')
+  })
+
+  it('keeps a finished answer when the workspace is closing', async () => {
+    const {request} = await launch({stopOpencode: makeStopOpencodeFn('shutting-down')})
+
+    expect(phases()).toContain('COMPLETED')
+    expect(replies(request)).not.toMatch(/restarting/)
+    expect(lockReleases()).toBe(1)
   })
 
   it('stops a leftover server holding the repository and then starts', async () => {

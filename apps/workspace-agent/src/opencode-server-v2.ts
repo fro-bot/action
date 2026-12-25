@@ -698,11 +698,14 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     }
   }
 
+  /** A start the service's own shutdown cut short says so: the caller must not read it as this run's failure. */
+  const cutShort = (failure: StartRunResult): StartRunResult => (closed ? {ok: false, error: 'shutting-down'} : failure)
+
   const begin = async (run: Run, shared: Boot): Promise<StartRunResult> => {
     const launched = await launch(run, shared)
     if ('failure' in launched) {
       if (run.phase !== 'unconfirmed') runs.delete(run.runId)
-      return launched.failure
+      return cutShort(launched.failure)
     }
     const {server} = launched
     run.server = server
@@ -720,7 +723,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
       () => undefined,
     )
     // A stop that arrived with the last gate shuts this server down; the start it cut short does not report success.
-    if (run.abort.signal.aborted) return {ok: false, error: 'stopped'}
+    if (run.abort.signal.aborted) return cutShort({ok: false, error: 'stopped'})
     run.phase = 'ready'
     return {ok: true}
   }
@@ -751,12 +754,16 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
       const [oldest] = stoppedRunIds
       if (oldest !== undefined) stoppedRunIds.delete(oldest)
     }
+    let result: StopRunResult = {ok: true, server: 'none'}
     const run = runs.get(runId)
-    if (run === undefined) return {ok: true, server: 'none'}
-    run.stopping ??= teardown(run).finally(() => {
-      run.stopping = undefined
-    })
-    return run.stopping
+    if (run !== undefined) {
+      run.stopping ??= teardown(run).finally(() => {
+        run.stopping = undefined
+      })
+      result = await run.stopping
+    }
+    // Read after the teardown: a shutdown that began while it ran is what the caller's run is failing on.
+    return closed ? {...result, shuttingDown: true} : result
   }
 
   const start = async ({owner, repo, runId}: StartRunRequest): Promise<StartRunResult> => {

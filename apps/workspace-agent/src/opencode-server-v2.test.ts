@@ -1115,10 +1115,41 @@ describe('createOpencodeRunsV2', () => {
       // #then
       expect(first.shutdown).toHaveBeenCalledTimes(1)
       expect(second.shutdown).toHaveBeenCalledTimes(1)
-      expect(await third).toEqual({ok: false, error: 'stopped'})
+      // A start the shutdown cut short says so: the caller must not read it as a stop of its own.
+      expect(await third).toEqual({ok: false, error: 'shutting-down'})
       expect(runDirectories()).toEqual([])
       expect(statusRef.status).toBe('down')
       expect(await runs.start({...WIDGET, runId: 'run-4'})).toEqual({ok: false, error: 'shutting-down'})
+    })
+
+    it.each([
+      ['graceful', {ok: true, server: 'stopped'}],
+      ['unconfirmed', {ok: false, error: 'exit-unconfirmed'}],
+    ] as const)('tells a stop it answers while closing that it is shutting down (exit %s)', async (outcome, answer) => {
+      // #given a server whose shutdown the test releases
+      const exit = deferred<void>()
+      const fake = createHandle({authorization: 'Basic one'})
+      fake.shutdown.mockImplementation(async () => {
+        await exit.promise
+        if (outcome === 'graceful') fake.exit(0)
+        return {
+          interrupts: {stopped: [], notRunning: [], unconfirmed: []},
+          exit: {outcome, code: outcome === 'graceful' ? 0 : null, signal: null},
+        }
+      })
+      const {boot} = setup({servers: [fake]})
+      const runs = await boot()
+      await runs.start(WIDGET)
+
+      // #when the caller's stop arrives while the service is closing
+      const closing = runs.close()
+      const stopping = runs.stop('run-1')
+      exit.resolve()
+
+      // #then
+      expect(await stopping).toEqual({...answer, shuttingDown: true})
+      await closing
+      expect(await runs.stop('run-unknown')).toEqual({ok: true, server: 'none', shuttingDown: true})
     })
 
     it('does not report ready when it closes while it is still opening', async () => {

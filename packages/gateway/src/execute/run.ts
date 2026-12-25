@@ -1379,7 +1379,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
     // ── The run's OpenCode server ──────────────────────────────────────────────────────────────
     // Confirmed until one is asked for: a run that never started a server has nothing to stop.
     let runServer: RunServer | undefined
-    let serverStop: RunServerStop = {confirmed: true, exited: false}
+    let serverStop: RunServerStop = {confirmed: true, exited: false, restarting: false}
     let startFailure: Exclude<RunServerStartFailure, {readonly kind: 'cancelled'}> | undefined
     /** The record fields of a run that is held because its server is not confirmed stopped. */
     const quarantineHoldPatch = (): Record<string, unknown> => ({
@@ -1389,10 +1389,11 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       quarantineHoldUntil: new Date(Date.now() + QUARANTINE_HOLD_WINDOW_MS).toISOString(),
     })
     /**
-     * Whether this gateway has begun shutting down. A deploy restarts the workspace at the same time, so a run can lose
-     * its server before `shutdownSignal` aborts it.
+     * Whether the service is restarting: this gateway has begun shutting down, or the workspace said it is closing. A
+     * deploy stops the workspace first, so a run can lose its server before this gateway has heard anything.
      */
-    const isShutDown = (): boolean => deps.isShuttingDown?.() === true || deps.shutdownSignal?.aborted === true
+    const isShutDown = (): boolean =>
+      deps.isShuttingDown?.() === true || deps.shutdownSignal?.aborted === true || serverStop.restarting
     /** Start the hold of a quarantined run: it owns the heartbeat, the lock and the slot from here. */
     const holdUntilServerStopped = (server: RunServer, heldLockEtag: string): void => {
       scheduleQuarantineRelease({
@@ -2075,7 +2076,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         wasCancelled === true ? 'run: execution aborted by operator cancel' : 'run: execution failed',
       )
 
-      // A gateway shutdown ended the run, whatever error that surfaced as. Read once, so the record and the reply agree.
+      // A restart ended the run, whatever error that surfaced as. Read once, so the record and the reply agree.
       // An operator cancel keeps its own outcome.
       const wasShutDown = isShutDown()
 

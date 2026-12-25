@@ -243,11 +243,15 @@ export type StartOpencodeError =
   | {readonly kind: 'repository-busy'; readonly runId: string}
   | WorkspaceTransportError
 
-/** What a confirmed stop found: stopped now, already dead on its own, or no server for the run. */
-export type StoppedServer = 'stopped' | 'exited' | 'none'
+/**
+ * What a confirmed stop found: stopped now, already dead on its own, or no server for the run. `shutting-down` stands
+ * for any of them when the workspace said it is closing.
+ */
+export type StoppedServer = 'stopped' | 'exited' | 'none' | 'shutting-down'
 
 /** Errors `WorkspaceClient.stopOpencode()` can return. None of them confirms that the server is gone. */
-export type StopOpencodeError = {readonly kind: 'exit-unconfirmed'} | WorkspaceTransportError
+export type StopOpencodeError =
+  {readonly kind: 'exit-unconfirmed'; readonly shuttingDown?: true} | WorkspaceTransportError
 
 /** POST /update request body. */
 export interface UpdateRequest {

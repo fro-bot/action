@@ -91,7 +91,7 @@ describe('createRunServer', () => {
     // #then
     expect(started.success).toBe(true)
     expect(start).toHaveBeenCalledWith({owner: 'acme', repo: 'widget', runId: 'run-1'})
-    expect(stopped).toEqual({confirmed: true, exited: false})
+    expect(stopped).toEqual({confirmed: true, exited: false, restarting: false})
     expect(calls).toEqual(['start run-1', 'stop run-1'])
   })
 
@@ -103,7 +103,7 @@ describe('createRunServer', () => {
     const stopped = await server.stop()
 
     // #then
-    expect(stopped).toEqual({confirmed: true, exited: false})
+    expect(stopped).toEqual({confirmed: true, exited: false, restarting: false})
     expect(calls).toEqual([])
   })
 
@@ -113,7 +113,7 @@ describe('createRunServer', () => {
     await server.start(signal())
 
     // #when / #then
-    await expect(server.stop()).resolves.toEqual({confirmed: true, exited: true})
+    await expect(server.stop()).resolves.toEqual({confirmed: true, exited: true, restarting: false})
   })
 
   it.each([
@@ -255,6 +255,40 @@ describe('createRunServer', () => {
     // #then
     expect(started).toEqual(err({kind: 'cancelled'}))
     expect(calls).toEqual([])
+  })
+
+  describe('a workspace that is shutting down', () => {
+    it('takes a shutting-down start refusal as no server: nothing left to stop', async () => {
+      // #given
+      const {server, stop} = makeServer({starts: [err({kind: 'start-refused', code: 'shutting-down'})]})
+      await server.start(signal())
+
+      // #when
+      const stopped = await server.stop()
+
+      // #then
+      expect(stopped).toEqual({confirmed: true, exited: false, restarting: true})
+      expect(stop).not.toHaveBeenCalled()
+    })
+
+    it.each<StopAnswer>([ok('shutting-down'), err({kind: 'exit-unconfirmed', shuttingDown: true})])(
+      'reports it from a stop answer (%o)',
+      async answer => {
+        // #given
+        const {server} = makeServer({stops: {'run-1': answer}})
+        await server.start(signal())
+
+        // #when / #then
+        await expect(server.stop()).resolves.toMatchObject({restarting: true, confirmed: answer.success})
+      },
+    )
+
+    it('is not reported by an ordinary stop', async () => {
+      const {server} = makeServer({stops: {'run-1': ok('exited')}})
+      await server.start(signal())
+
+      await expect(server.stop()).resolves.toEqual({confirmed: true, exited: true, restarting: false})
+    })
   })
 
   describe('cancelled while the start is in progress', () => {

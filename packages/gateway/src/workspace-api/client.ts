@@ -733,10 +733,12 @@ export function createWorkspaceClient(options: WorkspaceClientOptions): Workspac
     const body = parsed as Record<string, unknown>
     const server = body.server
     if (status === 200 && body.ok === true && (server === 'stopped' || server === 'exited' || server === 'none')) {
-      return ok(server)
+      return ok(body.shuttingDown === true ? 'shutting-down' : server)
     }
     if (status === 500 && body.ok === false && body.error === 'exit-unconfirmed') {
-      return err({kind: 'exit-unconfirmed'})
+      return err(
+        body.shuttingDown === true ? {kind: 'exit-unconfirmed', shuttingDown: true} : {kind: 'exit-unconfirmed'},
+      )
     }
     return err({kind: 'parse-error'})
   }

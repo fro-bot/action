@@ -600,7 +600,9 @@ export function makeStartOpencodeFn() {
 }
 
 /** `RunMentionDeps.stopOpencode`: a confirmed stop. `unconfirmed` is the workspace that cannot confirm the exit. */
-export function makeStopOpencodeFn(result: 'stopped' | 'exited' | 'none' | 'unconfirmed' = 'stopped') {
+export function makeStopOpencodeFn(
+  result: 'stopped' | 'exited' | 'none' | 'shutting-down' | 'unconfirmed' = 'stopped',
+) {
   return vi.fn<RunMentionDeps['stopOpencode']>(async () =>
     result === 'unconfirmed' ? err({kind: 'exit-unconfirmed' as const}) : ok(result),
   )

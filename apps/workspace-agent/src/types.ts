@@ -558,9 +558,13 @@ export type StartRunResult =
  * POST /opencode/stop answer. `ok` means no process of this run is left: `stopped` (stopped now), `exited` (it had
  * died), `none` (no server is registered for the run id).
  */
-export type StopRunResult =
+export type StopRunResult = (
   | {readonly ok: true; readonly server: 'stopped' | 'exited' | 'none'}
   | {readonly ok: false; readonly error: 'exit-unconfirmed'}
+) & {
+  /** Set while the service is closing: it is ending every process in its container, whatever this answer says. */
+  readonly shuttingDown?: true
+}
 
 /** A start or stop request refused before it reached a server. */
 export interface RunValidationFailure {

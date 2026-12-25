@@ -774,7 +774,7 @@ After a `down -v`, re-run `bash deploy/init-certs.sh` to regenerate the mitmprox
 docker compose -f deploy/compose.yaml down
 ```
 
-`gateway` and `workspace` have a 30 s `stop_grace_period`, so stopping or redeploying either can take that long. Each drains for up to 25 s: the workspace stops its OpenCode servers, and the gateway gives runs 5 s to finish before it aborts them, stops their servers and releases their repository locks. The two have no `depends_on` between them, so Compose stops them at the same time: a run in progress usually loses its server before the gateway aborts it. Its thread still reads that the task was interrupted because the service is restarting. If the workspace is gone before the gateway's stop call arrives, the repository stays locked until its lease lapses (up to 15 minutes).
+`gateway` and `workspace` have a 30 s `stop_grace_period`, so stopping or redeploying either can take that long. Each drains for up to 25 s: the workspace stops its OpenCode servers, and the gateway gives runs 5 s to finish before it aborts them, stops their servers and releases their repository locks. The two have no `depends_on` between them: `docker compose down` stops them together, and `docker compose up -d` with new images stops the workspace first, before the gateway has heard anything. While it closes, the workspace says so in its stop answers and start refusals, so a run it cuts short still tells its thread that the service is restarting, and releases its repository lock. If the workspace is gone before the gateway's call reaches it, the thread reads an ordinary failure and the repository stays locked until its lease lapses (up to 15 minutes).
 
 ## mitmproxy CA Cert (Dev Only)
 

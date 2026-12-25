@@ -623,3 +623,55 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
     expect(store.locks()).toEqual([])
   }, 90_000)
 })
+
+// Each test closes its workspace for good, so each has its own. Only the run holder closes: the control server stays
+// up, as it does in the real service until its servers are stopped.
+describe.skipIf(!hasBinary)('the workspace shuts down first, before the gateway has heard anything', () => {
+  const INTERRUPTED = 'interrupted because the service is restarting'
+
+  it('during a turn: the thread reads that the service is restarting, and the lock is released', async () => {
+    // #given a turn in flight
+    const service = await startWorkspaceService()
+    const {deps, store} = makeGateway(service)
+    const run = await launch(deps, 'widget', HOLD_TEXT)
+    await until(() => service.provider.requests() > 0, 'the model request')
+
+    // #when
+    await service.runs.close()
+    await run.done
+
+    // #then
+    expect(run.sends).toContainEqual(expect.stringContaining(INTERRUPTED))
+    expect(store.runRecords().map(record => record.phase)).toEqual(['FAILED'])
+    expect(store.runRecords()[0]?.details).not.toHaveProperty('failureKind')
+    expect(store.locks()).toEqual([])
+  }, 120_000)
+
+  it('during a start: the thread reads the same, and nothing is held', async () => {
+    // #given a workspace that closes shortly after the start is sent, before the server is ready
+    const service = await startWorkspaceService()
+    const {deps, store} = makeGateway(service)
+    const closing: RunMentionDeps = {
+      ...deps,
+      startOpencode: async request => {
+        const pending = deps.startOpencode(request)
+        setTimeout(() => {
+          // eslint-disable-next-line no-void
+          void service.runs.close()
+        }, 100)
+        return pending
+      },
+    }
+
+    // #when
+    const run = await launch(closing, 'widget', 'say hello')
+    await run.done
+
+    // #then no turn ran
+    expect(service.provider.requests()).toBe(0)
+    expect(run.sends).toContainEqual(expect.stringContaining(INTERRUPTED))
+    expect(store.runRecords().map(record => record.phase)).toEqual(['FAILED'])
+    expect(store.runRecords()[0]?.details).not.toHaveProperty('failureKind')
+    expect(store.locks()).toEqual([])
+  }, 120_000)
+})
