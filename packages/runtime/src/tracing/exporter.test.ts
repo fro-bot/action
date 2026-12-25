@@ -14,6 +14,7 @@ import {
   TRACE_COUNTS_HEADER,
 } from './exporter.js'
 import {
+  failHostLookup,
   opensslAvailable,
   resolveHostToLoopback,
   startFakeProxy,
@@ -1880,6 +1881,22 @@ describe('pausing and resuming after a destination fails', () => {
     expect(idsOf(target.accepted())).toEqual([(first as ScrubbedSpan).spanId, (second as ScrubbedSpan).spanId])
   }, 15_000)
 
+  it('gives up on a span whose request the destination keeps resetting, and sends the ones behind it', async () => {
+    // #given a destination that reads any request holding one particular span and then closes the connection, as a proxy
+    // that refuses a body can
+    const target = await sink({respond: (_n, request) => ({status: 200, reset: request.text.includes('reset-me')})})
+    const exporter = exporterFor({url: target.url, limits: {...PAUSING, maxBatchSpans: 1, maxSpanTries: 4}})
+    const second = span()
+
+    // #when that span is at the head of the queue
+    exporter.export(span({name: 'reset-me'}))
+    exporter.export(second)
+    await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 1, dropped: 1}), {timeout: 4_000})
+
+    // #then it was tried four times, then dropped, and the one behind it arrived
+    expect(target.requests.filter(request => request.text.includes('reset-me'))).toHaveLength(4)
+    expect(idsOf([target.requests.at(-1) as SinkRequest])).toEqual([second.spanId])
+  }, 15_000)
   it('does not use up a span’s tries while the network cannot reach the destination', async () => {
     // #given a destination that refuses the connection, and a span allowed two tries
     const gone = await startOtlpSink()
@@ -1904,6 +1921,93 @@ describe('pausing and resuming after a destination fails', () => {
     expect(idsOf(target.accepted())).toEqual([item.spanId])
   }, 15_000)
 
+  it('does not use up a span’s tries while the destination’s name does not resolve', async () => {
+    // #given a name that does not resolve, and a span allowed two tries
+    for (const name of ['HTTP_PROXY', 'http_proxy']) vi.stubEnv(name, undefined)
+    const target = await sink()
+    const host = 'collector.example.test'
+    let restore = failHostLookup(host)
+    try {
+      const paused = vi.fn()
+      const exporter = exporterFor({
+        url: target.url.replace('127.0.0.1', host),
+        limits: {...PAUSING, retryPauseMs: 50, maxRetryPauseMs: 50, maxSpanTries: 2},
+        onPaused: paused,
+      })
+      const item = span()
+      exporter.export(item)
+
+      // #when many tries have failed and the name then resolves
+      await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: 3_000, interval: 5})
+      await sleep(500)
+      expect(exporter.counts()).toEqual({exported: 0, dropped: 0})
+      restore()
+      restore = resolveHostToLoopback(host)
+
+      // #then the span arrives
+      await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 1, dropped: 0}), {timeout: 3_000})
+      expect(idsOf(target.accepted())).toEqual([item.spanId])
+    } finally {
+      restore()
+    }
+  }, 15_000)
+
+  it('does not use up a span’s tries while a proxy refuses the tunnel', async () => {
+    // #given a proxy that answers every CONNECT with 502, and a span allowed two tries
+    const proxy = await startFakeProxy()
+    proxyEnvironment(proxy.url)
+    try {
+      const paused = vi.fn()
+      const exporter = exporterFor({
+        url: 'https://collector.example.test:4318/v1/traces',
+        limits: {...PAUSING, retryPauseMs: 50, maxRetryPauseMs: 50, maxSpanTries: 2},
+        onPaused: paused,
+      })
+      exporter.export(span())
+
+      // #when many tries have been refused
+      await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: 3_000, interval: 5})
+      await sleep(500)
+
+      // #then the span is still waiting
+      expect(proxy.seen.length).toBeGreaterThan(4)
+      expect(exporter.counts()).toEqual({exported: 0, dropped: 0})
+    } finally {
+      await proxy.stop()
+    }
+  }, 15_000)
+
+  // Skipped, by name, only when `openssl` is not installed.
+  it.skipIf(!opensslAvailable())(
+    'does not use up a span’s tries while the certificate does not verify, as behind a captive portal',
+    async () => {
+      // #given a collector whose certificate nothing trusts, and a span allowed two tries
+      const collector = await startTlsSink()
+      let untrust = (): void => {}
+      try {
+        const paused = vi.fn()
+        const exporter = exporterFor({
+          url: collector.url,
+          limits: {...PAUSING, retryPauseMs: 50, maxRetryPauseMs: 50, maxSpanTries: 2},
+          onPaused: paused,
+        })
+        exporter.export(span())
+
+        // #when many handshakes have been refused and the certificate then verifies
+        await vi.waitFor(() => expect(paused).toHaveBeenCalled(), {timeout: 3_000, interval: 5})
+        await sleep(500)
+        expect(exporter.counts()).toEqual({exported: 0, dropped: 0})
+        untrust = trustCertificate(collector.certFile)
+
+        // #then the span arrives
+        await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 1, dropped: 0}), {timeout: 3_000})
+      } finally {
+        untrust()
+        await collector.stop()
+      }
+    },
+    15_000,
+  )
   it('keeps the newest spans within the span limit while failing, and counts the oldest as dropped', async () => {
     // #given a failing collector and a queue of three
     const target = await switchable(503)

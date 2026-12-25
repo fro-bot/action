@@ -94,7 +94,7 @@ export interface ExporterLimits {
   readonly maxRetryPauseMs: number
   /**
    * A span in this many batches the destination failed to accept is dropped, so a batch that never goes through cannot hold
-   * back the queue. A batch the network could not deliver does not count.
+   * back the queue. A batch of which nothing could be sent does not count (see `resendAfter`).
    */
   readonly maxSpanTries: number
 }
@@ -204,15 +204,40 @@ const sleep = async (ms: number): Promise<void> =>
 type Resend = 'never' | 'free' | 'counted'
 
 /**
+ * The error codes of a request that failed before any of it was sent, as Node and Bun report them: no address, no route, no
+ * connection, no proxy tunnel, or a certificate that did not verify (a captive portal). What the batch holds cannot cause
+ * these. Bun reports an unreachable address as `ECONNREFUSED` too.
+ */
+const NOTHING_SENT: ReadonlySet<unknown> = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'EADDRNOTAVAIL',
+  'ERR_PROXY_TUNNEL',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+])
+
+/**
  * A status the delegate does not retry (401, 403, 413, a relay's 422) is the destination's answer to this request, and the
- * only error with a numeric `code`: never. A string `code` is the network's (`ECONNREFUSED`, `ENOTFOUND`): nothing judged
- * the batch, so it is free. Anything else (a 503 that outlasted the delegate's retries, no answer in time) may be the
- * batch's own doing.
+ * only error with a numeric `code`: never. A code in `NOTHING_SENT`: free. Anything else may be the batch's own doing and is
+ * counted: a 503 that outlasted the delegate's retries, no answer in time, and a connection reset or broken (`ECONNRESET`,
+ * `EPIPE`), which is what a server or proxy that refuses one particular body can look like. `ETIMEDOUT` is counted too: a
+ * connect that hangs is ended by the watchdog long before the system gives up on it, so this code means an established
+ * connection stopped taking data, which a large body can cause.
  */
 function resendAfter(error: unknown): Resend {
   const code = (error as {code?: unknown} | undefined)?.code
   if (typeof code === 'number') return 'never'
-  return typeof code === 'string' ? 'free' : 'counted'
+  return NOTHING_SENT.has(code) ? 'free' : 'counted'
 }
 
 /** What an attribute costs on the wire: its key and its value as JSON, in UTF-8 bytes (the OTLP JSON encodes a string as JSON does). */
@@ -480,9 +505,10 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
     }
     current.done = new Promise<void>(resolve => {
       const {exporter} = sender
-      // A watchdog over the whole batch, in case a result never comes back: a request that hangs or trickles, or one that was
-      // open while the machine slept. That is no answer in time, so it costs a try. The request is then cancelled and the next
-      // batch waits until the delegate has let go of it.
+      // A watchdog over the whole batch, in case a result never comes back: a response that trickles, a request that was open
+      // while the machine slept, or a connect that never completes (the SDK's own timeout starts only once connected). The
+      // three cannot be told apart here, so it costs a try. The request is then cancelled and the next batch waits until the
+      // delegate has let go of it.
       const watchdog = setTimeout(() => {
         settle(false, 'counted')
         cancelInFlight().then(resolve, resolve)
