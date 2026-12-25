@@ -76,9 +76,8 @@ function transportKey(options: SpanExporterOptions): string {
  * view: `close` releases the lease (once; a second call returns the first result) and only the last release closes the
  * shared exporter. Rejects if creating it fails; the failure is not remembered, so the next acquire tries again.
  *
- * An exporter whose circuit has opened (it signals `onStopped`) drops every new span for good, so its entry is retired at
- * that moment: no later acquire joins it and the next one creates a fresh exporter. The leases already on it stay valid, and
- * the last of them still closes it.
+ * A lease holds its exporter for as long as its activation lives, so the exporter is never replaced under it and never
+ * retired for failing: one that is failing pauses and resumes by itself (see the runtime's exporter), for every lease at once.
  */
 export async function acquireSpanExporter(
   options: SpanExporterOptions,
@@ -94,19 +93,8 @@ export async function acquireSpanExporter(
     entry = entries.get(id)
   }
   if (entry === undefined) {
-    // Set below, before any trip can happen: the exporter signals `onStopped` only from a failed batch, long after this block.
-    let own: Entry | undefined
-    const exporter = Promise.resolve().then(async () =>
-      create({
-        ...options,
-        onStopped: () => {
-          if (own !== undefined && entries.get(id) === own) entries.delete(id)
-          options.onStopped?.()
-        },
-      }),
-    )
+    const exporter = Promise.resolve().then(async () => create(options))
     const created: Entry = {exporter, refs: 0, closing: undefined}
-    own = created
     entries.set(id, created)
     // Registered before any caller awaits `exporter`, so the failed generation is gone by the time a caller sees the error.
     exporter.catch(() => {

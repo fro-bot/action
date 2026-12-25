@@ -264,43 +264,106 @@ describe('acquireSpanExporter with the real exporter and a loopback collector', 
     }
   }
 
-  it('does not hand a replacement the exporter whose circuit opened, though the old lease is still held', async () => {
-    // #given a collector that refuses at first, and an exporter that gives up after one failed batch
-    let status = 400
+  it('hands a new activation the paused exporter, so one queue and one pause cover them all', async () => {
+    // #given a collector that is down, and an exporter that pauses after one failed batch
+    let status = 503
     const sink = await startOtlpSink({respond: () => ({status})})
     sinks.push(sink)
-    const onStopped = vi.fn()
+    const onPaused = vi.fn()
+    const onResumed = vi.fn()
     const transport: SpanExporterOptions = {
       url: sink.url,
       serviceName: 'test',
       headers: {},
       reportCounts: false,
-      limits: {batchIntervalMs: 15, requestTimeoutMs: 2_500, maxConsecutiveFailures: 1},
-      onStopped,
+      limits: {
+        batchIntervalMs: 15,
+        requestTimeoutMs: 400,
+        maxConsecutiveFailures: 1,
+        retryPauseMs: 300,
+        maxRetryPauseMs: 300,
+      },
+      onPaused,
+      onResumed,
     }
     const original = await acquireSpanExporter(transport)
     original.export(span())
     await vi.waitFor(() => {
-      expect(onStopped).toHaveBeenCalledTimes(1)
+      expect(onPaused).toHaveBeenCalledTimes(1)
     })
 
-    // #when the collector recovers and a replacement acquires while the original lease is still held
+    // #when another activation acquires during the pause, the first one leaves, and the collector recovers
+    const second = await acquireSpanExporter(transport)
+    second.export(span())
+    expect(await original.close(1_000)).toMatchObject({final: false})
+    expect(sink.requests).toHaveLength(1)
     status = 200
-    const replacement = await acquireSpanExporter(transport)
-    replacement.export(span())
 
-    // #then the replacement delivers: it got a fresh exporter, not the one that drops everything
-    await vi.waitFor(() => {
-      expect(sink.accepted()).toHaveLength(1)
-    })
-
-    // #and releasing the original closes the dead exporter only, never the replacement
-    await original.close(1_000)
-    replacement.export(span())
-    await vi.waitFor(() => {
-      expect(sink.accepted()).toHaveLength(2)
-    })
-    expect(await replacement.close(1_000)).toMatchObject({final: true, exported: 2})
-    expect(onStopped).toHaveBeenCalledTimes(1)
+    // #then both spans arrive through the one exporter once the pause ends
+    await vi.waitFor(
+      () => {
+        expect(second.counts()).toEqual({exported: 2, dropped: 0})
+      },
+      {timeout: 3_000},
+    )
+    expect(onPaused).toHaveBeenCalledTimes(1)
+    expect(onResumed).toHaveBeenCalledTimes(1)
+    expect(await second.close(1_000)).toMatchObject({final: true, exported: 2})
   })
+
+  it.each([
+    ['a collector that is down (503)', {status: 503}],
+    ['a collector that refuses (401)', {status: 401}],
+    ['a request that cannot be cancelled', {status: 200, trickle: true}],
+  ])(
+    'delivers for all four original leases after three failed batches: %s',
+    async (label, failure) => {
+      // #given four activations on one transport
+      let failing = true
+      const sink = await startOtlpSink({respond: () => (failing ? failure : {status: 200})})
+      sinks.push(sink)
+      const onPaused = vi.fn()
+      const transport: SpanExporterOptions = {
+        url: sink.url,
+        serviceName: label,
+        headers: {},
+        reportCounts: false,
+        limits: {
+          batchIntervalMs: 15,
+          requestTimeoutMs: 400,
+          maxConsecutiveFailures: 3,
+          retryPauseMs: 200,
+          maxRetryPauseMs: 200,
+          maxBatchSpans: 1,
+        },
+        onPaused,
+        ...('trickle' in failure ? {testing: {ignoreAgentDestroy: true}} : {}),
+      }
+      const leases = await Promise.all([1, 2, 3, 4].map(async () => acquireSpanExporter(transport)))
+
+      // #when three batches fail, and then the collector recovers
+      for (let index = 0; index < 3; index += 1) leases[0]?.export(span())
+      await vi.waitFor(() => expect(onPaused).toHaveBeenCalledTimes(1), {timeout: 15_000, interval: 25})
+      failing = false
+      const before = sink.requests.length
+      const sent = leases.map(lease => {
+        const item = span()
+        lease.export(item)
+        return item.spanId
+      })
+
+      // #then each of the four original leases delivers, with no new acquire
+      const delivered = (): string =>
+        sink.requests
+          .slice(before)
+          .map(request => request.text)
+          .join('')
+      await vi.waitFor(() => expect(sent.filter(id => !delivered().includes(id))).toEqual([]), {
+        timeout: 5_000,
+        interval: 25,
+      })
+      for (const lease of leases) await lease.close(1_000)
+    },
+    30_000,
+  )
 })
