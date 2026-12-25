@@ -37,6 +37,8 @@ function makeDeps(overrides?: Partial<FroBotDeps>): FroBotDeps {
       recover: vi.fn(),
       listBackups: vi.fn(),
       deleteBackup: vi.fn(),
+      startOpencode: vi.fn(),
+      stopOpencode: vi.fn(),
     },
     installUrl: 'https://github.com/apps/fro-bot-agent/installations/new',
     logger: {info: vi.fn(), warn: vi.fn(), error: vi.fn()},

@@ -12,6 +12,7 @@ import {
   makeDefaultConcurrency,
   makeDeps,
   makeInMemoryRequest,
+  makeStopOpencodeFn,
   mockRunOpenCodeCoreV2,
   mockRuntime,
   setupHappyPath,
@@ -23,9 +24,8 @@ import {isRunLive, isRunQuarantined} from './live-run-registry.js'
 /* eslint-enable perfectionist/sort-imports */
 
 // ---------------------------------------------------------------------------
-// A cancel that lands during a quarantine hold. A quarantined run's termination barrier could not confirm its owned
-// sessions stopped, so it keeps the repo lock (heartbeat) and the channel slot for QUARANTINE_HOLD_WINDOW_MS while the
-// quarantine watch keeps interrupting. The abort-registry entry is gone by then (run.ts's `finally`), so `cancelRun`
+// A cancel that lands during a quarantine hold. A quarantined run's server stop could not be confirmed, so it keeps
+// the repo lock (heartbeat) and the channel slot for up to QUARANTINE_HOLD_WINDOW_MS while the stop is retried. The abort-registry entry is gone by then (run.ts's `finally`), so `cancelRun`
 // cannot reach the run through the abort path. It must still never write CANCELLED over owned, unconfirmed work.
 // ---------------------------------------------------------------------------
 
@@ -108,9 +108,13 @@ async function quarantineARun(failPhases: readonly string[]) {
     stop: heartbeatStop,
     isRunning: false,
   })
-  mockRunOpenCodeCoreV2.mockRejectedValue(new runCoreModule.RunCoreError('session-error', 'unconfirmed stop', true))
+  mockRunOpenCodeCoreV2.mockRejectedValue(new runCoreModule.RunCoreError('session-error', 'unconfirmed stop'))
   const concurrency = makeDefaultConcurrency()
-  const deps = makeDeps({coordinationConfig: store.coordinationConfig, concurrency})
+  const deps = makeDeps({
+    coordinationConfig: store.coordinationConfig,
+    concurrency,
+    stopOpencode: makeStopOpencodeFn('unconfirmed'),
+  })
   const {launchWork, QUARANTINE_HOLD_WINDOW_MS} = await import('./run.js')
 
   const done = awaitLaunchWorkRun(launchWork, makeInMemoryRequest(), deps)

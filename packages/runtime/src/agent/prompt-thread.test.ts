@@ -26,6 +26,18 @@ describe('buildHarnessRulesSection', () => {
     expect(section).not.toContain('<output_contract>')
   })
 
+  it('says `/tmp` is refused and where scratch files go in shell commands and in file tools', () => {
+    // #given
+    const expectedLine =
+      '- `/tmp` is refused, including as a `cd` target. In shell commands use `$TMPDIR` for scratch files; in file tools use the temporary directory your instructions name (file tools do not expand `$TMPDIR`).'
+
+    // #when
+    const section = buildHarnessRulesSection()
+
+    // #then
+    expect(section.split('\n')).toContain(expectedLine)
+  })
+
   it('keys every delivery branch on the selector, so the rules do not vary by run', () => {
     // #given / #when
     const section = buildHarnessRulesSection()

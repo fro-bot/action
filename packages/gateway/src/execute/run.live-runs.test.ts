@@ -8,6 +8,7 @@ import {
   buildMockRunState,
   makeDeps,
   makeInMemoryRequest,
+  makeStopOpencodeFn,
   mockRunOpenCodeCoreV2,
   mockRuntime,
   setupHappyPath,
@@ -183,8 +184,8 @@ describe('the live-run set', () => {
     // #given the barrier could not confirm owned work stopped, and the quarantine FAILED write never lands
     setupHappyPath()
     failEveryWriteOf('FAILED')
-    mockRunOpenCodeCoreV2.mockRejectedValue(new runCoreModule.RunCoreError('session-error', 'quota exceeded', true))
-    const deps = makeDeps({coordinationConfig: storedRecord()})
+    mockRunOpenCodeCoreV2.mockRejectedValue(new runCoreModule.RunCoreError('session-error', 'quota exceeded'))
+    const deps = makeDeps({coordinationConfig: storedRecord(), stopOpencode: makeStopOpencodeFn('unconfirmed')})
     const {launchWork, QUARANTINE_HOLD_WINDOW_MS} = await import('./run.js')
 
     // #when the run's own work is over (its writes retried and gave up)

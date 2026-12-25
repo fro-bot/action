@@ -12,25 +12,23 @@
  *   frames to a small domain union; this loop never reads a raw event name.
  * - Completion. There is no `session.idle`. A root that finished a turn is `session.execution.succeeded`, a failed one
  *   `execution.failed`, a stopped one `execution.interrupted` with a reason.
- * - Release. Stock v2.2.0 cannot prove that nothing the run started can still wake one of its sessions (`interrupt` is a
- *   delivery receipt, a shell DELETE wakes its owner, a notice is admitted and its wake started in separate steps). So
- *   the run is released on the DIRECTORY, not on its own accounting: only after no session of the directory is active, no
- *   shell of it is running and no session of it has a queued inbox item, for 11 readings over 5 s
- *   (`directory-quiescence-v2.ts`). Success waits for that in the drain gate; a stop waits for it in
- *   `settle-owned-sessions-v2.ts` after killing and interrupting whatever the directory shows. The ledger and the
- *   notices stay for ownership, approvals, event routing and progress; they no longer decide a release.
+ * - Success. Stock OpenCode cannot prove that nothing the run started can still wake one of its sessions, so a
+ *   successful run ends on the DIRECTORY, not on its own accounting: only after no session of the directory is active,
+ *   no shell of it is running and no session of it has a queued inbox item, for 11 readings over 5 s
+ *   (`directory-quiescence-v2.ts`), so background work is not cut short. The ledger and the notices stay for ownership,
+ *   approvals, event routing and progress; they do not decide it.
+ * - Failure. The core just throws: the caller stops the run's server, and that stop is what ends its work.
  * - Code Mode. Plugin and MCP tools run inside one `execute` call, so a tool line comes from the calls listed in the
  *   call's `metadata.toolCalls[]`, not from the wrapper. `shell`, `read`, `edit`, `question` and `subagent` are direct
  *   tools. A nested approval is its own request, keyed by request id, never by the `execute` call id.
  * - Questions. The `question` tool asks a form; a reply is a form reply and a reject is a form cancel. Any other form
  *   kind is cancelled with a visible notice, since nobody can fill it in here.
  * - Reasoning. It has its own events and carries no text into this loop, so it cannot reach the reply.
- * - A session move. The outside-checkout rules re-base on the destination, so a moved owned session fails the run. It
- *   always quarantines too: the destination's shells and sessions cannot be read from the directory this run reads.
+ * - A session move. The outside-checkout rules re-base on the destination, so a moved owned session fails the run.
  *
- * Everything else is parity with V1 and is commented where it lives: the termination barrier and its quarantine, the
- * cold-abort rule (#1958), the silence watchdog, eager subscribe, bounded and guarded reconcile passes, the drain gate
- * and its wait reason, owned children marked `unknown` on error, and the human-wait gauge that pauses the watchdog.
+ * Everything else is parity with V1 and is commented where it lives: the silence watchdog, eager subscribe, bounded and
+ * guarded reconcile passes, the drain gate and its wait reason, owned children marked `unknown` on error, and the
+ * human-wait gauge that pauses the watchdog.
  */
 
 import type {
@@ -80,7 +78,6 @@ import {reconcileLivePass} from './live-reconcile.js'
 import {synthesizeApprovalMetadata} from './permission-detail-v2.js'
 import {failureFromV2Error} from './provider-failure-v2.js'
 import {createFormDirectoryV2} from './question-client-v2.js'
-import {startQuarantineWatchV2} from './root-stop-v2.js'
 import {
   awaitFirstEvent,
   EVENT_STREAM_CONNECT_TIMEOUT_MS,
@@ -90,7 +87,6 @@ import {
   wrapLedgerWithHooks,
 } from './run-core-shared.js'
 import {toRuntimeLogger} from './runtime-logger.js'
-import {settleOwnedSessionsV2} from './settle-owned-sessions-v2.js'
 import {createTextBoundaryTracker} from './text-boundary.js'
 import {clearWaitReason, setWaitReason} from './wait-reason-registry.js'
 
@@ -130,7 +126,7 @@ export interface RunCoreV2Params {
   readonly signal: AbortSignal
   /** Injected logger. Internal details only — never leak session internals to Discord. */
   readonly logger: GatewayLogger
-  /** The gateway run this core is executing. Stamped on the barrier's log lines. */
+  /** The gateway run this core is executing. Keys its wait reason. */
   readonly runId?: string
   /** Only `approval-required` is supported; absent means the same. */
   readonly approvalMode?: 'approval-required'
@@ -168,7 +164,7 @@ export interface RunCoreV2Params {
     readonly rootSessionId: string
     readonly ownedSessionIds: readonly string[]
   }) => void
-  /** Overrides the directory stability window of the drain gate and the barrier — for tests only. */
+  /** Overrides the directory stability window of the drain gate — for tests only. */
   readonly directoryStability?: DirectoryStabilityTuning
 }
 
@@ -295,9 +291,9 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   inactivityTimer.pause()
 
   let draining = false
-  // Set the moment teardown begins (the barrier, or the loop's `finally`), before the wait reason is cleared. From then on
-  // nothing may report a wait reason: settlement still mutates the ledger (`unknown`/`settled`), and a report made after
-  // the clear would never be cleared again, leaking the process-global registry entry.
+  // Set the moment teardown begins (a failure, or the loop's `finally`), before the wait reason is cleared. From then on
+  // nothing may report a wait reason: a report made after the clear would never be cleared again, leaking the
+  // process-global registry entry.
   let tearingDown = false
   const outstandingHumanWaits = new Map<string, HumanWaitKind>()
 
@@ -383,10 +379,6 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   const noticedShellIds = new Set<string>()
   // Children a Code Mode script made. Their text is data for the script, not part of the reply.
   const scriptChildIds = new Set<string>()
-  // Owned sessions that moved to another directory. They keep running at their destination, where a placement by the
-  // directory cannot find them, so the barrier and the watch take them as explicit targets.
-  const movedSessionIds = new Set<string>()
-
   // Shells the server has confirmed as background: their tool call returned `running`. The ledger owns every shell an
   // owned session creates (a foreground one too, until its call ends), because `shell.created` carries nothing that tells
   // them apart and the server publishes no event when a job is backgrounded. Ownership is the ledger's business; this set
@@ -428,7 +420,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   const reconcileAdapter = createV2LedgerReconcileAdapter(client.session)
   const runtimeLogger = toRuntimeLogger(logger)
   // Live reconcile passes (the periodic tick and the one-shot on root idle) are bounded and write through a guarded
-  // ledger. Once the run tears down or leaves the loop, settle owns the ledger and a pass still in flight is inert.
+  // ledger. Once the run tears down or leaves the loop, a pass still in flight is inert.
   let liveReconcileClosed = false
   const liveReconcileOptions = {
     ledger,
@@ -498,34 +490,18 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   })
   drainCompletion = drain
 
-  // ── 1d. Termination barrier ─────────────────────────────────────────────────
-  // Every RunCoreError thrown once the session exists goes through `throwWithBarrier`: it kills and interrupts whatever
-  // the run's directory shows and waits for the directory to stay quiet, BEFORE the causal error escapes to `run.ts`.
-  // `run.ts` must never stop the heartbeat, release the lock or hand off the slot while a session or shell of the
-  // directory can still write. If the directory cannot be confirmed quiet within the barrier's bound, the SAME kind and
-  // message re-throw with `quarantined: true` and the quarantine watch keeps stopping the directory for the whole hold.
-  //
-  // There is no fast path for "the root has already halted" or "nothing is adopted": the prompt is admitted into server
-  // scope, a shell's DELETE wakes its owner, a notice wakes its session in a step the stream does not show, and none of
-  // that is visible in the ledger. Only a failure before the session exists (nothing to stop) skips it.
+  // ── 1d. Failure ────────────────────────────────────────────────────────────
+  // Every RunCoreError thrown once the session exists goes through `failRun`. It does not stop the run's work: the
+  // caller stops the run's server, which ends every session and shell of it.
   const streamController = new AbortController()
 
-  async function throwWithBarrier(
+  function failRun(
     kind: RunCoreErrorKind,
     message: string,
-    options: {
-      readonly providerFailureReason?: ProviderFailureReason
-      readonly cause?: unknown
-      /** Quarantine whatever the barrier finds: the run cannot read where the work went (a moved session). */
-      readonly alwaysQuarantine?: boolean
-    } = {},
-  ): Promise<never> {
-    const {providerFailureReason, cause, alwaysQuarantine = false} = options
-    // Before anything else: the barrier's own ledger mutations must not report a wait reason.
+    options: {readonly providerFailureReason?: ProviderFailureReason; readonly cause?: unknown} = {},
+  ): RunCoreError {
     tearingDown = true
-    // Fail-close the human waits FIRST: the barrier can take up to 15 s, and until the waits are settled an approval
-    // could still be answered, and the run's grants (dropped with the coordinator) could still cover a late ask. Neither call is awaited; their replies are bounded by their own
-    // timeouts and must not delay the stop.
+    // Fail-close the human waits first. Neither call is awaited; their replies are bounded by their own timeouts.
     ownershipCoordinator.dispose('run ended')
     // eslint-disable-next-line no-void
     void questions?.dispose('run ended')
@@ -534,55 +510,19 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     liveReconcileClosed = true
     reconciler.dispose()
     drain.dispose()
-    const settlement = await settleOwnedSessionsV2({
-      client,
-      directory,
-      rootSessionId: sessionId,
-      ledger,
-      runStartedAt,
-      knownSessionIds: () => [...movedSessionIds],
-      logger,
-      ...(runId === undefined ? {} : {runId}),
-      ...(directoryStability === undefined ? {} : {stability: directoryStability}),
-    })
-    if (settlement.settled && !alwaysQuarantine) {
-      throw new RunCoreError(kind, message, false, providerFailureReason, cause)
-    }
-    // The directory could not be confirmed quiet (or must not be trusted to be): a paused producer can still wake a
-    // session. Keep stopping whatever shows up for the whole hold.
-    startQuarantineWatchV2({
-      client,
-      directory,
-      rootSessionId: sessionId,
-      knownSessionIds: () => [...movedSessionIds],
-      logger,
-      ...(runId === undefined ? {} : {runId}),
-    })
-    logger.error(
-      {
-        ...(runId === undefined ? {} : {runId}),
-        sessionId,
-        kind,
-        detail: settlement.settled ? 'forced' : settlement.reason,
-      },
-      'run-core: the run’s directory could not be confirmed quiet before this failure — quarantining run',
-    )
-    throw new RunCoreError(kind, message, true, providerFailureReason, cause)
+    return new RunCoreError(kind, message, options.providerFailureReason, options.cause)
   }
 
   // Fails the run on a provider rejection the server will not recover from (#1836). Reuses `session-error`: a new
   // operator failure kind would be a contract change. Only the fixed `reason` leaves the classifier; the provider's own
   // message is never logged or placed in the error.
-  async function failFromProvider(failure: ProviderFailure, source: string, alwaysQuarantine = false): Promise<never> {
+  function failFromProvider(failure: ProviderFailure, source: string): RunCoreError {
     logger.error(
       {sessionId, source, errorName: failure.errorName, reason: failure.reason},
       'run-core: provider rejected the request — failing run',
     )
     clearInactivity()
-    throw await throwWithBarrier('session-error', `Provider failure: ${failure.reason}`, {
-      providerFailureReason: failure.reason,
-      alwaysQuarantine,
-    })
+    return failRun('session-error', `Provider failure: ${failure.reason}`, {providerFailureReason: failure.reason})
   }
 
   // ── 2. Subscribe to events (eager) ─────────────────────────────────────────
@@ -599,10 +539,10 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
       const kind: RunCoreErrorKind = subscribed.error.kind === 'auth' ? 'auth' : 'unreachable'
       if (subscribed.error.kind === 'aborted' && combinedSignal.aborted) {
         clearInactivity()
-        throw await throwWithBarrier('timeout', 'Run timed out: signal aborted while subscribing to events')
+        throw failRun('timeout', 'Run timed out: signal aborted while subscribing to events')
       }
       logger.error({sessionId, detail: describeCallError(subscribed.error)}, 'run-core: event subscribe failed')
-      throw await throwWithBarrier(kind, `Event subscribe failed: ${describeCallError(subscribed.error)}`)
+      throw failRun(kind, `Event subscribe failed: ${describeCallError(subscribed.error)}`)
     }
     eventStream = subscribed.data
     logger.info({sessionId, directory}, 'run-core: event stream subscribed')
@@ -610,14 +550,14 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     if (error instanceof RunCoreError) throw error
     const message = toErrorMessage(error)
     logger.error({sessionId, detail: message}, 'run-core: event.subscribe threw')
-    throw await throwWithBarrier('unreachable', `Event subscribe threw: ${message}`)
+    throw failRun('unreachable', `Event subscribe threw: ${message}`)
   }
 
   // ── 2b. Post-subscribe abort check ────────────────────────────────────────
   if (combinedSignal.aborted) {
     clearInactivity()
     logger.warn({sessionId}, 'run-core: signal aborted after event subscribe')
-    throw await throwWithBarrier('timeout', 'Run timed out: signal aborted after event subscribe')
+    throw failRun('timeout', 'Run timed out: signal aborted after event subscribe')
   }
 
   // ── 2c. Connect barrier ───────────────────────────────────────────────────
@@ -629,10 +569,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   if (firstFrame.kind === 'aborted') {
     clearInactivity()
     logger.warn({sessionId}, 'run-core: signal aborted while waiting for the event stream to connect')
-    throw await throwWithBarrier(
-      'timeout',
-      'Run timed out: signal aborted while waiting for the event stream to connect',
-    )
+    throw failRun('timeout', 'Run timed out: signal aborted while waiting for the event stream to connect')
   }
   if (firstFrame.kind !== 'frame' || mapV2Event(firstFrame.value)?.kind !== 'connected') {
     const detail =
@@ -642,7 +579,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
           ? toErrorMessage(firstFrame.error)
           : firstFrame.kind
     logger.error({sessionId, detail}, 'run-core: event stream did not connect before the prompt')
-    throw await throwWithBarrier('unreachable', `Event stream did not connect: ${detail}`, {
+    throw failRun('unreachable', `Event stream did not connect: ${detail}`, {
       cause: firstFrame.kind === 'error' ? firstFrame.error : undefined,
     })
   }
@@ -663,18 +600,18 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
         // running, not an unreachable server.
         clearInactivity()
         logger.warn({sessionId, detail}, 'run-core: signal aborted while sending the prompt')
-        throw await throwWithBarrier('timeout', 'Run timed out: signal aborted while sending the prompt')
+        throw failRun('timeout', 'Run timed out: signal aborted while sending the prompt')
       }
       if (prompted.error.kind === 'auth') {
         logger.error({sessionId, detail: 'prompt 401'}, 'run-core: workspace proxy rejected bearer token')
-        throw await throwWithBarrier('auth', `Prompt rejected: ${detail}`)
+        throw failRun('auth', `Prompt rejected: ${detail}`)
       }
       if (prompted.error.kind === 'http' || prompted.error.kind === 'parse') {
         logger.error({sessionId, detail}, 'run-core: prompt returned an error')
-        throw await throwWithBarrier('prompt-error', `Prompt error: ${detail}`)
+        throw failRun('prompt-error', `Prompt error: ${detail}`)
       }
       logger.error({sessionId, detail}, 'run-core: prompt failed (server unreachable?)')
-      throw await throwWithBarrier('unreachable', `Prompt failed: ${detail}`)
+      throw failRun('unreachable', `Prompt failed: ${detail}`)
     }
     logger.info({sessionId, directory}, 'run-core: prompt sent')
     onBusy?.(true)
@@ -685,17 +622,17 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     if (combinedSignal.aborted) {
       clearInactivity()
       logger.warn({sessionId, detail: message}, 'run-core: signal aborted while sending the prompt')
-      throw await throwWithBarrier('timeout', 'Run timed out: signal aborted while sending the prompt')
+      throw failRun('timeout', 'Run timed out: signal aborted while sending the prompt')
     }
     logger.error({sessionId, detail: message}, 'run-core: prompt threw (server unreachable?)')
-    throw await throwWithBarrier('unreachable', `Prompt threw: ${message}`)
+    throw failRun('unreachable', `Prompt threw: ${message}`)
   }
 
   // ── 3b. Post-prompt abort check ────────────────────────────────────────────
   if (combinedSignal.aborted) {
     clearInactivity()
     logger.warn({sessionId}, 'run-core: signal aborted after prompt send')
-    throw await throwWithBarrier('timeout', 'Run timed out: signal aborted after prompt send')
+    throw failRun('timeout', 'Run timed out: signal aborted after prompt send')
   }
 
   // ── 4. Consume event stream ────────────────────────────────────────────────
@@ -857,7 +794,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     }
   }
 
-  // A short run can end before its title exists on the stream. Never awaited: it must not delay the reply or the lock.
+  // A short run can end before its title exists on the stream.
   async function deliverStoredTitle(): Promise<void> {
     try {
       const read = await client.getSession({sessionId, signal: AbortSignal.timeout(TITLE_READ_TIMEOUT_MS)})
@@ -917,10 +854,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
               {sessionId, totalEvents, activityEvents, lastEventType},
               'run-core: event stream announced itself again — stream was replaced',
             )
-            throw await throwWithBarrier(
-              'stream-ended',
-              'Event stream was replaced (a second server.connected arrived)',
-            )
+            throw failRun('stream-ended', 'Event stream was replaced (a second server.connected arrived)')
           }
           break
         }
@@ -1278,7 +1212,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
 
         case 'execution_failed': {
           if (event.sessionId === sessionId) {
-            throw await failFromProvider(failureFromV2Error(event.error), 'session.execution.failed')
+            throw failFromProvider(failureFromV2Error(event.error), 'session.execution.failed')
           }
           if (isOwnedSession(event.sessionId)) {
             // A child's failure does not end the root's turn. It is evidence something went wrong, not proof the child
@@ -1298,15 +1232,9 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
           if (event.sessionId === sessionId) {
             // An interrupt the gateway did not send. The run's own stop ends the loop before this is read, so one that
             // arrives here came from another client, or from the server (reason `shutdown`, which leaves the claim held
-            // and the execution resumable, so the root may not have stopped).
+            // and the execution resumable; the caller's server stop ends it).
             logger.error({sessionId, reason: event.reason}, 'run-core: root execution was interrupted — failing run')
-            // A `shutdown` interrupt leaves the execution claim held and resumable (probe P11): the root can start again
-            // by itself later, which no reading of the directory can rule out, so it always quarantines.
-            throw await failFromProvider(
-              INTERRUPTED_FAILURE,
-              'session.execution.interrupted',
-              event.reason === 'shutdown',
-            )
+            throw failFromProvider(INTERRUPTED_FAILURE, 'session.execution.interrupted')
           }
           if (isOwnedSession(event.sessionId)) {
             ledger.markUnknown(event.sessionId)
@@ -1354,15 +1282,10 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
 
         case 'fatal': {
           // The outside-checkout rules re-base on the destination (probe P12), so the run can no longer be trusted to
-          // stay inside its sandbox. The barrier interrupts the root and every owned child, then the run fails.
+          // stay inside its sandbox. The run fails, and the server stop ends the session wherever it is now.
           logger.error({sessionId, movedSessionId: event.sessionId}, 'run-core: an owned session moved — failing run')
-          movedSessionIds.add(event.sessionId)
           clearInactivity()
-          // Always quarantined: the destination's shells and sessions cannot be read from the directory this run lists, so
-          // a quiet directory says nothing about where the moved session's work went.
-          throw await throwWithBarrier('session-error', 'An owned session changed location during the run', {
-            alwaysQuarantine: true,
-          })
+          throw failRun('session-error', 'An owned session changed location during the run')
         }
 
         case 'malformed': {
@@ -1407,7 +1330,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
               'run-core: an unreadable event from an owned session could hide a request — failing run',
             )
             clearInactivity()
-            throw await throwWithBarrier('session-error', 'An unreadable event from an owned session')
+            throw failRun('session-error', 'An unreadable event from an owned session')
           }
           break
         }
@@ -1415,17 +1338,16 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     }
   } catch (error) {
     // A rejected stream or an unexpected throw in the loop body is not a RunCoreError. It must not escape raw: `run.ts`
-    // would treat it as an unquarantined failure and release the lock and slot while the root, whose prompt keeps
-    // running server-side, may still be writing the checkout.
+    // would lose its classification.
     if (error instanceof RunCoreError) throw error
     const message = toErrorMessage(error)
     clearInactivity()
     logger.error({sessionId, detail: message}, 'run-core: event loop failed unexpectedly')
-    throw await throwWithBarrier('stream-ended', `Event stream failed: ${message}`, {
+    throw failRun('stream-ended', `Event stream failed: ${message}`, {
       cause: error,
     })
   } finally {
-    // Before the reason is cleared (below) and before any barrier that follows the loop runs.
+    // Before the reason is cleared (below).
     tearingDown = true
     // The timers are always disposed on loop exit (normal, break, or throw).
     inactivityTimer.dispose()
@@ -1444,10 +1366,8 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     // Release whitespace still held for segments that never became visible, on EVERY exit.
     const heldTail = textBoundary.flush()
     if (heldTail.length > 0) sink.append(heldTail)
-    if (onSessionTitle !== undefined && !titleDelivered) {
-      // eslint-disable-next-line no-void
-      void deliverStoredTitle()
-    }
+    // Awaited, within its own bound: the server is stopped once the run returns.
+    if (onSessionTitle !== undefined && !titleDelivered) await deliverStoredTitle()
   }
 
   // Drain completed successfully: the gate admitted and `drainDoneController` unblocked the stream — NOT a failure.
@@ -1470,17 +1390,13 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
       {sessionId, totalEvents, activityEvents, lastEventType, silenceMs: streamSilenceTimeoutMs},
       'run-core: event stream silent — failing the run',
     )
-    throw await throwWithBarrier(
-      'stream-ended',
-      `Event stream silent for ${Math.round((streamSilenceTimeoutMs ?? 0) / 1000)}s`,
-    )
+    throw failRun('stream-ended', `Event stream silent for ${Math.round((streamSilenceTimeoutMs ?? 0) / 1000)}s`)
   }
 
   // Stream exhausted (loop exited normally or via break). Distinguish timeout from premature close.
   if (combinedSignal.aborted) {
     if (draining) {
-      // The run's own deadline covers execution AND drain. `throwWithBarrier` stops the run's directory (kills running
-      // shells, interrupts active sessions) and waits for it to stay quiet, whatever the ledger says is unsettled.
+      // The run's own deadline covers execution AND drain. The server stop that follows ends whatever is still running.
       logger.warn(
         {
           sessionId,
@@ -1493,7 +1409,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
         },
         'run-core: drain deadline expired — cancelling unsettled owned work, run reports incomplete',
       )
-      throw await throwWithBarrier('drain-timeout', 'Run timed out while draining outstanding owned work')
+      throw failRun('drain-timeout', 'Run timed out while draining outstanding owned work')
     }
 
     // Inactivity is the tighter bound (always < hard ceiling), so on the rare both-aborted tick we attribute to it.
@@ -1502,10 +1418,10 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
         {sessionId, totalEvents, activityEvents, lastEventType},
         'run-core: stream ended due to inactivity timeout',
       )
-      throw await throwWithBarrier('inactivity-timeout', 'Run timed out: no activity within the inactivity window')
+      throw failRun('inactivity-timeout', 'Run timed out: no activity within the inactivity window')
     }
     logger.warn({sessionId, totalEvents, activityEvents, lastEventType}, 'run-core: stream ended due to timeout signal')
-    throw await throwWithBarrier('timeout', 'Run timed out: event stream aborted by timeout signal')
+    throw failRun('timeout', 'Run timed out: event stream aborted by timeout signal')
   }
 
   // Stream closed without a root success and not aborted by us → the server may still be working; fail so the run is
@@ -1514,5 +1430,5 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     {sessionId, totalEvents, activityEvents, lastEventType},
     'run-core: event stream closed before the root finished',
   )
-  throw await throwWithBarrier('stream-ended', 'Event stream closed before the root execution finished')
+  throw failRun('stream-ended', 'Event stream closed before the root execution finished')
 }

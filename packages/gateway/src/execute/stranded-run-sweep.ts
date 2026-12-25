@@ -59,9 +59,9 @@ export interface StrandedRunPassDeps {
 }
 
 /**
- * One sweep pass: EXECUTING records only, never a run this process owns, no workspace gate (the write releases no
- * lock, and a busy workspace must not keep a dead run looking alive), and the neutral note. The write is conditioned
- * on a fresh read's ETag, so a heartbeat landing after the read makes it lose and the run is skipped.
+ * One sweep pass: EXECUTING and ACKNOWLEDGED records only, never a run this process owns, the dead run's server
+ * stopped first (as startup recovery does), and the neutral note. The write is conditioned on a fresh read's ETag, so a
+ * heartbeat landing after the read makes it lose and the run is skipped.
  */
 export function createStrandedRunPass(deps: StrandedRunPassDeps): (signal: AbortSignal) => Promise<void> {
   // Each pass starts one binding further on, so a repo that keeps a pass from ever finishing cannot starve the rest.
@@ -71,7 +71,6 @@ export function createStrandedRunPass(deps: StrandedRunPassDeps): (signal: Abort
       startOffset: startOffset++,
       phases: new Set<RunState['phase']>(['EXECUTING', 'ACKNOWLEDGED']),
       isOwned: deps.isOwned,
-      requireQuiescence: false,
       note: STRANDED_RUN_NOTE,
       modifiedSince: new Date(Date.now() - STRANDED_RUN_READ_WINDOW_MS),
       observeTerminal: deps.observeTerminal,

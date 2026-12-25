@@ -39,7 +39,7 @@ afterEach(() => {
 })
 
 describe('runOpenCodeCoreV2 over the remote client: an unreadable data frame', () => {
-  it('ends a run whose permission.asked frame was truncated as stream-ended, with the root interrupted', async () => {
+  it('ends a run whose permission.asked frame was truncated as stream-ended', async () => {
     // #given — the stream connects, then delivers a permission ask cut off mid-payload
     const run = startOverTransport([
       'data: {"type":"server.connected","data":{}}\n\n',
@@ -49,11 +49,8 @@ describe('runOpenCodeCoreV2 over the remote client: an unreadable data frame', (
     // #when — far short of the inactivity window
     await vi.advanceTimersByTimeAsync(1_000)
 
-    // #then — the run fails now, and the root that may be waiting on the lost ask is interrupted and confirmed stopped
-    const error = failure(run)
-    expect(error.kind).toBe('stream-ended')
-    expect(error.quarantined).toBe(false)
-    expect(run.interrupt).toHaveBeenCalledWith(expect.objectContaining({sessionId: ROOT}))
+    // #then — the run fails now; the server stop ends the root that may be waiting on the lost ask
+    expect(failure(run).kind).toBe('stream-ended')
   })
 
   it('does not carry any of the unreadable payload into the error', async () => {
@@ -75,19 +72,15 @@ describe('runOpenCodeCoreV2 over the remote client: a frame that never ends', ()
   // A chunk with no frame delimiter that is already past the reader's cap: the same as a server that never sends one.
   const oversizedChunk = `data: oversize-marker-${'x'.repeat(V2_EVENT_FRAME_MAX_CHARS)}`
 
-  it('ends the run as stream-ended through the barrier, without reconnecting', async () => {
+  it('ends the run as stream-ended, without reconnecting', async () => {
     // #given — the stream connects, then delivers a frame that grows past the cap without a delimiter
     const run = startOverTransport(['data: {"type":"server.connected","data":{}}\n\n', oversizedChunk])
 
     // #when — far short of the inactivity window
     await vi.advanceTimersByTimeAsync(1_000)
 
-    // #then — the run fails now and for good: the root is interrupted and confirmed stopped, and the stream is never
-    // opened a second time
-    const error = failure(run)
-    expect(error.kind).toBe('stream-ended')
-    expect(error.quarantined).toBe(false)
-    expect(run.interrupt).toHaveBeenCalledWith(expect.objectContaining({sessionId: ROOT}))
+    // #then — the run fails now and for good: the stream is never opened a second time
+    expect(failure(run).kind).toBe('stream-ended')
     expect(run.subscribe).toHaveBeenCalledTimes(1)
   })
 

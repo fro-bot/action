@@ -52,20 +52,20 @@ export interface LockRecord {
 export type RepoQuiescence =
   | {
       readonly kind: 'clear'
-      readonly source: 'opencode-session-status'
+      readonly source: 'workspace-server-stop'
       readonly directory: string
       readonly checkedAt: string
     }
   | {
       readonly kind: 'busy'
-      readonly source: 'opencode-session-status'
+      readonly source: 'workspace-server-stop'
       readonly directory: string
       readonly checkedAt: string
       readonly sessionIds: readonly string[]
     }
   | {
       readonly kind: 'unknown'
-      readonly source: 'opencode-session-status' | 'unavailable'
+      readonly source: 'workspace-server-stop' | 'unavailable'
       readonly directory: string | null
       readonly reason: string
     }

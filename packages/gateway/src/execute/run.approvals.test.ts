@@ -9,6 +9,7 @@ import {
   makeDeps,
   makeMessage,
   makeStatefulPendingSinkMock,
+  makeStopOpencodeFn,
   makeThread,
   mockCreateDiscordStreamSink,
   mockCreatePermissionCoordinator,
@@ -772,7 +773,7 @@ describe('runMention', () => {
         ['times out', () => new runCoreModule.RunCoreError('timeout', 'Run timed out')],
         ['is cancelled', () => new DOMException('aborted', 'AbortError')],
         ['hits the barrier', () => new runCoreModule.RunCoreError('stream-ended', 'stream closed')],
-        ['is quarantined', () => new runCoreModule.RunCoreError('stream-ended', 'stream closed', true)],
+        ['is quarantined', () => new runCoreModule.RunCoreError('stream-ended', 'stream closed')],
       ])('drops the run’s grants when the run %s', async (_outcome, makeFailure) => {
         // #given a run that earned a grant
         const {runMention} = await import('./run.js')
@@ -789,7 +790,7 @@ describe('runMention', () => {
         })
 
         // #when the run ends
-        await runMention(makeMessage(), makeBinding(), makeDeps())
+        await runMention(makeMessage(), makeBinding(), makeDeps({stopOpencode: makeStopOpencodeFn('unconfirmed')}))
 
         // #then the grant was live during the run, and nothing of it survives the run
         expect(coveredDuringRun).toBe(true)

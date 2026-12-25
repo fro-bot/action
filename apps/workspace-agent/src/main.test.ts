@@ -2,15 +2,14 @@
  * Tests for main.ts — startWorkspaceAgent entrypoint seam.
  *
  * Verifies:
- * 1. The env → supervisor readiness-timeout wiring (WORKSPACE_OPENCODE_READY_TIMEOUT_MS reaches runSupervisedOpencode).
+ * 1. The env → per-run server readiness-timeout wiring (WORKSPACE_OPENCODE_READY_TIMEOUT_MS reaches the run holder).
  * 2. Startup ordering: env is read before any server bind; components start in the same order as the pre-refactor entrypoint.
  * 3. The proxy listening signal is wired: proxyListeningRef.listening becomes true after proxy.listen resolves.
  */
 
-import type {CreateAppFn, ExitFn, ServeFn} from './main.js'
-import type {CreateInstanceDisposerV2Options, InstanceDisposer} from './opencode-instance-v2.js'
+import type {CreateAppFn, CreateOpencodeRunsFn, ExitFn, ServeFn} from './main.js'
 import type {OpencodeProxyHandle, OpencodeProxyV2Options} from './opencode-proxy-v2.js'
-import type {RunSupervisedOpencodeV2Options} from './opencode-server-v2.js'
+import type {OpencodeRunsV2, OpencodeRunsV2Options} from './opencode-server-v2.js'
 import type {ProxyListeningRef, ServerDeps} from './server.js'
 
 import http from 'node:http'
@@ -59,14 +58,29 @@ function makeFakeServeFn(callLog: string[]) {
 }
 
 /**
- * Build a fake runSupervisedOpencode that records the options it was called with
- * and resolves immediately.
+ * Build a fake run holder factory that records the options it was built with. `open` is logged as
+ * `opencodeRuns.open`: from that call on a start is accepted, so an OpenCode process can exist.
  */
-function makeFakeSupervisorFn(callLog: string[], capturedOptions: {value?: RunSupervisedOpencodeV2Options}) {
-  return vi.fn(async (options: RunSupervisedOpencodeV2Options): Promise<void> => {
-    callLog.push('runSupervisedOpencode')
+function makeFakeRunsFn(
+  callLog: string[],
+  capturedOptions: {value?: OpencodeRunsV2Options},
+  overrides: Partial<OpencodeRunsV2> = {},
+): CreateOpencodeRunsFn {
+  return options => {
     capturedOptions.value = options
-  })
+    return {
+      open: async () => {
+        callLog.push('opencodeRuns.open')
+      },
+      start: async () => ({ok: true}),
+      stop: async () => ({ok: true, server: 'none'}),
+      target: () => ({kind: 'unknown'}),
+      close: async () => {
+        callLog.push('opencodeRuns.close')
+      },
+      ...overrides,
+    }
+  }
 }
 
 /**
@@ -145,25 +159,25 @@ describe('startWorkspaceAgent', () => {
     vi.restoreAllMocks()
   })
 
-  describe('env → supervisor readiness-timeout wiring', () => {
-    it('passes WORKSPACE_OPENCODE_READY_TIMEOUT_MS from env to the supervisor', async () => {
+  describe('env → server readiness-timeout wiring', () => {
+    it('passes WORKSPACE_OPENCODE_READY_TIMEOUT_MS from env to the run holder', async () => {
       // #given
       const callLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {
         ...IMAGE_ENV,
         WORKSPACE_OPENCODE_READY_TIMEOUT_MS: '5000',
         WORKSPACE_OPENCODE_TOKEN: 'tok',
       }
       const fakeServeFn = makeFakeServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeProxyFactory = makeFakeProxyFactory(callLog)
 
       // #when
       await startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         reconcileUpdateJournalsFn: async () => {},
@@ -177,17 +191,17 @@ describe('startWorkspaceAgent', () => {
     it('uses the default 60000ms when WORKSPACE_OPENCODE_READY_TIMEOUT_MS is absent', async () => {
       // #given
       const callLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const fakeServeFn = makeFakeServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeProxyFactory = makeFakeProxyFactory(callLog)
 
       // #when
       await startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         reconcileUpdateJournalsFn: async () => {},
@@ -200,26 +214,26 @@ describe('startWorkspaceAgent', () => {
   })
 
   describe('startup ordering', () => {
-    it('starts components in the reordered sequence: serve → createOpencodeProxy → proxy.listen → runSupervisedOpencode', async () => {
+    it('starts components in the reordered sequence: serve → createOpencodeProxy → proxy.listen → opencodeRuns.open', async () => {
       // #given
       // Reordered so OpenCode (spawned unprivileged) is never running before both control ports
       // are bound:
       //   1. serve() — Hono server on :9100, awaited until listening
       //   2. createOpencodeProxy() — proxy factory
       //   3. proxy.listen() — proxy bind on :9200, awaited until settled
-      //   4. runSupervisedOpencode() — supervisor (fire-and-forget), spawned last
+      //   4. opencodeRuns.open() — a start is accepted only from here on
       const callLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const fakeServeFn = makeFakeServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeProxyFactory = makeFakeProxyFactory(callLog)
 
       // #when
       await startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         reconcileUpdateJournalsFn: async () => {},
@@ -230,7 +244,7 @@ describe('startWorkspaceAgent', () => {
       const serveIdx = callLog.indexOf('serve')
       const proxyFactoryIdx = callLog.indexOf('createOpencodeProxy')
       const proxyListenIdx = callLog.indexOf('proxy.listen')
-      const supervisorIdx = callLog.indexOf('runSupervisedOpencode')
+      const supervisorIdx = callLog.indexOf('opencodeRuns.open')
 
       expect(serveIdx).toBeGreaterThanOrEqual(0)
       expect(proxyFactoryIdx).toBeGreaterThanOrEqual(0)
@@ -242,14 +256,14 @@ describe('startWorkspaceAgent', () => {
       expect(proxyListenIdx).toBeLessThan(supervisorIdx)
     })
 
-    it('does not spawn OpenCode (runSupervisedOpencode) until both :9100 is listening and the :9200 bind attempt has settled', async () => {
+    it('does not accept starts until both :9100 is listening and the :9200 bind attempt has settled', async () => {
       // #given — proxy.listen() resolves only after a delay, so a call-order assertion alone
-      // would not catch a regression that calls runSupervisedOpencode before the bind RESOLVES.
+      // would not catch a regression that opens the run holder before the bind RESOLVES.
       const callLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const fakeServeFn = makeFakeServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
 
       let proxyListenResolved = false
       const fakeProxyFactory = vi.fn((_options: OpencodeProxyV2Options): OpencodeProxyHandle => {
@@ -271,18 +285,18 @@ describe('startWorkspaceAgent', () => {
       await startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         reconcileUpdateJournalsFn: async () => {},
         reconcileRecoveryJournalsFn: async () => {},
       })
 
-      // #then — by the time runSupervisedOpencode is invoked, the delayed proxy.listen() had
+      // #then — by the time opencodeRuns.open is invoked, the delayed proxy.listen() had
       // already RESOLVED, not merely been called.
       expect(proxyListenResolved).toBe(true)
       const listenResolvedIdx = callLog.indexOf('proxy.listen:resolved')
-      const supervisorIdx = callLog.indexOf('runSupervisedOpencode')
+      const supervisorIdx = callLog.indexOf('opencodeRuns.open')
       expect(listenResolvedIdx).toBeGreaterThanOrEqual(0)
       expect(supervisorIdx).toBeGreaterThanOrEqual(0)
       expect(listenResolvedIdx).toBeLessThan(supervisorIdx)
@@ -294,7 +308,7 @@ describe('startWorkspaceAgent', () => {
       // WORKSPACE_OPENCODE_READY_TIMEOUT_MS is accessed, and checking that
       // access happens before serve() is called.
       const callLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
 
       // Proxy the env object to record when the timeout key is read
       const rawEnv: NodeJS.ProcessEnv = {...IMAGE_ENV, WORKSPACE_OPENCODE_READY_TIMEOUT_MS: '12345'}
@@ -316,10 +330,7 @@ describe('startWorkspaceAgent', () => {
         },
       )
 
-      const fakeSupervisorFn = vi.fn(async (options: RunSupervisedOpencodeV2Options): Promise<void> => {
-        callLog.push('runSupervisedOpencode')
-        capturedOptions.value = options
-      })
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
 
       const fakeProxyFactory = makeFakeProxyFactory(callLog)
 
@@ -327,7 +338,7 @@ describe('startWorkspaceAgent', () => {
       await startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         reconcileUpdateJournalsFn: async () => {},
@@ -351,12 +362,12 @@ describe('startWorkspaceAgent', () => {
     it('sets proxyListeningRef.listening = true after proxy.listen resolves', async () => {
       // #given
       const callLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const proxyListeningRef: ProxyListeningRef = {listening: false}
 
       const fakeServeFn = makeFakeServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       // Pass the ref through the factory so proxy.listen sets ref.listening = true
       const fakeProxyFactory = makeFakeProxyFactory(callLog, proxyListeningRef)
 
@@ -364,7 +375,7 @@ describe('startWorkspaceAgent', () => {
       await startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         reconcileUpdateJournalsFn: async () => {},
@@ -386,10 +397,10 @@ describe('startWorkspaceAgent', () => {
       // #given — a fake proxy whose listen() always rejects (simulates a :9200 bind failure)
       const callLog: string[] = []
       const exitLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const fakeServeFn = makeFakeServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeExitFn = makeFakeExitFn(exitLog)
 
       const proxyListeningRef: ProxyListeningRef = {listening: false}
@@ -407,14 +418,14 @@ describe('startWorkspaceAgent', () => {
       })
 
       // #when / #then — a failed :9200 bind is fatal, exactly like a failed :9100 bind: exitFn(1)
-      // and runSupervisedOpencode (which would spawn OpenCode as uid 10001) is never called. A
+      // and the run holder (which would let a start spawn OpenCode as uid 10001) is never opened. A
       // free :9200 left standing would let the unprivileged agent bind it and receive the
       // gateway's bearer token instead of the real proxy.
       await expect(
         startWorkspaceAgent({
           env: fakeEnv,
           serveFn: fakeServeFn,
-          runSupervisedOpencodeFn: fakeSupervisorFn,
+          createOpencodeRunsFn: fakeRunsFn,
           createOpencodeProxyFn: fakeProxyFactory,
           readSecretFn: (_name: string) => 'fake-token',
           exitFn: fakeExitFn,
@@ -425,7 +436,7 @@ describe('startWorkspaceAgent', () => {
 
       expect(exitLog).toEqual(['exit(1)'])
       expect(proxyListeningRef.listening).toBe(false)
-      expect(callLog).not.toContain('runSupervisedOpencode')
+      expect(callLog).not.toContain('opencodeRuns.open')
     })
   })
 
@@ -440,10 +451,10 @@ describe('startWorkspaceAgent', () => {
       // #given — a fake proxy that exposes the real server so we can fire events post-startup
       const callLog: string[] = []
       const exitLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const fakeServeFn = makeFakeServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeExitFn = makeFakeExitFn(exitLog)
 
       let capturedServer: http.Server | undefined
@@ -462,7 +473,7 @@ describe('startWorkspaceAgent', () => {
       await startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         exitFn: fakeExitFn,
@@ -488,10 +499,10 @@ describe('startWorkspaceAgent', () => {
       // #given — same setup as the 'close' test
       const callLog: string[] = []
       const exitLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const fakeServeFn = makeFakeServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeExitFn = makeFakeExitFn(exitLog)
 
       let capturedServer: http.Server | undefined
@@ -509,7 +520,7 @@ describe('startWorkspaceAgent', () => {
       await startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         exitFn: fakeExitFn,
@@ -539,14 +550,14 @@ describe('startWorkspaceAgent', () => {
 
       const callLog: string[] = []
       const exitLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       // makeControllableServeFn (not makeFakeServeFn): makeFakeServeFn fires the listening
       // callback SYNCHRONOUSLY from inside serveFn, before the `boundServer = serveFn(...)`
       // assignment in main.ts completes — harmless for tests that never reach shutdown(), but
       // this test does, and shutdown()'s `server.close()` needs the real resolved server.
       const {serveFn: fakeServeFn, fireListening} = makeControllableServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeExitFn = makeFakeExitFn(exitLog)
 
       const fakeProxyFactory = vi.fn((_options: OpencodeProxyV2Options): OpencodeProxyHandle => {
@@ -568,7 +579,7 @@ describe('startWorkspaceAgent', () => {
       const startupPromise = startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         exitFn: fakeExitFn,
@@ -604,14 +615,14 @@ describe('startWorkspaceAgent', () => {
   })
 
   describe('error handling', () => {
-    it('exits(1) via the injected exitFn and never calls runSupervisedOpencodeFn when createOpencodeProxyFn throws', async () => {
+    it('exits(1) via the injected exitFn and never opens the run holder when createOpencodeProxyFn throws', async () => {
       // #given — token read and :9100 bind both succeed; only the proxy factory throws.
       const callLog: string[] = []
       const exitLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const fakeServeFn = makeFakeServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeExitFn = makeFakeExitFn(exitLog)
       const throwingProxyFactory = vi.fn((_options: OpencodeProxyV2Options): OpencodeProxyHandle => {
         callLog.push('createOpencodeProxy')
@@ -623,7 +634,7 @@ describe('startWorkspaceAgent', () => {
         startWorkspaceAgent({
           env: fakeEnv,
           serveFn: fakeServeFn,
-          runSupervisedOpencodeFn: fakeSupervisorFn,
+          createOpencodeRunsFn: fakeRunsFn,
           createOpencodeProxyFn: throwingProxyFactory,
           readSecretFn: (_name: string) => 'fake-token',
           exitFn: fakeExitFn,
@@ -633,7 +644,7 @@ describe('startWorkspaceAgent', () => {
       ).rejects.toThrow('exitFn(1)')
 
       expect(exitLog).toEqual(['exit(1)'])
-      expect(callLog).not.toContain('runSupervisedOpencode')
+      expect(callLog).not.toContain('opencodeRuns.open')
     })
 
     it('exits(1) via the injected exitFn and never binds :9100 when readSecretFn throws — the token is read before any server bind', async () => {
@@ -643,10 +654,10 @@ describe('startWorkspaceAgent', () => {
       // production exit path, and assert serveFn was never invoked — nothing bound.
       const callLog: string[] = []
       const exitLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const fakeServeFn = makeFakeServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeProxyFactory = makeFakeProxyFactory(callLog)
       const fakeExitFn = makeFakeExitFn(exitLog)
 
@@ -655,7 +666,7 @@ describe('startWorkspaceAgent', () => {
         startWorkspaceAgent({
           env: fakeEnv,
           serveFn: fakeServeFn,
-          runSupervisedOpencodeFn: fakeSupervisorFn,
+          createOpencodeRunsFn: fakeRunsFn,
           createOpencodeProxyFn: fakeProxyFactory,
           readSecretFn: (_name: string) => {
             throw new Error('Missing required secret: WORKSPACE_OPENCODE_TOKEN')
@@ -669,7 +680,7 @@ describe('startWorkspaceAgent', () => {
       expect(exitLog).toEqual(['exit(1)'])
       expect(callLog).not.toContain('serve')
       expect(callLog).not.toContain('createOpencodeProxy')
-      expect(callLog).not.toContain('runSupervisedOpencode')
+      expect(callLog).not.toContain('opencodeRuns.open')
     })
   })
 
@@ -685,17 +696,17 @@ describe('startWorkspaceAgent', () => {
     it('does not create the proxy or spawn OpenCode until the :9100 listening callback fires', async () => {
       // #given
       const callLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const {serveFn: fakeServeFn, fireListening} = makeControllableServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeProxyFactory = makeFakeProxyFactory(callLog)
 
       // #when — kick off startup but do NOT fire the listening callback yet
       const startupPromise = startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         reconcileUpdateJournalsFn: async () => {},
@@ -703,7 +714,7 @@ describe('startWorkspaceAgent', () => {
       })
 
       // Flush pending microtasks and a macrotask — a regression that stopped awaiting the bind
-      // outcome would have raced straight through to createOpencodeProxy/runSupervisedOpencode
+      // outcome would have raced straight through to createOpencodeProxy/opencodeRuns.open
       // by now.
       await Promise.resolve()
       await Promise.resolve()
@@ -712,7 +723,7 @@ describe('startWorkspaceAgent', () => {
       // #then — serve() was called, but startup is still blocked on the bind outcome
       expect(callLog).toContain('serve')
       expect(callLog).not.toContain('createOpencodeProxy')
-      expect(callLog).not.toContain('runSupervisedOpencode')
+      expect(callLog).not.toContain('opencodeRuns.open')
 
       // #when — the bind finally succeeds
       fireListening()
@@ -720,17 +731,17 @@ describe('startWorkspaceAgent', () => {
 
       // #then — startup proceeds, in order, once the bind outcome resolves
       expect(callLog.indexOf('createOpencodeProxy')).toBeGreaterThanOrEqual(0)
-      expect(callLog.indexOf('runSupervisedOpencode')).toBeGreaterThanOrEqual(0)
+      expect(callLog.indexOf('opencodeRuns.open')).toBeGreaterThanOrEqual(0)
     })
 
     it('exits(1) via exitFn and never creates the proxy or spawns OpenCode when the :9100 server emits "error" before listening', async () => {
       // #given
       const callLog: string[] = []
       const exitLog: string[] = []
-      const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+      const capturedOptions: {value?: OpencodeRunsV2Options} = {}
       const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
       const {serveFn: fakeServeFn, fireError} = makeControllableServeFn(callLog)
-      const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+      const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
       const fakeProxyFactory = makeFakeProxyFactory(callLog)
       const fakeExitFn = makeFakeExitFn(exitLog)
 
@@ -738,7 +749,7 @@ describe('startWorkspaceAgent', () => {
       const startupPromise = startWorkspaceAgent({
         env: fakeEnv,
         serveFn: fakeServeFn,
-        runSupervisedOpencodeFn: fakeSupervisorFn,
+        createOpencodeRunsFn: fakeRunsFn,
         createOpencodeProxyFn: fakeProxyFactory,
         readSecretFn: (_name: string) => 'fake-token',
         exitFn: fakeExitFn,
@@ -759,7 +770,7 @@ describe('startWorkspaceAgent', () => {
       await expect(startupPromise).rejects.toThrow('exitFn(1)')
       expect(exitLog).toEqual(['exit(1)'])
       expect(callLog).not.toContain('createOpencodeProxy')
-      expect(callLog).not.toContain('runSupervisedOpencode')
+      expect(callLog).not.toContain('opencodeRuns.open')
     })
 
     describe('bind timeout', () => {
@@ -775,10 +786,10 @@ describe('startWorkspaceAgent', () => {
         // #given — a serve fn that never calls back and never errors
         const callLog: string[] = []
         const exitLog: string[] = []
-        const capturedOptions: {value?: RunSupervisedOpencodeV2Options} = {}
+        const capturedOptions: {value?: OpencodeRunsV2Options} = {}
         const fakeEnv: NodeJS.ProcessEnv = {...IMAGE_ENV}
         const {serveFn: fakeServeFn} = makeControllableServeFn(callLog)
-        const fakeSupervisorFn = makeFakeSupervisorFn(callLog, capturedOptions)
+        const fakeRunsFn = makeFakeRunsFn(callLog, capturedOptions)
         const fakeProxyFactory = makeFakeProxyFactory(callLog)
         const fakeExitFn = makeFakeExitFn(exitLog)
 
@@ -786,7 +797,7 @@ describe('startWorkspaceAgent', () => {
         const startupPromise = startWorkspaceAgent({
           env: fakeEnv,
           serveFn: fakeServeFn,
-          runSupervisedOpencodeFn: fakeSupervisorFn,
+          createOpencodeRunsFn: fakeRunsFn,
           createOpencodeProxyFn: fakeProxyFactory,
           readSecretFn: (_name: string) => 'fake-token',
           exitFn: fakeExitFn,
@@ -801,7 +812,7 @@ describe('startWorkspaceAgent', () => {
         // #then
         expect(exitLog).toEqual(['exit(1)'])
         expect(callLog).not.toContain('createOpencodeProxy')
-        expect(callLog).not.toContain('runSupervisedOpencode')
+        expect(callLog).not.toContain('opencodeRuns.open')
       })
     })
   })
@@ -826,7 +837,7 @@ describe('startWorkspaceAgent — startup journal reconciliation race timer (C5a
     await startWorkspaceAgent({
       env: fakeEnv,
       serveFn: makeFakeServeFn(callLog),
-      runSupervisedOpencodeFn: makeFakeSupervisorFn(callLog, {}),
+      createOpencodeRunsFn: makeFakeRunsFn(callLog, {}),
       createOpencodeProxyFn: makeFakeProxyFactory(callLog),
       readSecretFn: (_name: string) => 'fake-token',
       reconcileUpdateJournalsFn: async () => {},
@@ -855,7 +866,7 @@ describe('startWorkspaceAgent — recovery-journal reconciliation (slice 5c)', (
     await startWorkspaceAgent({
       env: fakeEnv,
       serveFn: makeFakeServeFn(callLog),
-      runSupervisedOpencodeFn: makeFakeSupervisorFn(callLog, {}),
+      createOpencodeRunsFn: makeFakeRunsFn(callLog, {}),
       createOpencodeProxyFn: makeFakeProxyFactory(callLog),
       readSecretFn: (_name: string) => 'fake-token',
       reconcileRecoveryJournalsFn: async () => {
@@ -883,7 +894,7 @@ describe('startWorkspaceAgent — recovery-journal reconciliation (slice 5c)', (
     const startPromise = startWorkspaceAgent({
       env: fakeEnv,
       serveFn: makeFakeServeFn(callLog),
-      runSupervisedOpencodeFn: makeFakeSupervisorFn(callLog, {}),
+      createOpencodeRunsFn: makeFakeRunsFn(callLog, {}),
       createOpencodeProxyFn: makeFakeProxyFactory(callLog),
       readSecretFn: (_name: string) => 'fake-token',
       reconcileRecoveryJournalsFn: async () => new Promise<void>(() => {}),
@@ -916,7 +927,7 @@ describe('startWorkspaceAgent — recovery-journal reconciliation (slice 5c)', (
     await startWorkspaceAgent({
       env: fakeEnv,
       serveFn: makeFakeServeFn(callLog),
-      runSupervisedOpencodeFn: makeFakeSupervisorFn(callLog, {}),
+      createOpencodeRunsFn: makeFakeRunsFn(callLog, {}),
       createOpencodeProxyFn: makeFakeProxyFactory(callLog),
       readSecretFn: (_name: string) => 'fake-token',
       reconcileRecoveryJournalsFn: async () => {},
@@ -945,7 +956,7 @@ describe('startWorkspaceAgent — control-API logger wiring (#1889)', () => {
       await startWorkspaceAgent({
         env: {...IMAGE_ENV, WORKSPACE_OPENCODE_TOKEN: 'tok'},
         serveFn: makeFakeServeFn(callLog),
-        runSupervisedOpencodeFn: makeFakeSupervisorFn(callLog, {}),
+        createOpencodeRunsFn: makeFakeRunsFn(callLog, {}),
         createOpencodeProxyFn: makeFakeProxyFactory(callLog),
         readSecretFn: (_name: string) => 'fake-token',
         reconcileUpdateJournalsFn: async () => {},
@@ -980,7 +991,7 @@ describe('startWorkspaceAgent — updateNetworkConfig wiring (A1)', () => {
     await startWorkspaceAgent({
       env: fakeEnv,
       serveFn: makeFakeServeFn(callLog),
-      runSupervisedOpencodeFn: makeFakeSupervisorFn(callLog, {}),
+      createOpencodeRunsFn: makeFakeRunsFn(callLog, {}),
       createOpencodeProxyFn: makeFakeProxyFactory(callLog),
       readSecretFn: (_name: string) => 'fake-token',
       reconcileUpdateJournalsFn: async () => {},
@@ -1008,7 +1019,7 @@ describe('startWorkspaceAgent — updateNetworkConfig wiring (A1)', () => {
     await startWorkspaceAgent({
       env: fakeEnv,
       serveFn: makeFakeServeFn(callLog),
-      runSupervisedOpencodeFn: makeFakeSupervisorFn(callLog, {}),
+      createOpencodeRunsFn: makeFakeRunsFn(callLog, {}),
       createOpencodeProxyFn: makeFakeProxyFactory(callLog),
       readSecretFn: (_name: string) => 'fake-token',
       reconcileUpdateJournalsFn: async () => {},
@@ -1030,7 +1041,7 @@ describe('startWorkspaceAgent — updateNetworkConfig wiring (A1)', () => {
     await startWorkspaceAgent({
       env: fakeEnv,
       serveFn: makeFakeServeFn(callLog),
-      runSupervisedOpencodeFn: makeFakeSupervisorFn(callLog, {}),
+      createOpencodeRunsFn: makeFakeRunsFn(callLog, {}),
       createOpencodeProxyFn: makeFakeProxyFactory(callLog),
       readSecretFn: (_name: string) => 'fake-token',
       reconcileUpdateJournalsFn: async () => {},
@@ -1043,43 +1054,32 @@ describe('startWorkspaceAgent — updateNetworkConfig wiring (A1)', () => {
   })
 })
 
-describe('startWorkspaceAgent \u2014 OpenCode instance disposer wiring', () => {
-  it('builds the disposer against the local OpenCode loopback upstream and hands it to createApp', async () => {
+describe('startWorkspaceAgent — run holder wiring', () => {
+  it('hands the control API and the proxy the same run holder, and the status /readyz reads', async () => {
     // #given
     const callLog: string[] = []
     const captured: {value?: ServerDeps} = {}
-    const supervisorOptions: {value?: RunSupervisedOpencodeV2Options} = {}
-    const disposer: InstanceDisposer = async () => ({kind: 'disposed'})
-    const createInstanceDisposerFn = vi.fn((_options: CreateInstanceDisposerV2Options) => disposer)
+    const runsOptions: {value?: OpencodeRunsV2Options} = {}
+    const target = vi.fn(() => ({kind: 'exited'}) as const)
+    const fakeProxyFactory = makeFakeProxyFactory(callLog)
 
     // #when
     await startWorkspaceAgent({
       env: {...IMAGE_ENV, WORKSPACE_OPENCODE_TOKEN: 'tok'},
       serveFn: makeFakeServeFn(callLog),
-      runSupervisedOpencodeFn: makeFakeSupervisorFn(callLog, supervisorOptions),
-      createOpencodeProxyFn: makeFakeProxyFactory(callLog),
+      createOpencodeRunsFn: makeFakeRunsFn(callLog, runsOptions, {target}),
+      createOpencodeProxyFn: fakeProxyFactory,
       readSecretFn: (_name: string) => 'fake-token',
       reconcileUpdateJournalsFn: async () => {},
       reconcileRecoveryJournalsFn: async () => {},
       createAppFn: makeCapturingCreateAppFn(captured),
-      createInstanceDisposerFn,
     })
 
-    // #then the disposer targets the same loopback port the supervisor starts OpenCode on
-    expect(captured.value?.instanceDisposer).toBe(disposer)
-    expect(createInstanceDisposerFn).toHaveBeenCalledOnce()
-    const options = createInstanceDisposerFn.mock.calls[0]?.[0]
-    expect(options?.upstreamUrl).toBe(`http://127.0.0.1:${supervisorOptions.value?.port}`)
-
-    // #then it only fires while the supervisor reports OpenCode ready
-    const statusRef = supervisorOptions.value?.statusRef
-    expect(statusRef).toBeDefined()
-    if (statusRef === undefined) throw new Error('unreachable')
-    for (const status of ['starting', 'down', 'degraded'] as const) {
-      statusRef.status = status
-      expect({status, running: options?.isRunning?.()}).toEqual({status, running: false})
-    }
-    statusRef.status = 'ready'
-    expect(options?.isRunning?.()).toBe(true)
+    // #then
+    expect(runsOptions.value?.rootDir).toBe('/workspace/repos')
+    expect(captured.value?.opencodeStatus).toBe(runsOptions.value?.statusRef)
+    expect(captured.value?.opencodeRuns).toBeDefined()
+    expect(fakeProxyFactory.mock.calls[0]?.[0].resolveRun('run-1')).toEqual({kind: 'exited'})
+    expect(target).toHaveBeenCalledWith('run-1')
   })
 })

@@ -1,0 +1,1 @@
+import{EventStreamSerde as e,eventStreamSerdeProvider as t,init_event_streams as n}from"./event-streams-4f1fe95e.js";n();export{e as EventStreamSerde,t as eventStreamSerdeProvider};

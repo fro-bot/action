@@ -4,6 +4,7 @@ import type {ConfirmExpiredHolder, CoordinationConfig, LockRecord, RepoQuiescenc
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
 import {err, ok} from '../shared/types.js'
+import {CONFIRMATION_DEADLINE_MS} from './lock-audit.js'
 import {acquireLock} from './lock.js'
 
 const LOCK_KEY = 'fro-bot-state/coordination/owner/repo/locks/repo.json'
@@ -44,13 +45,13 @@ function runState(overrides: Partial<RunState> = {}): RunState {
 }
 
 function clear(): RepoQuiescence {
-  return {kind: 'clear', source: 'opencode-session-status', directory: DIRECTORY, checkedAt: '2026-04-24T18:15:00.000Z'}
+  return {kind: 'clear', source: 'workspace-server-stop', directory: DIRECTORY, checkedAt: '2026-04-24T18:15:00.000Z'}
 }
 
 function busy(sessionIds: readonly string[]): RepoQuiescence {
   return {
     kind: 'busy',
-    source: 'opencode-session-status',
+    source: 'workspace-server-stop',
     directory: DIRECTORY,
     checkedAt: '2026-04-24T18:15:00.000Z',
     sessionIds,
@@ -214,7 +215,7 @@ describe('acquireLock — corroborated expired takeover', () => {
       'unknown',
       async (): Promise<RepoQuiescence> => ({
         kind: 'unknown',
-        source: 'opencode-session-status',
+        source: 'workspace-server-stop',
         directory: DIRECTORY,
         reason: 'status-request-failed',
       }),
@@ -267,14 +268,14 @@ describe('acquireLock — corroborated expired takeover', () => {
   })
 
   it('blocks on timeout even when the callback ignores the abort signal, and drops a late clear', async () => {
-    // #given — callback ignores the signal and resolves clear only after 6s
+    // #given — callback ignores the signal and resolves clear only after the deadline
     const store = createMemoryStore(lockRecord())
     let sawAbort = false
     const confirm: ConfirmExpiredHolder = async ({signal}) => {
       signal.addEventListener('abort', () => {
         sawAbort = true
       })
-      await new Promise(resolve => setTimeout(resolve, 6000))
+      await new Promise(resolve => setTimeout(resolve, CONFIRMATION_DEADLINE_MS + 1000))
       return clear()
     }
 
@@ -282,7 +283,7 @@ describe('acquireLock — corroborated expired takeover', () => {
     const pending = acquireLock(configFor(store.adapter), 'owner/repo', 'g2', 'discord', 'run-2', createLogger(), {
       confirmExpiredHolder: confirm,
     })
-    await vi.advanceTimersByTimeAsync(5000)
+    await vi.advanceTimersByTimeAsync(CONFIRMATION_DEADLINE_MS)
     const result = await pending
     await vi.advanceTimersByTimeAsync(2000)
 
@@ -297,11 +298,11 @@ describe('acquireLock — corroborated expired takeover', () => {
   it.each([
     ['null', null],
     ['unknown kind', {kind: 'idle'}],
-    ['clear missing directory', {kind: 'clear', source: 'opencode-session-status', checkedAt: 'x'}],
+    ['clear missing directory', {kind: 'clear', source: 'workspace-server-stop', checkedAt: 'x'}],
     ['clear with wrong source', {kind: 'clear', source: 'elsewhere', directory: DIRECTORY, checkedAt: 'x'}],
     [
       'busy with non-string ids',
-      {kind: 'busy', source: 'opencode-session-status', directory: DIRECTORY, checkedAt: 'x', sessionIds: [1]},
+      {kind: 'busy', source: 'workspace-server-stop', directory: DIRECTORY, checkedAt: 'x', sessionIds: [1]},
     ],
   ])('blocks on a malformed callback result (%s)', async (_label, malformed) => {
     // #given
@@ -583,7 +584,7 @@ describe('acquireLock — audit events', () => {
     expect(outcome).toMatchObject({
       correlationId: attempt.correlationId,
       decision: 'blocked-busy',
-      confirmationSource: 'opencode-session-status',
+      confirmationSource: 'workspace-server-stop',
       confirmationDirectory: DIRECTORY,
       confirmationCheckedAt: '2026-04-24T18:15:00.000Z',
       confirmationBusyCount: 1,

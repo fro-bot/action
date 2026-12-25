@@ -10,7 +10,6 @@ import {createOwnershipLedger} from '@fro-bot/runtime'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
 import {LIVE_RECONCILE_TIMEOUT_MS, reconcileLivePass} from './live-reconcile.js'
-import {DEFAULT_SETTLE_TIMEOUT_MS} from './settle-owned-sessions-v2.js'
 
 const PARENT = 'sess-root'
 
@@ -41,8 +40,7 @@ afterEach(() => {
 })
 
 describe('reconcileLivePass', () => {
-  it('shares the settle budget, so a slow-but-answering server is not abandoned before teardown would be', () => {
-    expect(LIVE_RECONCILE_TIMEOUT_MS).toBe(DEFAULT_SETTLE_TIMEOUT_MS)
+  it('allows a slow-but-answering server 15 s per pass', () => {
     expect(LIVE_RECONCILE_TIMEOUT_MS).toBe(15_000)
   })
 

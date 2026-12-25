@@ -13,7 +13,7 @@
  *
  * Two more runs background a short `shell` job (bgshell probes p20 and p22): one completes after the job's notice and
  * the root turn it wakes, with the job's marker written; the other hits the wall-clock deadline while draining, and the
- * job is killed by `DELETE /api/shell/:id` before it can write its marker.
+ * server stop that follows kills the job before it can write its marker.
  *
  * A run on the workspace's own config has a Code Mode script start an `agent()` child, which outlasts the inactivity
  * window and raises an approval: the run waits for it, routes the approval, and keeps its text out of the reply.
@@ -53,6 +53,7 @@ import {createPostReplyFactoryV2, OPERATOR_REJECT_MESSAGE_V2} from './permission
 import {RunCoreError} from './run-core-shared.js'
 import {makeCoordinator, makeLogger, makeSink} from './run-core-v2.fixture.js'
 import {runOpenCodeCoreV2} from './run-core-v2.js'
+import {toRuntimeLogger} from './runtime-logger.js'
 import {getWaitReason, onWaitReasonChange} from './wait-reason-registry.js'
 
 const BINARY = process.env.FRO_BOT_OPENCODE_V2_BIN
@@ -220,6 +221,7 @@ interface StockServer {
   /** The loopback base URL and bearer, for a call the gateway never makes (reading the saved-permission store). */
   readonly baseUrl: string
   readonly authorization: string
+  readonly shutdown: () => Promise<unknown>
 }
 
 /**
@@ -262,7 +264,7 @@ async function startStockServer(
         model: 'fake/fixture-model',
       },
     },
-    makeLogger() as never,
+    toRuntimeLogger(makeLogger()),
   )
   expect(started.success).toBe(true)
   if (!started.success) throw new Error('the stock server did not start')
@@ -274,7 +276,14 @@ async function startStockServer(
     baseUrl: server.url,
     headers: {authorization: server.authorizationHeader()},
   })
-  return {repo, provider, client, baseUrl: server.url, authorization: server.authorizationHeader()}
+  return {
+    repo,
+    provider,
+    client,
+    baseUrl: server.url,
+    authorization: server.authorizationHeader(),
+    shutdown: async () => server.shutdown(),
+  }
 }
 
 /** A coordinator that answers every approval `once` through the same reply route the gateway uses. */
@@ -425,13 +434,15 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
     expect(await stock.client.listShells({directory: stock.repo})).toEqual({success: true, data: []})
   }, 120_000)
 
-  it('kills the backgrounded shell at the wall-clock deadline: no marker is written', async () => {
-    // #given — an 8 s job and a 4 s deadline
+  it('a server stop after the wall-clock deadline kills the backgrounded shell: no marker is written', async () => {
+    // #given — a 10 s job, and a deadline that fires once the reply has finished with that job still running. Fired from
+    // the loop's own report of it, not a timer: on a loaded machine a timer can beat the model's answer
+    const jobMs = 10_000
     let marker = ''
     const stock = await startStockServer(repo => {
       marker = path.join(repo, 'bg-marker.txt')
       return [
-        {tool: {name: 'shell', args: {command: `sleep 8 && touch ${marker}`, background: true}}},
+        {tool: {name: 'shell', args: {command: `sleep ${jobMs / 1000} && touch ${marker}`, background: true}}},
         {text: SHELL_STARTED_TEXT},
         {text: SHELL_DONE_TEXT},
       ]
@@ -439,7 +450,19 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
     const ledger = createOwnershipLedger()
     const {coordinator} = answeringCoordinator(stock)
     const controller = new AbortController()
-    const deadline = setTimeout(() => controller.abort(), 4_000)
+    let outstandingAtDeadline: string[] = []
+    const logger: GatewayLogger = {
+      ...makeLogger(),
+      info: (_context, message) => {
+        if (message !== 'run-core: root idle with owned work outstanding — draining') return
+        outstandingAtDeadline = ledger
+          .snapshot()
+          .filter(entry => entry.state !== 'settled')
+          .map(entry => entry.sessionId)
+        // After the loop has begun the drain in this same turn.
+        queueMicrotask(() => controller.abort())
+      },
+    }
 
     // #when
     const outcome = await runOpenCodeCoreV2({
@@ -448,24 +471,23 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
       promptText: 'run the background job',
       sink: makeSink(),
       signal: controller.signal,
-      logger: makeLogger(),
+      logger,
       coordinator,
       ownershipLedger: ledger,
     }).then(
       () => null,
       (error: unknown) => error,
     )
-    clearTimeout(deadline)
 
-    // #then — a drain that ran out of time. The kill's error notice woke the root; the stop interrupted it and the
-    // directory then stayed quiet for the whole window, so the stop is confirmed and the run is not quarantined.
+    // #then — a drain that ran out of time, with the job still running: the core stops nothing itself
+    expect(outstandingAtDeadline).toEqual([expect.stringMatching(/^shell:sh_/)])
     expect(outcome).toBeInstanceOf(RunCoreError)
     expect((outcome as RunCoreError).kind).toBe('drain-timeout')
-    expect((outcome as RunCoreError).quarantined).toBe(false)
-    expect(await stock.client.listShells({directory: stock.repo})).toEqual({success: true, data: []})
+    expect(existsSync(marker)).toBe(false)
 
-    // #when — long enough for the job to have finished had it been left alone
-    await sleep(8_000)
+    // #when — the run's server is stopped, then long enough for the job to have finished had it been left alone
+    await stock.shutdown()
+    await sleep(jobMs + 1_000)
 
     // #then
     expect(existsSync(marker)).toBe(false)
@@ -475,7 +497,7 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
 describe.skipIf(!hasBinary)('runOpenCodeCoreV2 with a Code Mode `agent()` child', () => {
   it('waits out the child, routes its approval and keeps its text out of the reply', async () => {
     // #given the workspace's config, and a child that takes longer than the window and reads outside the checkout
-    const workspace = buildWorkspaceConfigV2({plugins: []}, makeLogger() as never)
+    const workspace = buildWorkspaceConfigV2({plugins: []}, toRuntimeLogger(makeLogger()))
     if (!workspace.success) throw new Error(workspace.error)
     const stock = await startStockServer(
       repo => {

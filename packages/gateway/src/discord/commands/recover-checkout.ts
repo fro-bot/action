@@ -264,11 +264,15 @@ async function runRecoverCheckoutFlow(params: {
   if (guardResult.outcome === 'blocked') {
     const why =
       guardResult.reason === 'workspace-busy'
-        ? 'its workspace still shows running sessions'
-        : 'its workspace activity could not be confirmed'
+        ? 'its run is still active'
+        : 'the workspace could not confirm that the old run’s OpenCode server stopped'
+    const next =
+      guardResult.reason === 'workspace-busy'
+        ? 'Try again shortly.'
+        : 'Try again shortly; if it persists, the operator needs to restart the workspace container.'
     await editInteractionAsync(
       interaction,
-      {content: `\`${repoSlug}\` has an expired lock but ${why}, so recovery was not started. Try again shortly.`},
+      {content: `\`${repoSlug}\` has an expired lock but ${why}, so recovery was not started. ${next}`},
       log,
     )
     return

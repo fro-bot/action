@@ -525,7 +525,7 @@ export function makeQuiescenceFn(kind: 'clear' | 'busy' | 'unknown' = 'unknown')
   if (kind === 'clear') {
     return vi.fn().mockResolvedValue({
       kind: 'clear' as const,
-      source: 'opencode-session-status' as const,
+      source: 'workspace-server-stop' as const,
       directory: '/workspace/repos/acme/widget',
       checkedAt: '2026-01-01T00:00:00.000Z',
     })
@@ -533,7 +533,7 @@ export function makeQuiescenceFn(kind: 'clear' | 'busy' | 'unknown' = 'unknown')
   if (kind === 'busy') {
     return vi.fn().mockResolvedValue({
       kind: 'busy' as const,
-      source: 'opencode-session-status' as const,
+      source: 'workspace-server-stop' as const,
       directory: '/workspace/repos/acme/widget',
       checkedAt: '2026-01-01T00:00:00.000Z',
       sessionIds: ['ses_1'],
@@ -594,6 +594,20 @@ export function makeRecoverFn() {
   })
 }
 
+/** `RunMentionDeps.startOpencode`: the server is ready. */
+export function makeStartOpencodeFn() {
+  return vi.fn<RunMentionDeps['startOpencode']>(async () => ok(undefined))
+}
+
+/** `RunMentionDeps.stopOpencode`: a confirmed stop. `unconfirmed` is the workspace that cannot confirm the exit. */
+export function makeStopOpencodeFn(
+  result: 'stopped' | 'exited' | 'none' | 'shutting-down' | 'unconfirmed' = 'stopped',
+) {
+  return vi.fn<RunMentionDeps['stopOpencode']>(async () =>
+    result === 'unconfirmed' ? err({kind: 'exit-unconfirmed' as const}) : ok(result),
+  )
+}
+
 export function makeDeps(overrides: Partial<RunMentionDeps> = {}): RunMentionDeps {
   return {
     coordinationConfig: {} as CoordinationConfig,
@@ -612,6 +626,8 @@ export function makeDeps(overrides: Partial<RunMentionDeps> = {}): RunMentionDep
     approvalMode: overrides.approvalMode ?? 'approval-required',
     statusMode: overrides.statusMode ?? 'live-status',
     ensureClone: overrides.ensureClone ?? makeEnsureCloneFn('success'),
+    startOpencode: overrides.startOpencode ?? makeStartOpencodeFn(),
+    stopOpencode: overrides.stopOpencode ?? makeStopOpencodeFn(),
     readyz: overrides.readyz ?? makeReadyzFn('ready'),
     update: overrides.update ?? makeUpdateFn('ready'),
     previewRecovery: overrides.previewRecovery ?? makePreviewRecoveryFn(),
@@ -882,26 +898,4 @@ export function mockRunOpenCodeCoreAbortedBy(viaRegistryAbort: () => void) {
     viaRegistryAbort()
     throw new runCoreSharedModule.RunCoreError('timeout', 'run-core: signal aborted')
   })
-}
-
-/**
- * `session.messages` data for a root session that has stopped: its prompt, then an assistant reply to it that an
- * abort finished (`MessageAbortedError`, with a completion time). This is the evidence the termination barrier
- * accepts as "the root stopped"; a root that is merely absent from `session.status` is not.
- */
-export function stoppedRootMessages(rootSessionId: string): readonly object[] {
-  return [
-    {info: {id: 'msg_user_1', sessionID: rootSessionId, role: 'user', time: {created: 1_000}}, parts: []},
-    {
-      info: {
-        id: 'msg_assistant_1',
-        sessionID: rootSessionId,
-        role: 'assistant',
-        parentID: 'msg_user_1',
-        time: {created: 1_001, completed: 1_002},
-        error: {name: 'MessageAbortedError', data: {message: 'The operation was aborted.'}},
-      },
-      parts: [],
-    },
-  ]
 }

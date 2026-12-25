@@ -1,5 +1,5 @@
-import type {CoordinationConfig, LockRecord, V2ShellSummary} from '@fro-bot/runtime'
-import type {ActiveSessionsClient} from './repo-quiescence-v2.js'
+import type {CoordinationConfig, LockRecord, Result} from '@fro-bot/runtime'
+import type {StopOpencodeError, StoppedServer} from '../workspace-api/types.js'
 
 import {err, ok} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
@@ -12,24 +12,23 @@ import {
   makeDefaultQueue,
   makeDeps,
   makeMessage,
+  makeStopOpencodeFn,
   mockRunOpenCodeCoreV2,
   mockRuntime,
   setupHappyPath,
 } from './test-helpers.js'
 import * as runCoreModule from './run-core-shared.js'
-import {createRepoQuiescenceCheckerV2} from './repo-quiescence-v2.js'
+import {createRepoQuiescenceChecker} from './repo-quiescence.js'
 /* eslint-enable perfectionist/sort-imports */
 
 // ---------------------------------------------------------------------------
 // Composed: a quarantined run's lock decays past its TTL; a NEW acquisition for the same repo goes through the
-// REAL acquireLock (in-memory store with real ETag semantics) and the REAL workspace checker. Only the V2
-// client is faked. A running child or shell must keep the old lock in place and the new run unexecuted.
+// REAL acquireLock (in-memory store with real ETag semantics) and the REAL workspace checker. Only the workspace's
+// stop answer is faked. An unconfirmed stop must keep the old lock in place and the new run unexecuted.
 // ---------------------------------------------------------------------------
 
 const NOW = new Date('2026-04-24T18:00:00.000Z')
 const LEASE_TTL_MS = 900_000
-
-const REPO_DIRECTORY = '/workspace/repos/acme/widget'
 
 function createInMemoryLockConfig() {
   const objects = new Map<string, {data: string; etag: string}>()
@@ -68,25 +67,14 @@ function createInMemoryLockConfig() {
   return {config, lock}
 }
 
-interface WorkspaceActivity {
-  /** Sessions the server reports active, all stored under the repo's directory. */
-  readonly active?: Readonly<Record<string, {readonly type: string}>>
-  readonly shells?: readonly V2ShellSummary[]
-}
-
-function checkerWith({active = {}, shells = []}: WorkspaceActivity) {
-  const client: ActiveSessionsClient = {
-    session: {active: async () => active, list: vi.fn(async () => ({data: []}))},
-    getSession: async ({sessionId}) =>
-      ok({id: sessionId, parentId: null, directory: REPO_DIRECTORY, outcome: null, title: null}),
-    listShells: async () => ok(shells),
-  }
-  return createRepoQuiescenceCheckerV2({
-    workspaceOpencodeUrl: 'http://workspace:9200',
-    workspaceOpencodeToken: 'secret-bearer-token',
+function checkerAnswering(answer: Result<StoppedServer, StopOpencodeError>) {
+  const stopServer = vi.fn(async (_runId: string) => answer)
+  const check = createRepoQuiescenceChecker({
+    stopServer,
+    isRunOwned: () => false,
     logger: {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()},
-    createClient: () => client,
   })
+  return {check, stopServer}
 }
 
 async function quarantineThenExpire() {
@@ -99,12 +87,16 @@ async function quarantineThenExpire() {
   setupHappyPath({stop: stopFn})
   mockRuntime.acquireLock.mockImplementation(actual.acquireLock)
   mockRunOpenCodeCoreV2.mockRejectedValueOnce(
-    new runCoreModule.RunCoreError('session-error', 'Session error: LLM quota exceeded', true),
+    new runCoreModule.RunCoreError('session-error', 'Session error: LLM quota exceeded'),
   )
   const store = createInMemoryLockConfig()
 
   // First run: acquires the lock, quarantines, holds, then stops renewing after the hold window.
-  await runMention(makeMessage(), makeBinding(), makeDeps({coordinationConfig: store.config}))
+  await runMention(
+    makeMessage(),
+    makeBinding(),
+    makeDeps({coordinationConfig: store.config, stopOpencode: makeStopOpencodeFn('unconfirmed')}),
+  )
   await vi.advanceTimersByTimeAsync(QUARANTINE_HOLD_WINDOW_MS + 1_000)
   const firstHolder = store.lock()
 
@@ -126,18 +118,19 @@ describe('quarantined lock decay → new acquisition (composed)', () => {
   })
 
   it.each([
-    ['a running child session', {active: {ses_child: {type: 'running'}}}],
-    ['a running background shell', {shells: [{id: 'shl_1', status: 'running'} as V2ShellSummary]}],
-  ])('%s keeps the expired lock in place and the new run never executes', async (_label, activity) => {
+    ['the exit cannot be confirmed', err({kind: 'exit-unconfirmed' as const})],
+    ['the workspace cannot be reached', err({kind: 'network-error' as const})],
+  ])('keeps the expired lock in place when %s, and the new run never executes', async (_label, answer) => {
     // #given — quarantined run held its window, heartbeat stopped, lock was not released, TTL has passed
     const {runMention, store, stopFn, firstHolder} = await quarantineThenExpire()
     expect(stopFn).toHaveBeenCalledOnce()
     expect(mockRuntime.releaseLock).not.toHaveBeenCalled()
     expect(firstHolder).not.toBeNull()
     const logger = {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()}
+    const checker = checkerAnswering(answer)
     const deps = makeDeps({
       coordinationConfig: store.config,
-      checkRepoQuiescence: checkerWith(activity),
+      checkRepoQuiescence: checker.check,
       concurrency: makeDefaultConcurrency(),
       queue: makeDefaultQueue(),
       logger,
@@ -146,7 +139,8 @@ describe('quarantined lock decay → new acquisition (composed)', () => {
     // #when — a NEW run for the same repo tries to acquire
     await runMention(makeMessage(), makeBinding(), deps)
 
-    // #then — old lock untouched, new run did not execute, blocked/expired-holder path taken
+    // #then — it asked to stop the recorded run, and left its lock
+    expect(checker.stopServer).toHaveBeenCalledExactlyOnceWith(firstHolder?.run_id)
     expect(store.lock()).toEqual(firstHolder)
     expect(mockRunOpenCodeCoreV2).toHaveBeenCalledOnce()
     expect(logger.info).toHaveBeenCalledWith(
@@ -155,12 +149,13 @@ describe('quarantined lock decay → new acquisition (composed)', () => {
     )
   })
 
-  it('control: a clear workspace lets the same new acquisition replace the expired lock', async () => {
+  it('a confirmed stop lets the same new acquisition replace the expired lock', async () => {
     // #given
     const {runMention, store, firstHolder} = await quarantineThenExpire()
+    const checker = checkerAnswering(ok('stopped'))
     const deps = makeDeps({
       coordinationConfig: store.config,
-      checkRepoQuiescence: checkerWith({}),
+      checkRepoQuiescence: checker.check,
       concurrency: makeDefaultConcurrency(),
       queue: makeDefaultQueue(),
     })
@@ -168,8 +163,8 @@ describe('quarantined lock decay → new acquisition (composed)', () => {
     // #when
     await runMention(makeMessage(), makeBinding(), deps)
 
-    // #then — proves the composed harness really exercises takeover, so the blocked cases above are not vacuous
+    // #then
+    expect(checker.stopServer).toHaveBeenCalledExactlyOnceWith(firstHolder?.run_id)
     expect(mockRunOpenCodeCoreV2).toHaveBeenCalledTimes(2)
-    expect(firstHolder).not.toBeNull()
   })
 })

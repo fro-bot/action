@@ -217,7 +217,7 @@ fi
 # The provider credential never reaches the agent home. Root only validates
 # the protected secret (which the agent uid cannot reach — AUTH_SRC lives
 # under the root-only /run/workspace-agent/secrets); the workspace-agent
-# supervisor (root) provisions each OpenCode spawn from it over loopback.
+# service (root) writes a private key file from it for each OpenCode server.
 #
 # Privilege-drop tool: setpriv (from util-linux; see the Dockerfile for the
 # `apk add` and full rationale). `--reuid=10001 --regid=10001 --clear-groups`
@@ -294,7 +294,7 @@ if [ "$provision_rc" -ne 0 ]; then
   exit 1
 fi
 if [ "$auth_was_present" = true ]; then
-  echo "workspace-entrypoint: auth: present (the supervisor provisions each spawn, no auth.json written)" >&2
+  echo "workspace-entrypoint: auth: present (a key file is written for each OpenCode server, no auth.json)" >&2
 fi
 if [ "$auth_was_present" = false ]; then
   echo "workspace-entrypoint: auth: absent (mention loop will fail until configured; clone-only deployment is fine)" >&2

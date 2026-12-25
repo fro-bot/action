@@ -10,8 +10,11 @@
  * Recovery sweeps handle runs left in EXECUTING at crash time.
  */
 
-/** Default maximum simultaneous active runs across all channels. */
-export const DEFAULT_MAX_CONCURRENT_RUNS = 3
+/**
+ * Default maximum simultaneous active runs across all channels. Each run has its own OpenCode server in the workspace
+ * container, so this is bounded by that container's memory (`deploy/README.md`, "Memory").
+ */
+export const DEFAULT_MAX_CONCURRENT_RUNS = 2
 
 export interface ConcurrencyRegistry {
   /**
@@ -41,8 +44,9 @@ export function createConcurrencyRegistry(max: number = DEFAULT_MAX_CONCURRENT_R
 
   return {
     tryAcquire: (channelId: string): 'ok' | 'cap' | 'busy' => {
-      if (active >= max) return 'cap'
+      // Busy first: a task queued behind this channel's run takes over its slot, so the global cap does not apply to it.
       if (activeChannels.has(channelId) === true) return 'busy'
+      if (active >= max) return 'cap'
       active++
       activeChannels.add(channelId)
       return 'ok'

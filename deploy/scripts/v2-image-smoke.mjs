@@ -9,16 +9,16 @@
 //     '@fro.bot/systematic@<DEFAULT_SYSTEMATIC_VERSION>' '@fro.bot/opencode-plugin@<FRO_BOT_PLUGIN_VERSION>'
 //
 // The versions are the pins in packages/runtime/src/shared/constants.ts (today @fro.bot/systematic@3.27.2 and
-// @fro.bot/opencode-plugin@0.3.20); .github/workflows/ci.yaml ("Workspace Image Smoke Test") reads them from there.
+// @fro.bot/opencode-plugin@0.3.21); .github/workflows/ci.yaml ("Workspace Image Smoke Test") reads them from there.
 //
 // What it proves that nothing else here can, because Docker is what builds the image:
 // 1. the musl stock binary starts on Alpine as the agent uid (`serve --stdio`, held stdin, explicit port);
 // 2. with no network, both plugins load FROM THE IMAGE'S CACHE, so nothing installs at boot;
 // 3. both are listed `active` under the ids the workspace agent's plugin gate expects.
 //
-// It is the same sequence the workspace agent's supervisor runs (readiness on /api/agent, then /api/plugin polled until
-// the expected ids are active), minus the
-// permission gate, which needs the TypeScript config builder and is pinned by the supervisor's own tests and by the
+// It is the same sequence the workspace agent runs for each start (readiness on /api/agent, then /api/plugin polled
+// until the expected ids are active), minus the
+// permission gate, which needs the TypeScript config builder and is pinned by the agent's own tests and by the
 // real-binary test. Plain Node ESM, no dependencies, so it needs nothing in the image beyond Node.
 
 import {spawn} from 'node:child_process'
@@ -122,7 +122,9 @@ async function main(specs) {
       async () => {
         const result = await get('/api/plugin', authorization)
         inactive = result.status === 200 ? findInactivePlugins(result.body, EXPECTED_PLUGIN_IDS) : EXPECTED_PLUGIN_IDS
-        return inactive.length === 0 ? {done: true, value: true} : {done: false, note: `not active: ${inactive.join(', ')}`}
+        return inactive.length === 0
+          ? {done: true, value: true}
+          : {done: false, note: `not active: ${inactive.join(', ')}`}
       },
       deadline,
     ).catch(() => {

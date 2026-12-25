@@ -145,6 +145,8 @@ function makeLaunchWorkDeps(): RunMentionDeps {
     statusMode: 'live-status',
     ensureClone: vi.fn(async () => ({success: true as const, data: '/workspace/repos/acme/widget'})),
     readyz: vi.fn(async () => ({success: true as const, data: {ready: true as const, opencode: 'ready' as const}})),
+    startOpencode: vi.fn().mockResolvedValue({success: true, data: undefined}),
+    stopOpencode: vi.fn().mockResolvedValue({success: true, data: 'stopped'}),
     update: vi.fn(async () => ({
       success: true as const,
       data: {
@@ -158,7 +160,7 @@ function makeLaunchWorkDeps(): RunMentionDeps {
     previewRecovery: vi.fn(),
     recover: vi.fn(),
     listBackups: vi.fn(),
-    recoveryBudgetMs: 574_000,
+    recoveryBudgetMs: 569_000,
     runIndex: {
       register: vi.fn(),
       lookup: vi.fn(async () => undefined),
