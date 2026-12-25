@@ -15,7 +15,6 @@ import {
   makeListBackupsFn,
   makeMessage,
   makePreviewRecoveryFn,
-  makeQuiescenceFn,
   makeRecoverFn,
   makeRecoveryPreviewData,
   mockRunOpenCodeCoreV2,
@@ -581,7 +580,6 @@ interface RecoveryRunOptions {
   readonly updates: readonly unknown[]
   /** A caller-built `update` mock (e.g. one that counts calls); replaces `updates`. */
   readonly update?: ReturnType<typeof vi.fn>
-  readonly quiescence?: 'clear' | 'busy' | 'unknown'
   readonly preview?: ReturnType<typeof vi.fn>
   readonly recover?: ReturnType<typeof vi.fn>
   readonly listBackups?: ReturnType<typeof vi.fn>
@@ -593,14 +591,12 @@ async function launchRecoveryRun(options: RecoveryRunOptions) {
   const {launchWork} = await import('./run.js')
   setupHappyPath()
   const update = options.update ?? updateSequence(options.updates)
-  const checkRepoQuiescence = makeQuiescenceFn(options.quiescence ?? 'clear')
   const previewRecovery = options.preview ?? makePreviewRecoveryFn()
   const recover = options.recover ?? makeRecoverFn()
   const listBackups = options.listBackups ?? makeListBackupsFn()
   const request = {...makeInMemoryRequest(), surface: options.surface ?? ('discord' as const)}
   const deps = makeDeps({
     update: update as unknown as RunMentionDeps['update'],
-    checkRepoQuiescence,
     previewRecovery: previewRecovery as unknown as PreviewRecoveryFn,
     recover: recover as unknown as RecoverFn,
     listBackups: listBackups as unknown as ListBackupsFn,
@@ -608,7 +604,7 @@ async function launchRecoveryRun(options: RecoveryRunOptions) {
   })
   const admission = await awaitLaunchWorkRun(launchWork, request, deps)
   const runId = admission.accepted === true ? admission.runId : ''
-  return {request, deps, runId, update, checkRepoQuiescence, previewRecovery, recover, listBackups}
+  return {request, deps, runId, update, previewRecovery, recover, listBackups}
 }
 
 function transitionPhases(): string[] {
@@ -639,14 +635,13 @@ describe('checkout preparation: automatic recovery of a dirty checkout', () => {
     vi.clearAllMocks()
   })
 
-  it('recovers and continues: dirty, quiet, preview ok, recover ok, update ready (unchanged) reaches EXECUTING', async () => {
+  it('recovers and continues: dirty, preview ok, recover ok, update ready (unchanged) reaches EXECUTING', async () => {
     // #given the #1889 sequence
     // #when
     const run = await launchRecoveryRun({updates: [DIRTY, readyResult('unchanged')]})
 
     // #then update ran twice, recover received this run's id and the preview fingerprint
     expect(run.update).toHaveBeenCalledTimes(2)
-    expect(run.checkRepoQuiescence).toHaveBeenCalledOnce()
     expect(run.previewRecovery).toHaveBeenCalledOnce()
     expect(run.recover).toHaveBeenCalledExactlyOnceWith(OWNER, REPO, {
       fingerprint: makeRecoveryPreviewData().preview.fingerprint,
@@ -695,7 +690,6 @@ describe('checkout preparation: automatic recovery of a dirty checkout', () => {
     const deps = makeDeps({
       update,
       recover: recover as unknown as RecoverFn,
-      checkRepoQuiescence: makeQuiescenceFn('clear'),
     })
 
     // #when
@@ -746,13 +740,12 @@ describe('checkout preparation: automatic recovery is gated', () => {
     vi.clearAllMocks()
   })
 
-  it("keeps today's refusal, calling nothing, when the run budget is one below the required sum (574s by default)", async () => {
-    // #given a run budget one millisecond under quiescence + two token mints + preview + recover + dispose + lookup + update
+  it("keeps today's refusal, calling nothing, when the run budget is one below the required sum (565s by default)", async () => {
+    // #given a run budget one millisecond under two token mints + preview + recover + lookup + update
     // #when
     const run = await launchRecoveryRun({updates: [DIRTY], runTimeoutMs: totalRecoveryBudgetMs() - 1})
 
     // #then
-    expect(run.checkRepoQuiescence).not.toHaveBeenCalled()
     expect(run.previewRecovery).not.toHaveBeenCalled()
     expect(run.recover).not.toHaveBeenCalled()
     expect(run.update).toHaveBeenCalledOnce()
@@ -761,21 +754,6 @@ describe('checkout preparation: automatic recovery is gated', () => {
     expect(reply.content.endsWith(RECOVER_SUFFIX)).toBe(true)
     expect(reply.components).toHaveLength(1)
     expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
-  })
-
-  it.each(['busy', 'unknown'] as const)("keeps today's refusal when quiescence is %s", async quiescence => {
-    // #given / #when
-    const run = await launchRecoveryRun({updates: [DIRTY], quiescence})
-
-    // #then
-    expect(run.checkRepoQuiescence).toHaveBeenCalledOnce()
-    expect(run.previewRecovery).not.toHaveBeenCalled()
-    expect(run.recover).not.toHaveBeenCalled()
-    expect(run.update).toHaveBeenCalledOnce()
-    const reply = refusalReply(run.request)
-    expect(reply.content).toContain(DIRTY_CLAUSE)
-    expect(reply.content.endsWith(RECOVER_SUFFIX)).toBe(true)
-    expect(reply.components).toHaveLength(1)
   })
 
   it.each([
@@ -811,23 +789,21 @@ describe('checkout preparation: automatic recovery is gated', () => {
     ['maintenance-hold', {kind: 'refused', reason: 'maintenance-hold'}],
     ['a failed fetch', {kind: 'failed', reason: 'fetch-failed', mutationStarted: false, permanent: false}],
     ['apply-failed', {kind: 'failed', reason: 'apply-failed', mutationStarted: 'possibly', permanent: false}],
-  ])('a %s outcome never consults quiescence or recovery', async (_label, data) => {
+  ])('a %s outcome never attempts recovery', async (_label, data) => {
     // #given / #when
     const run = await launchRecoveryRun({updates: [{success: true, data}]})
 
     // #then
-    expect(run.checkRepoQuiescence).not.toHaveBeenCalled()
     expect(run.previewRecovery).not.toHaveBeenCalled()
     expect(run.recover).not.toHaveBeenCalled()
     expect(run.update).toHaveBeenCalledOnce()
   })
 
-  it('a ready first update never consults quiescence or recovery', async () => {
+  it('a ready first update never attempts recovery', async () => {
     // #given / #when
     const run = await launchRecoveryRun({updates: [readyResult()]})
 
     // #then
-    expect(run.checkRepoQuiescence).not.toHaveBeenCalled()
     expect(run.recover).not.toHaveBeenCalled()
     expect(transitionPhases()).toContain('EXECUTING')
     expect(finalAnswer(run.request)).not.toContain('backup')
@@ -1009,7 +985,6 @@ describe('checkout preparation: the follow-up update after a successful recovery
 
     // #then
     expect(run.update).toHaveBeenCalledTimes(2)
-    expect(run.checkRepoQuiescence).toHaveBeenCalledOnce()
     expect(run.previewRecovery).toHaveBeenCalledOnce()
     expect(run.recover).toHaveBeenCalledOnce()
     const reply = refusalReply(run.request)
@@ -1132,14 +1107,14 @@ describe('checkout preparation: the session directory after a recovery', () => {
     vi.clearAllMocks()
   })
 
-  it('queries quiescence for, and runs the session in, the same canonical directory the recovery replaced', async () => {
+  it('recovers before any server is started, and starts it for the checkout the recovery replaced', async () => {
     // #given / #when
     const run = await launchRecoveryRun({updates: [DIRTY, readyResult()]})
 
-    // #then the checkout is replaced IN PLACE at the canonical path, so the session directory is
-    // unchanged by a recovery and quiescence was queried for that same repo
-    expect(run.checkRepoQuiescence.mock.calls[0]?.[0]).toMatchObject({repo: `${OWNER}/${REPO}`})
-    expect(mockRunOpenCodeCoreV2).toHaveBeenCalledOnce()
+    // #then the checkout is replaced IN PLACE at the canonical path, with no server running on it yet
+    const startOpencode = vi.mocked(run.deps.startOpencode)
+    expect(run.recover.mock.invocationCallOrder[0]).toBeLessThan(startOpencode.mock.invocationCallOrder[0] ?? 0)
+    expect(startOpencode).toHaveBeenCalledExactlyOnceWith({owner: OWNER, repo: REPO, runId: run.runId})
     const coreArgs = mockRunOpenCodeCoreV2.mock.calls[0]?.[0] as {directory?: string} | undefined
     expect(coreArgs?.directory).toBe(`/workspace/repos/${OWNER}/${REPO}`)
   })
@@ -1315,7 +1290,10 @@ describe('checkout preparation: an ambiguous recovery whose backup the lookup fi
 
   it('does not look anything up after a decline', async () => {
     // #given / #when
-    const run = await launchRecoveryRun({updates: [DIRTY], quiescence: 'busy'})
+    const run = await launchRecoveryRun({
+      updates: [DIRTY],
+      preview: vi.fn().mockResolvedValue({success: false, error: {kind: 'timeout'}}),
+    })
 
     // #then
     expect(run.listBackups).not.toHaveBeenCalled()

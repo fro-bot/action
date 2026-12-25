@@ -10,6 +10,7 @@
  * The caller never controls where the repo is cloned.
  */
 
+import type {OpenCodeV2StartError} from '@fro-bot/runtime/workspace-v2'
 import type {LayoutRefusalReason, Obstruction} from './checkout-profile.js'
 import type {RecoveryJournalPhase, UpdateJournalPhase} from './journal.js'
 
@@ -512,6 +513,79 @@ export type DeleteBackupResult =
       readonly reason: 'invalid-id' | 'not-found' | 'maintenance-hold' | 'recovery-in-progress'
     }
   | {readonly kind: 'failed'}
+
+/** POST /opencode/start body: start the OpenCode server of one run on one repository's checkout. */
+export interface StartRunRequest {
+  readonly owner: string
+  readonly repo: string
+  readonly runId: string
+}
+
+/**
+ * POST /opencode/start answer. `ok` means the server is ready and the :9200 proxy forwards requests that carry the run
+ * id. After any other answer the run has no server, and nothing it made is left. The exception is a process that could
+ * not be confirmed dead: the repository stays held, and a stop answers `exit-unconfirmed`.
+ */
+export type StartRunResult =
+  | {readonly ok: true}
+  /** Another run has this repository's server. Stop it first. */
+  | {readonly ok: false; readonly error: 'repository-busy'; readonly runId: string}
+  /** OpenCode did not start; `reason` is the start error kind (`plugin-gate`, `not-ready`, `spawn-failed`, …). */
+  | {readonly ok: false; readonly error: 'server-start-failed'; readonly reason: OpenCodeV2StartError['kind']}
+  | {
+      readonly ok: false
+      readonly error:
+        | 'shutting-down'
+        /** Boot is not finished, or the config or credential blob is broken. */
+        | 'not-ready'
+        /** This run id already names another repository. */
+        | 'run-mismatch'
+        | 'no-checkout'
+        /** A stop arrived for this run. */
+        | 'stopped'
+        /** This run's server died. It is not restarted. */
+        | 'server-exited'
+        /** The run's database or key files could not be written. */
+        | 'prepare-failed'
+        | 'permission-gate'
+        | 'credential-missing'
+        | 'model-config-invalid'
+        /** An earlier stop of this run could not confirm the process exit. */
+        | 'exit-unconfirmed'
+    }
+
+/**
+ * POST /opencode/stop answer. `ok` means no process of this run is left: `stopped` (stopped now), `exited` (it had
+ * died), `none` (no server is registered for the run id).
+ */
+export type StopRunResult = (
+  | {readonly ok: true; readonly server: 'stopped' | 'exited' | 'none'}
+  | {readonly ok: false; readonly error: 'exit-unconfirmed'}
+) & {
+  /** Set while the service is closing: it is ending every process in its container, whatever this answer says. */
+  readonly shuttingDown?: true
+}
+
+/** A start or stop request refused before it reached a server. */
+export interface RunValidationFailure {
+  readonly ok: false
+  readonly error: 'malformed-body' | 'body-too-large' | 'invalid-owner' | 'invalid-repo' | 'invalid-run-id'
+}
+
+/** Where the :9200 proxy sends a run's requests. */
+export type RunTarget =
+  | {
+      readonly kind: 'ready'
+      /** Loopback base URL of the server this service started for the run. */
+      readonly url: string
+      /** The `Authorization` header value of that server. Never logged. */
+      readonly authorization: string
+      /** The run's checkout: the only directory its requests may name. */
+      readonly directory: string
+    }
+  | {readonly kind: 'starting'}
+  | {readonly kind: 'exited'}
+  | {readonly kind: 'unknown'}
 
 /** Minimal structured logger the workspace-agent supervisors, proxies and credential helpers take. */
 export interface Logger {

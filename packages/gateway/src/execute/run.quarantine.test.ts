@@ -12,6 +12,7 @@ import {
   makeDeps,
   makeMessage,
   makePendingTask,
+  makeStopOpencodeFn,
   mockRunOpenCodeCoreV2,
   mockRuntime,
   setupHappyPath,
@@ -21,23 +22,18 @@ import * as runCoreModule from './run-core-shared.js'
 /* eslint-enable perfectionist/sort-imports */
 
 // ---------------------------------------------------------------------------
-// Quarantine — the termination barrier (Unit 8): a quarantined run holds the
-// lock/slot/heartbeat until the bounded hold window elapses, plus the
-// quarantine-FAILED-transition-failure retry behavior.
+// Quarantine: a run whose server stop cannot be confirmed holds the lock/slot/heartbeat until a later stop is
+// confirmed or the bounded hold window elapses, plus the quarantine-FAILED-transition-failure retry behavior.
 // ---------------------------------------------------------------------------
 
-describe('termination barrier — quarantine (Unit 8)', () => {
+describe('quarantine after an unconfirmed server stop', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
-  it('a quarantined RunCoreError skips heartbeat.stop, releaseLock, and hand-off entirely', async () => {
-    // #given — runOpenCodeCoreV2 rejects with a RunCoreError whose termination barrier could
-    // NOT confirm this run's owned background sessions actually stopped. This is the load-
-    // bearing complement the brief calls for: setupHappyPath's heartbeat.stop/releaseLock/
-    // handoff would all fire immediately on ANY other rejection (see the plain
-    // 'run-core error handling' describe block above) — only sibling liveness (represented
-    // here by `quarantined: true`) should hold them back.
+  it('an unconfirmed stop skips heartbeat.stop, releaseLock, and hand-off entirely', async () => {
+    // #given — a failed run whose server stop cannot be confirmed. setupHappyPath's heartbeat.stop/releaseLock/
+    // handoff would all fire immediately after a confirmed stop; only the unconfirmed one holds them back.
     const {runMention} = await import('./run.js')
     const {RunCoreError} = runCoreModule
     const stopFn = vi.fn().mockResolvedValue({
@@ -45,13 +41,11 @@ describe('termination barrier — quarantine (Unit 8)', () => {
       data: {runEtag: 'run-etag-after-heartbeat', lockEtag: 'lock-etag-after-heartbeat', runState: buildMockRunState()},
     })
     setupHappyPath({stop: stopFn})
-    mockRunOpenCodeCoreV2.mockRejectedValue(
-      new RunCoreError('session-error', 'Session error: LLM quota exceeded', true),
-    )
+    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'Session error: LLM quota exceeded'))
 
     const sharedConcurrency = makeDefaultConcurrency()
     const queue = makeDefaultQueue()
-    const deps = makeDeps({concurrency: sharedConcurrency, queue})
+    const deps = makeDeps({concurrency: sharedConcurrency, queue, stopOpencode: makeStopOpencodeFn('unconfirmed')})
     const message = makeMessage()
 
     // #when
@@ -80,7 +74,7 @@ describe('termination barrier — quarantine (Unit 8)', () => {
     const {runMention} = await import('./run.js')
     const {RunCoreError} = runCoreModule
     setupHappyPath()
-    mockRunOpenCodeCoreV2.mockRejectedValueOnce(new RunCoreError('stream-ended', 'stream closed', true))
+    mockRunOpenCodeCoreV2.mockRejectedValueOnce(new RunCoreError('stream-ended', 'stream closed'))
 
     const sharedConcurrency = makeDefaultConcurrency()
     const queue = makeDefaultQueue()
@@ -95,7 +89,7 @@ describe('termination barrier — quarantine (Unit 8)', () => {
     // regression fails fast and clearly instead of silently looping.
     ;(queue.takeNext as ReturnType<typeof vi.fn>).mockReturnValueOnce(pendingTask).mockReturnValue(undefined)
 
-    const deps = makeDeps({concurrency: sharedConcurrency, queue})
+    const deps = makeDeps({concurrency: sharedConcurrency, queue, stopOpencode: makeStopOpencodeFn('unconfirmed')})
     const message = makeMessage()
 
     // #when
@@ -128,7 +122,7 @@ describe('termination barrier — quarantine (Unit 8)', () => {
     expect(releaseFn).not.toHaveBeenCalled()
   })
 
-  it('an unquarantined RunCoreError (quarantined: false, the default) behaves exactly as before — heartbeat stops, lock releases, hand-off proceeds', async () => {
+  it('a failed run whose server stop is confirmed behaves exactly as before — heartbeat stops, lock releases, hand-off proceeds', async () => {
     // #given — regression guard: the new quarantine branch must not swallow the ordinary
     // failure path for every other RunCoreError.
     const {runMention} = await import('./run.js')
@@ -173,13 +167,11 @@ describe('termination barrier — quarantine (Unit 8)', () => {
         },
       })
       setupHappyPath({stop: stopFn})
-      mockRunOpenCodeCoreV2.mockRejectedValue(
-        new RunCoreError('session-error', 'Session error: LLM quota exceeded', true),
-      )
+      mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'Session error: LLM quota exceeded'))
 
       const sharedConcurrency = makeDefaultConcurrency()
       const queue = makeDefaultQueue()
-      const deps = makeDeps({concurrency: sharedConcurrency, queue})
+      const deps = makeDeps({concurrency: sharedConcurrency, queue, stopOpencode: makeStopOpencodeFn('unconfirmed')})
       const message = makeMessage()
 
       // #when — the run settles (quarantined) and time advances short of the hold window.
@@ -207,13 +199,11 @@ describe('termination barrier — quarantine (Unit 8)', () => {
         },
       })
       setupHappyPath({stop: stopFn})
-      mockRunOpenCodeCoreV2.mockRejectedValue(
-        new RunCoreError('session-error', 'Session error: LLM quota exceeded', true),
-      )
+      mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'Session error: LLM quota exceeded'))
 
       const sharedConcurrency = makeDefaultConcurrency()
       const queue = makeDefaultQueue()
-      const deps = makeDeps({concurrency: sharedConcurrency, queue})
+      const deps = makeDeps({concurrency: sharedConcurrency, queue, stopOpencode: makeStopOpencodeFn('unconfirmed')})
       const message = makeMessage()
 
       // #when — the run settles quarantined, then the full hold window elapses.
@@ -237,7 +227,7 @@ describe('termination barrier — quarantine (Unit 8)', () => {
       const {runMention, QUARANTINE_HOLD_WINDOW_MS} = await import('./run.js')
       const {RunCoreError} = runCoreModule
       setupHappyPath()
-      mockRunOpenCodeCoreV2.mockRejectedValueOnce(new RunCoreError('stream-ended', 'stream closed', true))
+      mockRunOpenCodeCoreV2.mockRejectedValueOnce(new RunCoreError('stream-ended', 'stream closed'))
 
       const sharedConcurrency = makeDefaultConcurrency()
       const queue = makeDefaultQueue()
@@ -246,7 +236,7 @@ describe('termination barrier — quarantine (Unit 8)', () => {
       const pendingTask: RunTask = makePendingTask(pendingMessage, makeBinding(), pendingDeps)
       ;(queue.takeNext as ReturnType<typeof vi.fn>).mockReturnValueOnce(pendingTask).mockReturnValue(undefined)
 
-      const deps = makeDeps({concurrency: sharedConcurrency, queue})
+      const deps = makeDeps({concurrency: sharedConcurrency, queue, stopOpencode: makeStopOpencodeFn('unconfirmed')})
       const message = makeMessage()
 
       // #when
@@ -272,11 +262,9 @@ describe('termination barrier — quarantine (Unit 8)', () => {
       const {runMention, QUARANTINE_HOLD_WINDOW_MS} = await import('./run.js')
       const {RunCoreError} = runCoreModule
       setupHappyPath()
-      mockRunOpenCodeCoreV2.mockRejectedValue(
-        new RunCoreError('session-error', 'Session error: LLM quota exceeded', true),
-      )
+      mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'Session error: LLM quota exceeded'))
 
-      const deps = makeDeps()
+      const deps = makeDeps({stopOpencode: makeStopOpencodeFn('unconfirmed')})
       const message = makeMessage()
 
       // #when — the run settles quarantined, then time advances past the hold window.
@@ -346,9 +334,9 @@ describe('termination barrier — quarantine (Unit 8)', () => {
         isRunning: false,
       })
       vi.mocked(promptModule.buildDiscordPrompt).mockReturnValue('Repository: acme/widget\n\ndo the thing')
-      mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'quota exceeded', true))
+      mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'quota exceeded'))
 
-      const deps = makeDeps({coordinationConfig})
+      const deps = makeDeps({coordinationConfig, stopOpencode: makeStopOpencodeFn('unconfirmed')})
       const message = makeMessage()
 
       // #when — must not throw despite the initial 412.
@@ -402,11 +390,16 @@ describe('termination barrier — quarantine (Unit 8)', () => {
       })
       mockRuntime.createHeartbeatController.mockReturnValue({start: vi.fn(), stop: stopFn, isRunning: false})
       vi.mocked(promptModule.buildDiscordPrompt).mockReturnValue('Repository: acme/widget\n\ndo the thing')
-      mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'quota exceeded', true))
+      mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'quota exceeded'))
 
       const sharedConcurrency = makeDefaultConcurrency()
       const queue = makeDefaultQueue()
-      const deps = makeDeps({coordinationConfig, concurrency: sharedConcurrency, queue})
+      const deps = makeDeps({
+        coordinationConfig,
+        concurrency: sharedConcurrency,
+        queue,
+        stopOpencode: makeStopOpencodeFn('unconfirmed'),
+      })
       const message = makeMessage()
 
       // #when — must not throw even though every write failed (the retries wait 500 ms then 1 s).
@@ -461,11 +454,16 @@ describe('termination barrier — quarantine (Unit 8)', () => {
       })
       mockRuntime.createHeartbeatController.mockImplementation(realCreateHeartbeatController)
       vi.mocked(promptModule.buildDiscordPrompt).mockReturnValue('Repository: acme/widget\n\ndo the thing')
-      mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'quota exceeded', true))
+      mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'quota exceeded'))
 
       const sharedConcurrency = makeDefaultConcurrency()
       const releaseFn = sharedConcurrency.release as ReturnType<typeof vi.fn>
-      const deps = makeDeps({coordinationConfig, concurrency: sharedConcurrency, queue: makeDefaultQueue()})
+      const deps = makeDeps({
+        coordinationConfig,
+        concurrency: sharedConcurrency,
+        queue: makeDefaultQueue(),
+        stopOpencode: makeStopOpencodeFn('unconfirmed'),
+      })
 
       // #when — the window elapses: stop() starts waiting on the hung tick
       await runMention(makeMessage(), makeBinding(), deps)

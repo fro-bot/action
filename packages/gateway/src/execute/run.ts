@@ -10,6 +10,7 @@ import type {GatewayLogger} from '../discord/client.js'
 import type {SinkThread} from '../discord/streaming.js'
 import type {OperatorProviderFailureReason} from '../operator-contract/provider-failure-reason.js'
 import type {OperatorFailureKind} from '../operator-contract/run-status.js'
+import type {WorkspaceClient} from '../workspace-api/client.js'
 import type {EnsureCloneFailure} from '../workspace-api/ensure-clone.js'
 import type {
   CloneErrorCode,
@@ -28,6 +29,7 @@ import type {ChannelQueue} from './queue.js'
 import type {RepoQuiescenceChecker} from './repo-quiescence.js'
 import type {RunCoreErrorKind} from './run-core-shared.js'
 import type {RunIndex} from './run-index.js'
+import type {RunServer, RunServerStartFailure, RunServerStop} from './run-server.js'
 
 import {
   acquireLock,
@@ -89,11 +91,12 @@ import {
   toRemoteFreshnessFromUpdateReady,
 } from './provenance.js'
 import {createFormDirectoryV2, createQuestionEffectsV2} from './question-client-v2.js'
-import {QUARANTINE_HOLD_WINDOW_MS} from './root-stop-v2.js'
 import {RunCoreError} from './run-core-shared.js'
 import {runOpenCodeCoreV2} from './run-core-v2.js'
+import {createRunServer, formatStartFailureReply, needsOperator} from './run-server.js'
 import {toRuntimeLogger} from './runtime-logger.js'
 import {TERMINAL_WRITE_RETRY, transitionRetryingStaleEtag} from './stale-etag-transition.js'
+import {isRunOwnedByThisProcess} from './stranded-run-sweep.js'
 
 // ---------------------------------------------------------------------------
 // Public interfaces
@@ -284,6 +287,15 @@ export interface RunMentionDeps {
    * Fail-closed: any error result or thrown exception → treat as not-ready.
    */
   readonly readyz: () => Promise<Result<ReadyzResponse, WorkspaceError>>
+  /** Start the run's OpenCode server in the workspace; resolves once it is ready. Called under the repo lock. */
+  readonly startOpencode: WorkspaceClient['startOpencode']
+  /** Stop a run's server. A success confirms that no process of it is left; the repo lock is released only then. */
+  readonly stopOpencode: WorkspaceClient['stopOpencode']
+  /**
+   * Aborted shortly before a gateway shutdown gives up on in-flight runs, so each one stops its server, says it was
+   * interrupted and releases its lock.
+   */
+  readonly shutdownSignal?: AbortSignal
   /**
    * Operator push dispatcher — opt-in, present only when
    * `GatewayConfig.operatorPush` is configured. Broadcasts a push
@@ -657,10 +669,70 @@ function failureDetailsPatch(
 }
 
 // ---------------------------------------------------------------------------
+// Replies about the run's server
+// ---------------------------------------------------------------------------
+
+const SERVER_EXITED_REPLY = 'OpenCode stopped unexpectedly before the task finished. Please try again.'
+const SERVER_EXITED_AFTER_OUTPUT_REPLY =
+  'OpenCode stopped unexpectedly after posting updates above. Start a new @fro-bot request with what to do next and include any needed context from the output above.'
+const INTERRUPTED_BY_SHUTDOWN_REPLY =
+  'The task was interrupted because the service is restarting. Please re-send your request.'
+const SERVER_UNCONFIRMED_REPLY =
+  'The workspace could not confirm that OpenCode stopped after this task, so this repository stays reserved while it retries. If that persists, the operator needs to restart the workspace container.'
+const SERVER_UNCONFIRMED_AFTER_FAILURE_REPLY =
+  'The task failed, and the workspace could not confirm that OpenCode stopped. This repository stays reserved while it retries. If that persists, the operator needs to restart the workspace container.'
+// The same two once the gateway is shutting down: this process will not retry.
+const UNCONFIRMED_ON_RESTART_REPLY =
+  'The service is restarting, and the workspace could not confirm that OpenCode stopped. This repository may stay reserved for a while. If it stays busy, the operator needs to restart the workspace container.'
+const INTERRUPTED_UNCONFIRMED_REPLY =
+  'The task was interrupted because the service is restarting, and the workspace could not confirm that OpenCode stopped. This repository may stay reserved for a while, so re-send your request later. If it stays busy, the operator needs to restart the workspace container.'
+
+// ---------------------------------------------------------------------------
+// Gateway in-flight set — every run this module has started and not seen settle
+// ---------------------------------------------------------------------------
+
+/**
+ * Promises of the runs started on a slot: the immediate path, the hand-off to a queued task, and the hand-off when a
+ * quarantine hold ends. Graceful shutdown waits for them, so each can stop its OpenCode server. Module-scoped so it
+ * survives across `launchWork` calls within the same process.
+ */
+const inFlightRuns = new Set<Promise<void>>()
+
+/** The runs in flight now, for the graceful-shutdown drain and test inspection. */
+export function getInFlightRuns(): ReadonlySet<Promise<void>> {
+  return inFlightRuns
+}
+
+/** Run `task` on a slot it already holds, in the in-flight set until it settles. The promise never rejects. */
+async function startRunOnHeldSlot(task: RunTask, failureMessage: string): Promise<void> {
+  const runPromise = executeWorkOnHeldSlot(task).catch((error: unknown) => {
+    task.deps.logger.error(
+      {channelId: task.request.channelId, runId: task.runId, err: toErrorMessage(error)},
+      failureMessage,
+    )
+  })
+  inFlightRuns.add(runPromise)
+  // eslint-disable-next-line no-void
+  void runPromise.finally(() => {
+    inFlightRuns.delete(runPromise)
+  })
+  return runPromise
+}
+
+// ---------------------------------------------------------------------------
 // Quarantine — bounded hold
 // ---------------------------------------------------------------------------
 
-export {QUARANTINE_HOLD_WINDOW_MS}
+/**
+ * Upper bound, in milliseconds, on how long a run whose server could not be confirmed stopped keeps renewing its lock
+ * lease and holding its concurrency slot, retrying the stop. Past it the slot is freed and the lease is left to lapse
+ * (`CoordinationConfig.lockTtlSeconds`, 900 s by default). An expired lease is never reclaimed on elapsed time alone:
+ * acquisition and `force-release-lock` both stop the recorded run's server and need that confirmed first.
+ */
+export const QUARANTINE_HOLD_WINDOW_MS = 5 * 60_000
+
+/** How long the hold waits after an unconfirmed stop before it asks again. */
+export const QUARANTINE_STOP_RETRY_MS = 10_000
 
 /**
  * How long the OpenCode event stream may deliver nothing, heartbeats included, before the run treats it as lost.
@@ -668,8 +740,41 @@ export {QUARANTINE_HOLD_WINDOW_MS}
  */
 export const STREAM_SILENCE_TIMEOUT_MS = 30_000
 
+/** Release this run's repo lock by the ETag held, falling back to ownership. Best-effort: never throws. */
+async function releaseRunLock(
+  deps: RunMentionDeps,
+  repo: string,
+  runId: string,
+  etag: string,
+  acquisitionToken: string,
+): Promise<void> {
+  const {coordinationConfig, identity, logger} = deps
+  const coordLogger = toRuntimeLogger(logger)
+  // A renewal the heartbeat lost track of may have moved the lock's ETag past the one held; the ownership
+  // fallback then deletes our own record and leaves a successor's alone.
+  const releaseResult = await releaseLockOrByOwnership({
+    releaseByEtag: async () => releaseLock(coordinationConfig, repo, etag, coordLogger),
+    releaseIfHolder: async (token, signal) =>
+      releaseLockIfHolder(coordinationConfig, repo, identity, coordLogger, 'repo', {
+        acquisitionToken: token,
+        runId,
+        signal,
+      }),
+    acquisitionToken,
+    logger,
+    context: {repo, runId},
+    label: 'run',
+  })
+  if (releaseResult.success === false) {
+    logger.warn({repo, runId, err: releaseResult.error.message}, 'run: releaseLock failed')
+  }
+}
+
 interface ScheduleQuarantineReleaseOpts {
   readonly heartbeat: ReturnType<typeof createHeartbeatController>
+  readonly server: RunServer
+  readonly lockEtag: string
+  readonly acquisitionToken: string
   readonly repo: string
   readonly runId: string
   readonly channelId: string
@@ -680,90 +785,96 @@ interface ScheduleQuarantineReleaseOpts {
 }
 
 /**
- * Give a quarantined run's hold a bounded end.
+ * Hold a run whose server is not confirmed stopped, and give the hold a bounded end.
  *
- * `executeWorkOnHeldSlot`'s finally blocks skip `heartbeat.stop`, `releaseLock`,
- * and slot hand-off entirely while `quarantined` is `true` (see the gate
- * comments there) — the heartbeat keeps renewing the lock lease so the
- * reservation cannot silently lapse via TTL while settlement is unconfirmed.
- * Left unbounded that hold is permanent and unreachable: `force-release-lock`
- * requires an expired lease, and a still-renewing heartbeat means that
- * can never become true.
+ * `executeWorkOnHeldSlot`'s finally blocks skip `heartbeat.stop`, the lock release and slot hand-off while
+ * `quarantined` is `true` — the heartbeat keeps renewing the lease, so the reservation cannot silently lapse while
+ * the server may still be writing the checkout.
  *
- * This schedules the deferred other half. After `QUARANTINE_HOLD_WINDOW_MS`:
- *  1. Stops the heartbeat (best-effort) — the lease stops renewing and the
- *     run-state heartbeat goes stale, letting the lease expire so a corroborated
- *     takeover or `force-release-lock` becomes possible. `stop()` resolves within
- *     one `HEARTBEAT_STOP_GRACE_MS` budget for the in-flight tick and the final
- *     snapshot read together, and ticks that have not
- *     yet started their lock renewal or RunState write skip that I/O. A request
- *     already in flight when `stop()` began can still land: a late renewal
- *     restarts the lease TTL, so the lease can outlive this window by up to one
- *     TTL. Requests are aborted at their tick timeout or when the stop budget
- *     runs out, which narrows that window but cannot close it: a PUT can still
- *     commit server-side before the abort reaches it.
- *  2. Releases the concurrency slot — via the same atomic hand-off-or-release
- *     logic the ordinary completion path uses, so a queued task is never made
- *     to wait out this window behind a run that already finished failing.
- *
- * Does NOT call `releaseLock`: see `QUARANTINE_HOLD_WINDOW_MS` for why the lock
- * itself is left to the corroborated takeover / force-release-lock paths
- * instead of an explicit delete this module cannot verify is safe.
+ * The hold asks the workspace to stop the server again every `QUARANTINE_STOP_RETRY_MS`. A confirmed stop ends it at
+ * once: heartbeat stopped, lock released, slot handed on. Left unbounded it would be permanent and unreachable
+ * (`force-release-lock` needs an expired lease), so after `QUARANTINE_HOLD_WINDOW_MS` it gives up:
+ *  1. Stops the heartbeat (best-effort) — the lease stops renewing and lapses. `stop()` resolves within one
+ *     `HEARTBEAT_STOP_GRACE_MS` budget. A request already in flight when `stop()` began can still land: a late
+ *     renewal restarts the lease TTL, so the lease can outlive this window by up to one TTL.
+ *  2. Releases the concurrency slot, or hands it to the next queued task.
+ * The lock itself is then left to the corroborated takeover and `force-release-lock`, which stop this run's server
+ * first.
  */
 function scheduleQuarantineRelease(opts: ScheduleQuarantineReleaseOpts): void {
-  const {heartbeat, repo, runId, channelId, queue, concurrency, deps, logger} = opts
+  const {heartbeat, server, repo, runId, channelId, queue, concurrency, deps, logger} = opts
+  let ended = false
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let windowTimer: ReturnType<typeof setTimeout> | undefined
 
-  setTimeout((): void => {
-    // eslint-disable-next-line no-void
-    void (async (): Promise<void> => {
+  async function end(confirmed: boolean): Promise<void> {
+    if (ended) return
+    ended = true
+    clearTimeout(windowTimer)
+    clearTimeout(retryTimer)
+    if (confirmed) {
+      logger.info({repo, runId}, 'run: the server is confirmed stopped — ending the quarantine hold')
+    } else {
       logger.warn(
         {repo, runId, windowMs: QUARANTINE_HOLD_WINDOW_MS},
         'run: quarantine hold window elapsed — stopping heartbeat and releasing the concurrency slot',
       )
+    }
 
-      const stopResult = await heartbeat.stop().catch((error: unknown) => {
-        logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: heartbeat.stop threw at quarantine-window expiry')
-        return null
-      })
-      if (stopResult !== null && stopResult.success === false) {
+    const stopResult = await heartbeat.stop().catch((error: unknown) => {
+      logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: heartbeat.stop threw at the end of the hold')
+      return null
+    })
+    if (stopResult !== null && stopResult.success === false) {
+      logger.warn(
+        {repo, runId, err: stopResult.error.message},
+        'run: heartbeat.stop failed at the end of the hold — lease will still lapse via TTL',
+      )
+    }
+    if (confirmed) {
+      const freshEtag =
+        stopResult === null
+          ? opts.lockEtag
+          : stopResult.success === true
+            ? stopResult.data.lockEtag
+            : stopResult.error.lockEtag
+      await releaseRunLock(deps, repo, runId, freshEtag, opts.acquisitionToken)
+    }
+    // The heartbeat no longer writes this record, so a stale one is now the sweep's to repair.
+    markRunEnded(runId)
+
+    const nextTask = deps.isShuttingDown?.() === true ? undefined : queue.takeNext(channelId)
+    if (nextTask === undefined) {
+      try {
+        concurrency.release(channelId)
+      } catch (releaseError: unknown) {
         logger.warn(
-          {repo, runId, err: stopResult.error.message},
-          'run: heartbeat.stop failed at quarantine-window expiry — lease will still lapse via TTL',
+          {channelId, err: toErrorMessage(releaseError)},
+          'run: concurrency.release threw at the end of the hold — slot may leak',
         )
       }
-      // The heartbeat no longer writes this record, so a stale one is now the sweep's to repair.
-      markRunEnded(runId)
+    } else {
+      // eslint-disable-next-line no-void
+      void startRunOnHeldSlot(nextTask, 'run: quarantine hand-off startRun failed')
+    }
+  }
 
-      if (deps.isShuttingDown?.() === true) {
-        try {
-          concurrency.release(channelId)
-        } catch (releaseError: unknown) {
-          logger.warn(
-            {channelId, err: toErrorMessage(releaseError)},
-            'run: concurrency.release threw at quarantine-window expiry during shutdown — slot may leak',
-          )
-        }
-        return
-      }
-
-      const nextTask = queue.takeNext(channelId)
-      if (nextTask === undefined) {
-        try {
-          concurrency.release(channelId)
-        } catch (releaseError: unknown) {
-          logger.warn(
-            {channelId, err: toErrorMessage(releaseError)},
-            'run: concurrency.release threw at quarantine-window expiry — slot may leak',
-          )
-        }
-      } else {
-        // eslint-disable-next-line no-void
-        void executeWorkOnHeldSlot(nextTask).catch((error: unknown) => {
-          logger.error({channelId, err: toErrorMessage(error)}, 'run: quarantine-window hand-off startRun failed')
-        })
-      }
-    })()
+  windowTimer = setTimeout((): void => {
+    // eslint-disable-next-line no-void
+    void end(false)
   }, QUARANTINE_HOLD_WINDOW_MS)
+
+  function retryLater(): void {
+    retryTimer = setTimeout((): void => {
+      // eslint-disable-next-line no-void
+      void server.stop().then(async stop => {
+        if (ended) return
+        if (stop.confirmed) await end(true)
+        else retryLater()
+      })
+    }, QUARANTINE_STOP_RETRY_MS)
+  }
+  retryLater()
 }
 
 // ---------------------------------------------------------------------------
@@ -778,7 +889,7 @@ function scheduleQuarantineRelease(opts: ScheduleQuarantineReleaseOpts): void {
  * cap. Exporting this function would allow callers to bypass the queue.
  *
  * ASSUMES the channel concurrency slot is already held by the caller.
- * Owns: readyz → thread → lock → run-state → heartbeat → clone → execute → cleanup.
+ * Owns: readyz → thread → lock → run-state → heartbeat → clone → server start → execute → server stop → cleanup.
  * `clone` (`ensureClone`) runs AFTER lock acquisition and heartbeat start — it reads and can
  * mutate the shared per-repo checkout, so it must never run while the repo lock is not held.
  *
@@ -851,15 +962,10 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
   // Minted per acquisition: the holder fields repeat across this gateway's runs, so renewal adoption and the
   // ownership release match on it. Declared here, not at acquisition, because the outer finally releases with it.
   const acquisitionToken = crypto.randomUUID()
-  // ── Quarantine — set only when `runOpenCodeCoreV2` throws a `RunCoreError` with
-  // `quarantined: true`: its termination barrier could NOT confirm that this run's
-  // owned background sessions actually stopped. Declared at this (outer-try-spanning)
-  // scope, not inside the inner try, because BOTH the inner finally (heartbeat/lock)
-  // AND the outer handoff finally must read it. While `true`, those finally blocks
-  // skip heartbeat.stop, releaseLock, and slot hand-off entirely — releasing any of
-  // those while a sibling of this run's failed session may still be live and writing
-  // is exactly the bug this barrier exists to close. The run stays reserved until a
-  // later reconciliation pass confirms settlement or an operator intervenes.
+  // ── Quarantine — set when the run's server could not be confirmed stopped. Declared at this (outer-try-spanning)
+  // scope because the inner finally (heartbeat/lock) and the outer hand-off finally both read it: while `true` they
+  // skip heartbeat.stop, the lock release and slot hand-off, and `scheduleQuarantineRelease` owns all three. Releasing
+  // any of them while the server may still be writing the checkout is what the hold exists to prevent.
   let quarantined = false
 
   // ── Checkout provenance — what this run started from ────────────────────────────────────────
@@ -1270,6 +1376,45 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       )
     }
 
+    // ── The run's OpenCode server ──────────────────────────────────────────────────────────────
+    // Confirmed until one is asked for: a run that never started a server has nothing to stop.
+    let runServer: RunServer | undefined
+    let serverStop: RunServerStop = {confirmed: true, exited: false, restarting: false}
+    let startFailure: Exclude<RunServerStartFailure, {readonly kind: 'cancelled'}> | undefined
+    /** The record fields of a run that is held because its server is not confirmed stopped. */
+    const quarantineHoldPatch = (): Record<string, unknown> => ({
+      quarantined: true,
+      // Audit evidence for a later takeover decision; not consulted for any gating.
+      // A lower bound: computed before the terminal write's retries, which delay the hold's real start.
+      quarantineHoldUntil: new Date(Date.now() + QUARANTINE_HOLD_WINDOW_MS).toISOString(),
+    })
+    /**
+     * Whether the service is restarting: this gateway has begun shutting down, or the workspace said it is closing. A
+     * deploy stops the workspace first, so a run can lose its server before this gateway has heard anything.
+     */
+    const isShutDown = (): boolean =>
+      deps.isShuttingDown?.() === true || deps.shutdownSignal?.aborted === true || serverStop.restarting
+    /** Start the hold of a quarantined run: it owns the heartbeat, the lock and the slot from here. */
+    const holdUntilServerStopped = (server: RunServer, heldLockEtag: string): void => {
+      scheduleQuarantineRelease({
+        heartbeat,
+        server,
+        lockEtag: heldLockEtag,
+        acquisitionToken,
+        repo,
+        runId,
+        channelId,
+        queue,
+        concurrency,
+        deps,
+        logger,
+      })
+      logger.error(
+        {repo, runId, holdWindowMs: QUARANTINE_HOLD_WINDOW_MS},
+        'run: run quarantined — server not confirmed stopped; lock and slot held while the stop is retried',
+      )
+    }
+
     try {
       // ── Checkout preparation: bring the checkout up to date via /update (Unit 7) ─────────────
       // Replaces the old unconditional ensureClone → inspect sequence. Runs here — after the repo
@@ -1363,7 +1508,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
           requiredBudgetMs: recoveryBudgetMs,
         }
         const recoveryOutcome = await tryAutoRecoverDirtyCheckout(
-          {checkRepoQuiescence: deps.checkRepoQuiescence, previewRecovery, recover, listBackups, logger},
+          {previewRecovery, recover, listBackups, logger},
           recoveryContext,
         )
         if (recoveryOutcome.kind === 'declined' && recoveryOutcome.reason === 'quota-exceeded') {
@@ -1585,7 +1730,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
       // ── Execute prompt via OpenCode ─────────────────────────────────────────────────────────────────────────────────────────
 
-      const client = attachOpencodeV2(attachUrl, attachToken)
+      // Built before the server starts: a prompt that cannot be built needs no server.
       const promptText =
         request.promptBuilder === undefined
           ? buildDiscordPrompt({
@@ -1611,183 +1756,218 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // Both the AbortSignal.timeout (hard abort) and the approval deadline are
       // computed from the same wall-clock reference (runStartMs) so they are
       // aligned: the approval deadline always fires before the hard abort.
-      const elapsedMs = Date.now() - runStartMs
-      const remainingBudgetMs = Math.max(0, runTimeoutMs - elapsedMs)
-      const timeoutSignal = AbortSignal.timeout(remainingBudgetMs)
+      // The server start counts toward the budget.
+      const timeoutSignal = AbortSignal.timeout(Math.max(0, runTimeoutMs - (Date.now() - runStartMs)))
 
       // ── Cancel signal composition ───────────────────────────────────────────────
-      // The run's effective signal is any-of(ceiling timeout, operator cancel). No
+      // The run's effective signal is any-of(ceiling timeout, operator cancel, gateway shutdown). No
       // parallel abort mechanism: run-core-v2's own internal AbortSignal.any (inactivity
       // composition) nests cleanly on top of this — run-core-v2's interface is unchanged.
-      const effectiveSignal = AbortSignal.any([timeoutSignal, cancelSignal])
+      const effectiveSignal = AbortSignal.any([
+        timeoutSignal,
+        cancelSignal,
+        ...(deps.shutdownSignal === undefined ? [] : [deps.shutdownSignal]),
+      ])
 
-      // ── Approval coordinator — per-run, wired to the program-scoped registry ──
-      const approvalDeadlineMs = computeApprovalDeadlineMs(remainingBudgetMs)
-
-      // ── Approval transport selection ──────────────────────────────────────────
-      //
-      // The engine's onPending hook is the transport-neutral extension point.
-      // When the request carries a `createApprovalOnPending` factory (e.g. a web
-      // transport), the engine calls it with all engine-owned context and uses
-      // the returned callback. When absent (the default for Discord), the engine
-      // constructs the Discord approval transport.
-      //
-      // The factory shape ensures the web transport receives canonical directory,
-      // deadline, runId/repo, registry, and postReply factory — without the
-      // transport duplicating engine internals or using stale binding paths.
-      //
-      // AbortSignal.timeout(10_000) avoids the dangling-timer leak from the old
-      // Promise.race approach. AbortSignal.timeout is self-cleaning.
-      //
-      // ── "Always" is scoped to this run ──────────────────────────────────────────────
-      // Upstream stores an `always` beyond the run (a saved row for the whole project), so the gateway never sends it:
-      // the reply factory downgrades it to `once`. The operator's Always becomes a grant in this run's own in-memory set instead, which the coordinator uses to answer later
-      // matching asks from the run's owned sessions, and which is dropped on every terminal path (see the `finally`
-      // below and the coordinator's `dispose`). Nothing here outlives the run, and no other run can read it.
-      const runGrants = createRunGrants({logger, runId})
-      const upstreamReplyFactory: PostReplyFactory = createPostReplyFactoryV2(client)
-      const postReplyFactory = scopeAlwaysToRun(upstreamReplyFactory, runGrants)
-
-      // ── Approval transport selection — resolved before coordinator creation ──────
-      // `resolvedApprovalOnPending` is resolved first. If the factory throws, the outer
-      // catch handles it; the inner try/finally (which calls coordinator.dispose) is never
-      // entered, so there is no risk of accessing an uninitialized coordinator.
-      const resolvedApprovalOnPending: (req: PermissionRequest) => void =
-        request.createApprovalOnPending === undefined
-          ? createDiscordApprovalOnPending({
-              approvalRegistry,
-              replySink,
-              threadId,
-              runId,
-              onRegistered: deps.createApprovalOnRegistered?.({approvalRegistry, runId, repo}),
-              directory: sessionDirectory,
-              approvalDeadlineMs,
-              onDeadlineSettled: async () => {
-                // markVisibleOutputSent AFTER the send succeeds so flush() still
-                // adds _(no output)_ if the send fails (user needs the fallback).
-                const deadlineResult = await replySink.send('thread', {
-                  content: 'Approval timed out — the task could not continue.',
-                })
-                const dr = deadlineResult as {success?: boolean} | undefined
-                if (dr?.success === true) {
-                  replySink.markVisibleOutputSent()
-                }
-              },
-              postReplyFactory,
-              logger,
-            })
-          : request.createApprovalOnPending({
-              approvalRegistry,
-              directory: sessionDirectory,
-              approvalDeadlineMs,
-              runId,
-              repo,
-              replySink,
-              postReplyFactory,
-            })
-
-      const coordinator = createPermissionCoordinator({
+      runServer = createRunServer({
+        calls: {start: deps.startOpencode, stop: deps.stopOpencode},
+        owner: workspaceTarget.owner,
+        repo: workspaceTarget.repo,
+        runId,
+        isRunOwned: isRunOwnedByThisProcess,
         logger,
-        runGrants: {
-          grants: runGrants,
-          runId,
-          // A covered ask is answered `once` (or `reject` when the run is ending) straight to upstream.
-          answer: async (req, decision) =>
-            upstreamReplyFactory(req.sessionID)(req.requestID, sessionDirectory, decision),
-          // An ask already open in the approval UI settles through the registry's claim gate, so a click racing it
-          // cannot double-answer.
-          settleCovered: async req => approvalRegistry.autoApprove(req.requestID),
-        },
-        onPending: req => {
-          // Awaiting-approval reaction — best-effort, fire-and-forget.
-          // Replaces the working reaction with the awaiting-approval cue.
-          // The reaction is set here (in the engine) because it's transport-neutral
-          // state management; the Discord embed/button rendering is in the transport.
-          statusSink.setReaction('awaiting-approval')
-          // Delegate to the resolved approval transport for notification + registry wiring.
-          resolvedApprovalOnPending(req)
-          // Operator push — fire-and-forget, opt-in, and last so it can never
-          // preempt the real approval transports above. No-op when push is disabled.
-          // eslint-disable-next-line no-void
-          void deps.operatorPushDispatcher?.dispatchApprovalPending(req.requestID, runId)
-        },
-        onReplied: event => {
-          // Authoritative echo from OpenCode — let the registry render + cascade.
-          approvalRegistry.confirmReply(event)
-        },
-        onDispose: sessionIDs => {
-          // Coordinator is per-run; dispose only the sessions it owned — never other runs.
-          // eslint-disable-next-line no-void
-          void Promise.all(sessionIDs.map(async sid => approvalRegistry.disposeRun(sid, 'run ended')))
-        },
       })
-
-      // ── Question coordinator — per-run, wired to the program-scoped question registry ──
-      // Effects come from the run's V2 client. The deadline is evaluated when a question is asked, from the budget
-      // left then (not at run start), so a late question never outlives the hard abort. Scope
-      // matches cancellation's: the Discord thread for Discord runs, the run id otherwise.
-      // The open question forms of this run: V2 addresses a reply by session and form id, which the loop records here.
-      const v2Forms = createFormDirectoryV2()
-      const announceQuestion = deps.createQuestionOnRegistered?.({runId, repo, surface: request.surface, replySink})
-      // Runs after the registry holds the question: surface announcement first, push last so a
-      // push failure can never preempt the surfaces. Neither can throw into the coordinator.
-      const buildQuestionOnRegistered = (): ((asked: QuestionAskedRequest) => void) => asked => {
-        announceQuestion?.(asked)
-        // Fire-and-forget; the dispatcher is fail-soft by contract, and a rejection is swallowed anyway.
-        deps.operatorPushDispatcher?.dispatchQuestionPending?.(runId)?.catch(() => undefined)
-      }
-      const questionCoordinator =
-        deps.questionRegistry === undefined
-          ? undefined
-          : createQuestionCoordinator({
-              logger,
-              registry: deps.questionRegistry,
-              effects: createQuestionEffectsV2({client, forms: v2Forms}),
-              scopeId: request.surface === 'discord' ? threadId : runId,
-              runId,
-              computeDeadlineMs: () => computeApprovalDeadlineMs(Math.max(0, runTimeoutMs - (Date.now() - runStartMs))),
-              onRegistered: buildQuestionOnRegistered(),
-            })
-
       try {
-        await runOpenCodeCoreV2({
-          client,
-          forms: v2Forms,
-          directory: sessionDirectory,
-          promptText: promptTextWithProvenance,
-          sink: replySink,
-          signal: effectiveSignal,
+        const started = await runServer.start(effectiveSignal)
+        if (started.success === false) {
+          if (started.error.kind === 'cancelled') {
+            throw new RunCoreError('timeout', 'Run timed out: signal aborted while starting the server')
+          }
+          startFailure = started.error
+          const cause = started.error.kind === 'start-refused' ? started.error.code : started.error.kind
+          logger.warn({repo, runId, cause}, 'run: the workspace did not start the server')
+          throw new RunCoreError(
+            needsOperator(started.error) ? 'workspace-unavailable' : 'unreachable',
+            `server start failed: ${cause}`,
+          )
+        }
+
+        const client = attachOpencodeV2(attachUrl, attachToken, runId)
+        const remainingBudgetMs = Math.max(0, runTimeoutMs - (Date.now() - runStartMs))
+
+        // ── Approval coordinator — per-run, wired to the program-scoped registry ──
+        const approvalDeadlineMs = computeApprovalDeadlineMs(remainingBudgetMs)
+
+        // ── Approval transport selection ──────────────────────────────────────────
+        //
+        // The engine's onPending hook is the transport-neutral extension point.
+        // When the request carries a `createApprovalOnPending` factory (e.g. a web
+        // transport), the engine calls it with all engine-owned context and uses
+        // the returned callback. When absent (the default for Discord), the engine
+        // constructs the Discord approval transport.
+        //
+        // The factory shape ensures the web transport receives canonical directory,
+        // deadline, runId/repo, registry, and postReply factory — without the
+        // transport duplicating engine internals or using stale binding paths.
+        //
+        // AbortSignal.timeout(10_000) avoids the dangling-timer leak from the old
+        // Promise.race approach. AbortSignal.timeout is self-cleaning.
+        //
+        // ── "Always" is scoped to this run ──────────────────────────────────────────────
+        // Upstream stores an `always` beyond the run (a saved row for the whole project), so the gateway never sends it:
+        // the reply factory downgrades it to `once`. The operator's Always becomes a grant in this run's own in-memory set instead, which the coordinator uses to answer later
+        // matching asks from the run's owned sessions, and which is dropped on every terminal path (see the `finally`
+        // below and the coordinator's `dispose`). Nothing here outlives the run, and no other run can read it.
+        const runGrants = createRunGrants({logger, runId})
+        const upstreamReplyFactory: PostReplyFactory = createPostReplyFactoryV2(client)
+        const postReplyFactory = scopeAlwaysToRun(upstreamReplyFactory, runGrants)
+
+        // ── Approval transport selection — resolved before coordinator creation ──────
+        // `resolvedApprovalOnPending` is resolved first. If the factory throws, the outer
+        // catch handles it; the inner try/finally (which calls coordinator.dispose) is never
+        // entered, so there is no risk of accessing an uninitialized coordinator.
+        const resolvedApprovalOnPending: (req: PermissionRequest) => void =
+          request.createApprovalOnPending === undefined
+            ? createDiscordApprovalOnPending({
+                approvalRegistry,
+                replySink,
+                threadId,
+                runId,
+                onRegistered: deps.createApprovalOnRegistered?.({approvalRegistry, runId, repo}),
+                directory: sessionDirectory,
+                approvalDeadlineMs,
+                onDeadlineSettled: async () => {
+                  // markVisibleOutputSent AFTER the send succeeds so flush() still
+                  // adds _(no output)_ if the send fails (user needs the fallback).
+                  const deadlineResult = await replySink.send('thread', {
+                    content: 'Approval timed out — the task could not continue.',
+                  })
+                  const dr = deadlineResult as {success?: boolean} | undefined
+                  if (dr?.success === true) {
+                    replySink.markVisibleOutputSent()
+                  }
+                },
+                postReplyFactory,
+                logger,
+              })
+            : request.createApprovalOnPending({
+                approvalRegistry,
+                directory: sessionDirectory,
+                approvalDeadlineMs,
+                runId,
+                repo,
+                replySink,
+                postReplyFactory,
+              })
+
+        const coordinator = createPermissionCoordinator({
           logger,
-          runId,
-          coordinator,
-          questions: questionCoordinator,
-          onHumanWaitTerminal: deps.requestGate?.onTerminal,
-          approvalMode,
-          inactivityTimeoutMs: runInactivityTimeoutMs,
-          streamSilenceTimeoutMs: STREAM_SILENCE_TIMEOUT_MS,
-          onActivity: (summary: string) => {
-            statusSink.noteActivity(summary)
+          runGrants: {
+            grants: runGrants,
+            runId,
+            // A covered ask is answered `once` (or `reject` when the run is ending) straight to upstream.
+            answer: async (req, decision) =>
+              upstreamReplyFactory(req.sessionID)(req.requestID, sessionDirectory, decision),
+            // An ask already open in the approval UI settles through the registry's claim gate, so a click racing it
+            // cannot double-answer.
+            settleCovered: async req => approvalRegistry.autoApprove(req.requestID),
           },
-          onBusy: (busy: boolean) => {
-            statusSink.setBusy(busy)
+          onPending: req => {
+            // Awaiting-approval reaction — best-effort, fire-and-forget.
+            // Replaces the working reaction with the awaiting-approval cue.
+            // The reaction is set here (in the engine) because it's transport-neutral
+            // state management; the Discord embed/button rendering is in the transport.
+            statusSink.setReaction('awaiting-approval')
+            // Delegate to the resolved approval transport for notification + registry wiring.
+            resolvedApprovalOnPending(req)
+            // Operator push — fire-and-forget, opt-in, and last so it can never
+            // preempt the real approval transports above. No-op when push is disabled.
+            // eslint-disable-next-line no-void
+            void deps.operatorPushDispatcher?.dispatchApprovalPending(req.requestID, runId)
           },
-          onSessionTitle: request.onSessionTitle,
-          ownershipLedger,
-          onOwnershipChange: persistOwnership,
+          onReplied: event => {
+            // Authoritative echo from OpenCode — let the registry render + cascade.
+            approvalRegistry.confirmReply(event)
+          },
+          onDispose: sessionIDs => {
+            // Coordinator is per-run; dispose only the sessions it owned — never other runs.
+            // eslint-disable-next-line no-void
+            void Promise.all(sessionIDs.map(async sid => approvalRegistry.disposeRun(sid, 'run ended')))
+          },
         })
+
+        // ── Question coordinator — per-run, wired to the program-scoped question registry ──
+        // Effects come from the run's V2 client. The deadline is evaluated when a question is asked, from the budget
+        // left then (not at run start), so a late question never outlives the hard abort. Scope
+        // matches cancellation's: the Discord thread for Discord runs, the run id otherwise.
+        // The open question forms of this run: V2 addresses a reply by session and form id, which the loop records here.
+        const v2Forms = createFormDirectoryV2()
+        const announceQuestion = deps.createQuestionOnRegistered?.({runId, repo, surface: request.surface, replySink})
+        // Runs after the registry holds the question: surface announcement first, push last so a
+        // push failure can never preempt the surfaces. Neither can throw into the coordinator.
+        const buildQuestionOnRegistered = (): ((asked: QuestionAskedRequest) => void) => asked => {
+          announceQuestion?.(asked)
+          // Fire-and-forget; the dispatcher is fail-soft by contract, and a rejection is swallowed anyway.
+          deps.operatorPushDispatcher?.dispatchQuestionPending?.(runId)?.catch(() => undefined)
+        }
+        const questionCoordinator =
+          deps.questionRegistry === undefined
+            ? undefined
+            : createQuestionCoordinator({
+                logger,
+                registry: deps.questionRegistry,
+                effects: createQuestionEffectsV2({client, forms: v2Forms}),
+                scopeId: request.surface === 'discord' ? threadId : runId,
+                runId,
+                computeDeadlineMs: () =>
+                  computeApprovalDeadlineMs(Math.max(0, runTimeoutMs - (Date.now() - runStartMs))),
+                onRegistered: buildQuestionOnRegistered(),
+              })
+
+        try {
+          await runOpenCodeCoreV2({
+            client,
+            forms: v2Forms,
+            directory: sessionDirectory,
+            promptText: promptTextWithProvenance,
+            sink: replySink,
+            signal: effectiveSignal,
+            logger,
+            runId,
+            coordinator,
+            questions: questionCoordinator,
+            onHumanWaitTerminal: deps.requestGate?.onTerminal,
+            approvalMode,
+            inactivityTimeoutMs: runInactivityTimeoutMs,
+            streamSilenceTimeoutMs: STREAM_SILENCE_TIMEOUT_MS,
+            onActivity: (summary: string) => {
+              statusSink.noteActivity(summary)
+            },
+            onBusy: (busy: boolean) => {
+              statusSink.setBusy(busy)
+            },
+            onSessionTitle: request.onSessionTitle,
+            ownershipLedger,
+            onOwnershipChange: persistOwnership,
+          })
+        } finally {
+          // Fail-closed: dispose any still-open coordinator entries so pending approvals
+          // don't hang if the run ended (normally or via error) before they were settled.
+          coordinator.dispose('run ended')
+          // Every terminal path (success, failure, cancel, timeout, barrier, quarantine) leaves through here: the run's
+          // grants go with it. Idempotent with the coordinator's own dispose, which drops them first inside the barrier.
+          runGrants.drop()
+          // Pending questions are rejected (ending the agent's turn) before the run releases its
+          // resources. Bounded by the reject call's own timeout; never rejects.
+          await questionCoordinator?.dispose('run ended')
+          // Every terminal path below stops the heartbeat and writes the terminal record next: let the ownership
+          // queue go idle first so none of its writes lands between those two.
+          await settleOwnershipWrites()
+        }
       } finally {
-        // Fail-closed: dispose any still-open coordinator entries so pending approvals
-        // don't hang if the run ended (normally or via error) before they were settled.
-        coordinator.dispose('run ended')
-        // Every terminal path (success, failure, cancel, timeout, barrier, quarantine) leaves through here: the run's
-        // grants go with it. Idempotent with the coordinator's own dispose, which drops them first inside the barrier.
-        runGrants.drop()
-        // Pending questions are rejected (ending the agent's turn) before the run releases its
-        // resources. Bounded by the reject call's own timeout; never rejects.
-        await questionCoordinator?.dispose('run ended')
-        // Every terminal path below stops the heartbeat and writes the terminal record next: let the ownership
-        // queue go idle first so none of its writes lands between those two.
-        await settleOwnershipWrites()
+        // Every way out of the run passes here, before any terminal write: the heartbeat is still running, so an
+        // unconfirmed stop can be held. A confirmed one is what makes the workspace quiet.
+        serverStop = await runServer.stop()
       }
 
       // ── Succeeded reaction — best-effort, fire-and-forget ────────────────────────────────────
@@ -1796,22 +1976,32 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
       // ── session.idle received — transition to COMPLETED ──────────────────────────────────────
 
-      const stopResult = await heartbeat.stop()
-      heartbeatStopped = true
-
-      if (stopResult.success === true) {
-        runEtag = stopResult.data.runEtag
-        lockEtag = stopResult.data.lockEtag
+      // The answer stands whatever the stop said, but an unconfirmed one keeps the repo held.
+      if (serverStop.confirmed === false) {
+        quarantined = true
+        markRunQuarantined(runId)
       } else {
-        lockEtag = stopResult.error.lockEtag
-        runEtag = stopResult.error.runEtag
-        logger.warn(
-          {repo, runId, err: stopResult.error.message, tickPending: stopResult.error.tickPending},
-          'run: heartbeat stop failed; using last known etags',
-        )
+        const stopResult = await heartbeat.stop()
+        heartbeatStopped = true
+
+        if (stopResult.success === true) {
+          runEtag = stopResult.data.runEtag
+          lockEtag = stopResult.data.lockEtag
+        } else {
+          lockEtag = stopResult.error.lockEtag
+          runEtag = stopResult.error.runEtag
+          logger.warn(
+            {repo, runId, err: stopResult.error.message, tickPending: stopResult.error.tickPending},
+            'run: heartbeat stop failed; using last known etags',
+          )
+        }
       }
 
-      const completedResult = await transitionTerminal('COMPLETED', runEtag)
+      const completedResult = await transitionTerminal(
+        'COMPLETED',
+        runEtag,
+        quarantined ? {detailsPatch: quarantineHoldPatch()} : undefined,
+      )
       // Capture the COMPLETED state now so we can notify AFTER the final-answer flush.
       // The notify is deferred to guarantee the web sink's flush() → final output frame
       // is pushed before observe(terminalState) fans the terminal status frame (which
@@ -1833,6 +2023,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       //   'handled'   → controller edited the status message into the answer; skip sink flush.
       //   'delegated' → controller deleted the status (or typing-only); flush via sink as normal.
       appendProvenanceLineToBuffer()
+      // In the buffer, so it reaches both transports with the answer.
+      if (quarantined) replySink.append(`\n\n${isShutDown() ? UNCONFIRMED_ON_RESTART_REPLY : SERVER_UNCONFIRMED_REPLY}`)
       const finalText = replySink.buffered()
       const answerResult = await statusSink.resolveToAnswer(finalText)
       if (answerResult.transition === 'delegated') {
@@ -1848,6 +2040,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       if (completedStateForNotify !== undefined) {
         notifyObserverBestEffort(deps, completedStateForNotify)
       }
+      if (quarantined) holdUntilServerStopped(runServer, lockEtag)
     } catch (execError: unknown) {
       // ── Error classification ───────────────────────────────────────────────
 
@@ -1883,16 +2076,18 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         wasCancelled === true ? 'run: execution aborted by operator cancel' : 'run: execution failed',
       )
 
-      const isQuarantined = isCoreError && execError.quarantined === true
+      // A restart ended the run, whatever error that surfaced as. Read once, so the record and the reply agree.
+      // An operator cancel keeps its own outcome.
+      const wasShutDown = isShutDown()
 
-      if (isQuarantined) {
+      // A server only exists once the lock is held, so the etag is set whenever there is a stop to confirm.
+      if (serverStop.confirmed === false && runServer !== undefined && lockEtag !== null) {
         // ── Quarantine path ─────────────────────────────────────────────────────────
-        // run-core-v2's termination barrier could NOT confirm this run's owned background
-        // sessions actually stopped. Report failure, but do NOT stop the heartbeat, do
-        // NOT release the lock, and do NOT hand off the slot below — a live writer may
-        // still be mutating the workspace. The heartbeat keeps renewing the lock lease
-        // so this reservation cannot silently lapse via TTL expiry. This is a failed run
-        // with an additional unresolved condition, never a success.
+        // The workspace could not confirm that the run's server stopped. Report failure, but
+        // do NOT stop the heartbeat, release the lock or hand off the slot below — a live
+        // writer may still be mutating the checkout. The heartbeat keeps renewing the lock
+        // lease while `holdUntilServerStopped` retries. This is a failed run with an
+        // additional unresolved condition, never a success.
         quarantined = true
         // Visible to `cancelRun` from here: the abort-registry entry goes in the `finally` below, and the FAILED write
         // that follows can fail, so neither the entry nor the record can tell a cancel this run is held.
@@ -1900,21 +2095,19 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
         statusSink.setReaction('failed')
 
-        const quarantineFailureKind = extractRunCoreKind(execError)
+        const interrupted = wasShutDown && wasCancelled === false
+        const quarantineFailureKind = interrupted ? undefined : extractRunCoreKind(execError)
         // failureKind and, for a provider failure, the wire reason: built once so the 412 retry below
         // (which reuses this patch) persists the reason exactly like the first attempt.
         const quarantineDetailsPatch: Record<string, unknown> = {
-          quarantined: true,
-          // Audit evidence for a later takeover decision; not consulted for any gating.
-          // A lower bound: computed before the terminal write's retries, which delay the hold's real start.
-          quarantineHoldUntil: new Date(Date.now() + QUARANTINE_HOLD_WINDOW_MS).toISOString(),
-          ...failureDetailsPatch(execError),
+          ...quarantineHoldPatch(),
+          ...(interrupted ? undefined : failureDetailsPatch(execError)),
         }
         // The heartbeat is deliberately still running here, so its ticks keep moving the stored ETag under this
         // write: the retrying helper re-reads and retries with a fresh one, so the quarantine flag is not silently
         // lost to a 412. Not `runEtag = result.data.etag`: no further conditional write follows on this path
-        // (`scheduleQuarantineRelease` reads its own fresh ETags), and the lease is left to expire into stale-run
-        // recovery. Capture the ETag fresh from that call's own result if a later write is ever added.
+        // (the hold reads its own fresh ETags). Capture the ETag fresh from that call's own result if a later write is
+        // ever added.
         const quarantineResult = await transitionRetryingStaleEtag({
           config: coordinationConfig,
           identity,
@@ -1956,7 +2149,13 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         void deps.operatorPushDispatcher?.dispatchRunFailed(runId, toOperatorFailureKind(quarantineFailureKind))
 
         const quarantineMessage = withProvenanceLine(
-          'The task failed and its background work could not be confirmed stopped. This repository stays reserved for a bounded window while that resolves — please contact an operator if it persists.',
+          wasShutDown
+            ? interrupted
+              ? INTERRUPTED_UNCONFIRMED_REPLY
+              : UNCONFIRMED_ON_RESTART_REPLY
+            : startFailure === undefined
+              ? SERVER_UNCONFIRMED_AFTER_FAILURE_REPLY
+              : formatStartFailureReply(startFailure),
         )
         const quarantineReplyResult = await statusSink.resolveToFailure(quarantineMessage).catch((error: unknown) => {
           logger.warn(
@@ -1976,15 +2175,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         }
 
         // Bounded hold — see QUARANTINE_HOLD_WINDOW_MS. Scheduled, not awaited: this run
-        // settles promptly like any other failure; the deferred callback stops the
-        // heartbeat and releases the concurrency slot once the window elapses, reading
-        // fresh state at that time rather than anything captured now.
-        scheduleQuarantineRelease({heartbeat, repo, runId, channelId, queue, concurrency, deps, logger})
-
-        logger.error(
-          {repo, runId, holdWindowMs: QUARANTINE_HOLD_WINDOW_MS},
-          'run: run quarantined — lock and slot held for a bounded window pending settlement or operator intervention',
-        )
+        // settles promptly like any other failure.
+        holdUntilServerStopped(runServer, lockEtag)
       } else if (wasCancelled === true) {
         // ── Operator-cancel settlement path ──────────────────────────────────────────
         // Distinct from the generic FAILED path below: settles CANCELLED, suppresses the
@@ -2131,8 +2323,10 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
         // Transition to FAILED (best-effort), carrying the classified failure kind
         // atomically with the phase write so the operator projections can read it back.
-        const inFlightFailureKind = extractRunCoreKind(execError)
-        const inFlightDetailsPatch = failureDetailsPatch(execError)
+        // A shutdown surfaces as a timeout or a lost server, which the record must not claim: like startup recovery, say
+        // nothing.
+        const inFlightFailureKind = wasShutDown ? undefined : extractRunCoreKind(execError)
+        const inFlightDetailsPatch = wasShutDown ? undefined : failureDetailsPatch(execError)
         const inFlightFailedOptions =
           inFlightDetailsPatch === undefined ? undefined : {detailsPatch: inFlightDetailsPatch}
         const failedResult = await transitionTerminal('FAILED', runEtag, inFlightFailedOptions)
@@ -2183,30 +2377,41 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
           const timeoutDuration = formatTimeoutDuration(runTimeoutMs)
           const inactivityDuration = formatTimeoutDuration(runInactivityTimeoutMs)
           const hasVisibleOutput = replySink.hasVisibleOutput() === true
-          const userMessage = withProvenanceLine(
-            isTimeout === true
-              ? hasVisibleOutput === true
-                ? `The task reached the ${timeoutDuration} time limit after posting updates above. Start a new @fro-bot request with what to do next and include any needed context from the output above.`
-                : `The task reached the ${timeoutDuration} time limit. Please try again.`
-              : isInactivityTimeout === true
+          // What ended the server, or kept it from starting, explains the failure better than its error kind.
+          const serverMessage = wasShutDown
+            ? INTERRUPTED_BY_SHUTDOWN_REPLY
+            : startFailure === undefined
+              ? serverStop.exited
                 ? hasVisibleOutput === true
-                  ? `The task stopped producing output for ${inactivityDuration} after posting updates above. Start a new @fro-bot request with what to do next and include any needed context from the output above.`
-                  : `The task stopped producing output for ${inactivityDuration}. Please try again.`
-                : isDrainTimeout === true
+                  ? SERVER_EXITED_AFTER_OUTPUT_REPLY
+                  : SERVER_EXITED_REPLY
+                : undefined
+              : formatStartFailureReply(startFailure)
+          const userMessage = withProvenanceLine(
+            serverMessage ??
+              (isTimeout === true
+                ? hasVisibleOutput === true
+                  ? `The task reached the ${timeoutDuration} time limit after posting updates above. Start a new @fro-bot request with what to do next and include any needed context from the output above.`
+                  : `The task reached the ${timeoutDuration} time limit. Please try again.`
+                : isInactivityTimeout === true
                   ? hasVisibleOutput === true
-                    ? `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled. Start a new @fro-bot request with what to do next and include any needed context from the output above.`
-                    : `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled. Please try again.`
-                  : isCheckoutSubstituted === true
-                    ? "The workspace checkout doesn't match this repository. An operator needs to look at it before this can continue."
-                    : isWorkspaceUnavailable === true
-                      ? 'The workspace could not prepare this repository. An operator needs to look at it before this can continue.'
-                      : isReachability === true
-                        ? 'The workspace is not reachable right now. Please try again later.'
-                        : isEmptyPrompt === true
-                          ? 'Nothing to do — please include a task in your message.'
-                          : isStreamEnded === true
-                            ? 'The task stream closed unexpectedly. Please try again.'
-                            : 'The task failed. Please try again.',
+                    ? `The task stopped producing output for ${inactivityDuration} after posting updates above. Start a new @fro-bot request with what to do next and include any needed context from the output above.`
+                    : `The task stopped producing output for ${inactivityDuration}. Please try again.`
+                  : isDrainTimeout === true
+                    ? hasVisibleOutput === true
+                      ? `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled. Start a new @fro-bot request with what to do next and include any needed context from the output above.`
+                      : `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled. Please try again.`
+                    : isCheckoutSubstituted === true
+                      ? "The workspace checkout doesn't match this repository. An operator needs to look at it before this can continue."
+                      : isWorkspaceUnavailable === true
+                        ? 'The workspace could not prepare this repository. An operator needs to look at it before this can continue.'
+                        : isReachability === true
+                          ? 'The workspace is not reachable right now. Please try again later.'
+                          : isEmptyPrompt === true
+                            ? 'Nothing to do — please include a task in your message.'
+                            : isStreamEnded === true
+                              ? 'The task stream closed unexpectedly. Please try again.'
+                              : 'The task failed. Please try again.'),
           )
 
           // ── Status controller failure transition ──────────────────────────────────────────────────
@@ -2252,32 +2457,12 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         logger.warn({repo, runId, err: String(error)}, 'run: statusController.dispose failed')
       })
 
-      // Release lock (best-effort) — SKIPPED when quarantined: releasing the lock while a
-      // sibling of this run's failed session may still be live and writing is exactly the
-      // bug this barrier exists to close. The run stays reserved until reconciliation
-      // confirms settlement or an operator intervenes.
+      // Release lock (best-effort) — SKIPPED when quarantined: the server is not confirmed stopped, so the hold
+      // keeps the lock until it is.
       if (quarantined === true) {
         logger.warn({repo, runId}, 'run: quarantined — lock retained, heartbeat left running')
       } else {
-        const heldEtag = lockEtag
-        // A renewal the heartbeat lost track of may have moved the lock's ETag past the one held; the ownership
-        // fallback then deletes our own record and leaves a successor's alone.
-        const releaseResult = await releaseLockOrByOwnership({
-          releaseByEtag: async () => releaseLock(coordinationConfig, repo, heldEtag, coordLogger),
-          releaseIfHolder: async (token, signal) =>
-            releaseLockIfHolder(coordinationConfig, repo, identity, coordLogger, 'repo', {
-              acquisitionToken: token,
-              runId,
-              signal,
-            }),
-          acquisitionToken,
-          logger,
-          context: {repo, runId},
-          label: 'run',
-        })
-        if (releaseResult.success === false) {
-          logger.warn({repo, runId, err: releaseResult.error.message}, 'run: releaseLock failed')
-        }
+        await releaseRunLock(deps, repo, runId, lockEtag, acquisitionToken)
       }
     }
   } catch (gateError: unknown) {
@@ -2372,45 +2557,42 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       } else {
         // Slot ownership transfers to the next run — do NOT call concurrency.release.
         // eslint-disable-next-line no-void
-        void executeWorkOnHeldSlot(nextTask).catch((error: unknown) => {
-          logger.error({channelId, err: toErrorMessage(error)}, 'run: handoff startRun failed')
-        })
+        void startRunOnHeldSlot(nextTask, 'run: handoff startRun failed')
       }
     }
   }
 }
 
+const AT_CAPACITY_REPLY = 'fro-bot is at capacity right now — please try again shortly.'
+
+/**
+ * Start the oldest queued task of a channel that has no run. A run that ends hands over to its queue itself; this covers
+ * what it cannot see: admission writes the run record between finding the channel busy and queueing the task, and the
+ * run ahead can end, or fail to be admitted, in that gap.
+ *
+ * `cap`: the channel has no run and no slot is free, so nothing will ever drain its queue.
+ */
+function startQueuedIfIdle(
+  deps: RunMentionDeps,
+  channelId: string,
+):
+  | {readonly kind: 'started'; readonly runId: string; readonly runPromise: Promise<void>}
+  | {readonly kind: 'none' | 'cap'} {
+  const {concurrency, queue} = deps
+  if (deps.isShuttingDown?.() === true || queue.pendingCount(channelId) === 0) return {kind: 'none'}
+  const slot = concurrency.tryAcquire(channelId)
+  if (slot !== 'ok') return {kind: slot === 'cap' ? 'cap' : 'none'}
+  const next = queue.takeNext(channelId)
+  if (next === undefined) {
+    concurrency.release(channelId)
+    return {kind: 'none'}
+  }
+  return {kind: 'started', runId: next.runId, runPromise: startRunOnHeldSlot(next, 'run: queued startRun failed')}
+}
+
 // ---------------------------------------------------------------------------
 // launchWork — the public, queue-and-cap-preserving front door
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Gateway in-flight set — owns immediate-path run promises
-// ---------------------------------------------------------------------------
-
-/**
- * Gateway-owned set of in-flight immediate-run promises.
- *
- * When `launchWork` takes the immediate path (slot acquired), it registers the
- * `executeWorkOnHeldSlot` promise here and removes it on settle. This keeps the
- * run alive after `launchWork` returns admission early — the caller's `await` no
- * longer owns the run.
- *
- * Graceful shutdown drains this set by awaiting all in-flight promises.
- * For this unit, the set is created and populated; shutdown drain is a future step.
- *
- * Module-scoped so it survives across `launchWork` calls within the same process.
- * Tests that need to inspect or drain it can import `getInFlightRuns`.
- */
-const inFlightRuns = new Set<Promise<void>>()
-
-/**
- * Returns the current set of in-flight immediate-run promises.
- * Exported for the graceful-shutdown drain and test inspection.
- */
-export function getInFlightRuns(): ReadonlySet<Promise<void>> {
-  return inFlightRuns
-}
 
 /**
  * Public front door for launching a unit of work.
@@ -2426,16 +2608,17 @@ export function getInFlightRuns(): ReadonlySet<Promise<void>> {
  * Decides whether to run immediately or enqueue, in this order:
  * 1. Empty-prompt guard — returns `{accepted:false,'empty-prompt'}` before any admission.
  * 2. Decide disposition FIRST (without admitting):
- *    - `'cap'` (no slot AND queue full) → capacity reply, return `{accepted:false,'cap'}`, NO createRun.
+ *    - `'cap'` (no slot AND queue full) → capacity reply, return `{accepted:false,'cap'}`, NO createRun. The one
+ *      exception is a queued task whose run ahead ended during admission with no slot left (`startQueuedIfIdle`).
  * 3. For accepted dispositions (queued or immediate), run the fail-closed admission block:
  *    `createRun(PENDING)` → `runIndex.register` → `notifyObserver(PENDING)`.
  *    If anything after `createRun` throws, terminalize to FAILED before propagating.
  * 4. Disposition:
  *    - Queued → `enqueue(task{runId, adoptionEtag})`; return `{accepted:true, runId}`.
- *    - Immediate → register `executeWorkOnHeldSlot(task)` in the in-flight set; return `{accepted:true, runId}`.
+ *    - Immediate → start it in the in-flight set (`startRunOnHeldSlot`); return `{accepted:true, runId}`.
  *
  * Hard invariants:
- * - `'cap'` is TERMINAL — no queue, no retry, no createRun.
+ * - `'cap'` is TERMINAL — no queue and no retry, and a `'cap'` decided before admission makes no `createRun`.
  * - Internal identifiers (lock etags, holder IDs, workspace URLs, run IDs,
  *   raw errors) are logged but NEVER posted to the transport.
  * - Bearer token (`attachToken`) is never logged.
@@ -2481,7 +2664,7 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
 
   // ── FIFO gate: if pending work exists, enqueue without consulting tryAcquire ──
   // A new request must never leapfrog older queued work, even if a slot is free.
-  // Only the handoff path (executeWorkOnHeldSlot's outer finally) may start the next task.
+  // Only the handoff paths, and `startQueuedIfIdle` when a channel has no run, may start the next task.
   const hasPending = queue.pendingCount(channelId) > 0
 
   // ── Concurrency cap + per-channel in-flight guard ──────────────────────────
@@ -2490,7 +2673,7 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
 
   if (slotResult === 'cap') {
     // Hard capacity reject — non-admitted, no createRun.
-    await request.replySink.send('source', {content: 'fro-bot is at capacity right now — please try again shortly.'})
+    await request.replySink.send('source', {content: AT_CAPACITY_REPLY})
     return {accepted: false, reason: 'cap'}
   }
 
@@ -2531,6 +2714,7 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
     // Capacity was acquired (slotResult === 'ok') — release it since we're not proceeding.
     if (slotResult === 'ok') {
       concurrency.release(channelId)
+      startQueuedIfIdle(deps, channelId)
     }
     // createRun failed — no run-state to terminalize; just reject admission.
     // The adapter message can quote the record being written (it carries the operator's prompt), so the thrown
@@ -2561,6 +2745,7 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
     // Release the slot if we acquired it.
     if (slotResult === 'ok') {
       concurrency.release(channelId)
+      startQueuedIfIdle(deps, channelId)
     }
     throw admissionError
   }
@@ -2570,21 +2755,12 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
   const task: RunTask = {request, deps, runId, adoptionEtag}
 
   if (slotResult === 'ok') {
-    // Immediate path — slot already acquired; register the run promise in the in-flight set.
-    // The gateway in-flight set owns the promise; launchWork returns admission early.
-    // Graceful shutdown drains this set.
+    // Immediate path — slot already acquired. The in-flight set owns the promise; launchWork returns admission early.
     //
     // runPromise is also returned in the LaunchAdmission result so callers that need
     // to await the full run (e.g. the Discord adapter for backward compatibility) can
     // do so without polling the in-flight set. The web launch route ignores it.
-    const runPromise = executeWorkOnHeldSlot(task).catch((error: unknown) => {
-      logger.error({repo, runId, err: toErrorMessage(error)}, 'run: immediate executeWorkOnHeldSlot failed')
-    })
-    inFlightRuns.add(runPromise)
-    // eslint-disable-next-line no-void
-    void runPromise.finally(() => {
-      inFlightRuns.delete(runPromise)
-    })
+    const runPromise = startRunOnHeldSlot(task, 'run: immediate executeWorkOnHeldSlot failed')
     return {accepted: true, runId, runPromise}
   }
 
@@ -2601,6 +2777,19 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
       content: 'The queue is full for this channel — please wait for pending tasks to complete.',
     })
     return {accepted: false, reason: 'queue-full'}
+  }
+
+  // The run this was queued behind may be gone. Checked before any await, so nothing changes in between.
+  const drained = startQueuedIfIdle(deps, channelId)
+  if (drained.kind === 'started' && drained.runId === runId) {
+    return {accepted: true, runId, runPromise: drained.runPromise}
+  }
+  if (drained.kind === 'cap') {
+    // Another channel took the slot: take the task back rather than leave it where no run will come for it.
+    queue.removeBy(channelId, queued => queued.runId === runId)
+    await failAdmittedRun(deps, repo, runId, adoptionEtag)
+    await request.replySink.send('source', {content: AT_CAPACITY_REPLY})
+    return {accepted: false, reason: 'cap'}
   }
 
   await ackEnqueueResult(request, enqueueResult)

@@ -16,9 +16,9 @@
 // 2. with no network, both plugins load FROM THE IMAGE'S CACHE, so nothing installs at boot;
 // 3. both are listed `active` under the ids the workspace agent's plugin gate expects.
 //
-// It is the same sequence the workspace agent's supervisor runs (readiness on /api/agent, then /api/plugin polled until
-// the expected ids are active), minus the
-// permission gate, which needs the TypeScript config builder and is pinned by the supervisor's own tests and by the
+// It is the same sequence the workspace agent runs for each start (readiness on /api/agent, then /api/plugin polled
+// until the expected ids are active), minus the
+// permission gate, which needs the TypeScript config builder and is pinned by the agent's own tests and by the
 // real-binary test. Plain Node ESM, no dependencies, so it needs nothing in the image beyond Node.
 
 import {spawn} from 'node:child_process'
@@ -122,7 +122,9 @@ async function main(specs) {
       async () => {
         const result = await get('/api/plugin', authorization)
         inactive = result.status === 200 ? findInactivePlugins(result.body, EXPECTED_PLUGIN_IDS) : EXPECTED_PLUGIN_IDS
-        return inactive.length === 0 ? {done: true, value: true} : {done: false, note: `not active: ${inactive.join(', ')}`}
+        return inactive.length === 0
+          ? {done: true, value: true}
+          : {done: false, note: `not active: ${inactive.join(', ')}`}
       },
       deadline,
     ).catch(() => {

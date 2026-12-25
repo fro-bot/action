@@ -6,12 +6,11 @@
  * crash or shutdown.
  *
  * For each stranded run the sweep:
- *  1. Checks the repo's OpenCode workspace status. `busy` or `unknown` leaves the
- *     run's phase and the repo lock untouched (logged as blocked recovery) — a
- *     gateway restart is not a workspace restart, and the server may still be
- *     running work this process no longer remembers. Persisted ownership is never
- *     consulted, so missing/malformed ownership cannot bypass the check.
- *  2. Only when the workspace is `clear`, re-reads the run, re-checks staleness on that
+ *  1. Stops the run's OpenCode server by its run id (`repo-quiescence.ts`) — a gateway
+ *     restart is not a workspace restart, so it may still be running. `busy` (this
+ *     process still owns the run) or `unknown` (the stop is not confirmed) leaves the
+ *     run's phase and the repo lock untouched (logged as blocked recovery).
+ *  2. Only after a confirmed stop (`clear`), re-reads the run, re-checks staleness on that
  *     fresh record (a heartbeat during the check means it is alive — skipped), and
  *     transitions it to FAILED with a write conditioned on that read's ETag (a lost race
  *     never overwrites newer state).
@@ -22,9 +21,8 @@
  * TTL and is replaced by the next acquisition, which re-runs the same workspace check.
  *
  * The same function backs the periodic stranded-run sweep (`stranded-run-sweep.ts`), through
- * `RecoverStaleRunsOptions`: only EXECUTING records, skipping runs this process still owns,
- * skipping the workspace gate (a record write releases nothing, so a busy workspace must not
- * keep a dead run looking alive), and a neutral note. With no options it is startup recovery.
+ * `RecoverStaleRunsOptions`: only EXECUTING and ACKNOWLEDGED records, skipping runs this
+ * process still owns, and a neutral note. With no options it is startup recovery.
  *
  * Any per-run error is logged and the sweep continues — one corrupted record
  * must not block recovery for the rest.
@@ -43,8 +41,8 @@ import {toRuntimeLogger} from './runtime-logger.js'
 // Public interface
 // ---------------------------------------------------------------------------
 
-/** Upper bound for the per-run workspace check; the checker enforces its own, shorter, deadline too. */
-const WORKSPACE_CHECK_DEADLINE_MS = 5_000
+/** Upper bound for the per-run stop of the run's server; longer than the client's 30 s for that call. */
+const WORKSPACE_CHECK_DEADLINE_MS = 35_000
 
 /** What a stranded run's thread is told at startup: the previous process is gone. */
 const STARTUP_NOTE = 'The previous task was interrupted when the service restarted. Please re-send your request.'
@@ -57,11 +55,6 @@ export interface RecoverStaleRunsOptions {
   readonly phases?: ReadonlySet<RunState['phase']>
   /** Runs this process still owns are skipped, checked again immediately before the write. Default: none owned. */
   readonly isOwned?: (runId: string) => boolean
-  /**
-   * Consult the repo's workspace status before each write. Default `true`. The write only changes a stale record,
-   * so a pass that must not be blocked by a busy workspace passes `false`; no lock is touched either way.
-   */
-  readonly requireQuiescence?: boolean
   /** The note posted to the run's thread after the record is written. */
   readonly note?: string
   /** Aborting ends the pass between repos and between runs, and cuts the scan of a repo short between records. */
@@ -95,7 +88,7 @@ export interface RecoverStaleRunsDeps {
    * note without failing the recovery sweep.
    */
   readonly resolveThread: (threadId: string) => Promise<SinkThread | null>
-  /** Required: a stale run is only terminalized once its repo workspace is confirmed clear. */
+  /** Required: a stale run is only terminalized once its server is confirmed stopped. */
   readonly checkRepoQuiescence: RepoQuiescenceChecker
   readonly logger: GatewayLogger
 }
@@ -247,7 +240,7 @@ interface RecoverOneRunOpts {
 async function recoverOneRun(opts: RecoverOneRunOpts): Promise<void> {
   const {run, repo, coordinationConfig, identity, resolveThread, checkRepoQuiescence, coordLogger, logger, options} =
     opts
-  const {phases, isOwned, requireQuiescence = true, note = STARTUP_NOTE} = options
+  const {phases, isOwned, note = STARTUP_NOTE} = options
   // A function, not a value: ownership can change across the awaits below, which narrowing on a result would hide.
   const owned = (): boolean => isOwned?.(run.run_id) === true
 
@@ -259,33 +252,34 @@ async function recoverOneRun(opts: RecoverOneRunOpts): Promise<void> {
 
   logger.info({runId: run.run_id, repo, threadId: run.thread_id}, 'recovery: recovering stale run')
 
-  // ── 1. Workspace check — gates every terminalization ────────────────────
-  if (requireQuiescence) {
-    let quiescence: Awaited<ReturnType<RepoQuiescenceChecker>>
-    try {
-      quiescence = await checkRepoQuiescence({repo, signal: AbortSignal.timeout(WORKSPACE_CHECK_DEADLINE_MS)})
-    } catch (error: unknown) {
-      logger.warn(
-        {runId: run.run_id, repo, phase: run.phase, err: error instanceof Error ? error.name : typeof error},
-        'recovery: blocked — workspace check threw; run and lock left unchanged',
-      )
-      return
-    }
+  // ── 1. Stop the run's server — gates every terminalization ────────────────
+  let quiescence: Awaited<ReturnType<RepoQuiescenceChecker>>
+  try {
+    quiescence = await checkRepoQuiescence({
+      repo,
+      holder: {run_id: run.run_id},
+      signal: AbortSignal.timeout(WORKSPACE_CHECK_DEADLINE_MS),
+    })
+  } catch (error: unknown) {
+    logger.warn(
+      {runId: run.run_id, repo, phase: run.phase, err: error instanceof Error ? error.name : typeof error},
+      'recovery: blocked — workspace check threw; run and lock left unchanged',
+    )
+    return
+  }
 
-    if (quiescence.kind !== 'clear') {
-      logger.warn(
-        {
-          runId: run.run_id,
-          repo,
-          phase: run.phase,
-          workspace: quiescence.kind,
-          reason: quiescence.kind === 'unknown' ? quiescence.reason : undefined,
-          busyCount: quiescence.kind === 'busy' ? quiescence.sessionIds.length : undefined,
-        },
-        'recovery: blocked — workspace not confirmed clear; run and lock left unchanged',
-      )
-      return
-    }
+  if (quiescence.kind !== 'clear') {
+    logger.warn(
+      {
+        runId: run.run_id,
+        repo,
+        phase: run.phase,
+        workspace: quiescence.kind,
+        reason: quiescence.kind === 'unknown' ? quiescence.reason : undefined,
+      },
+      'recovery: blocked — server not confirmed stopped; run and lock left unchanged',
+    )
+    return
   }
 
   // ── 2. Transition run state to FAILED (ETag-conditional; never overwrites newer state) ──
@@ -298,7 +292,7 @@ async function recoverOneRun(opts: RecoverOneRunOpts): Promise<void> {
     return
   }
 
-  // The workspace check can take seconds; the run may have heartbeated meanwhile. Re-evaluate the same staleness
+  // The stop can take seconds; the run may have heartbeated meanwhile. Re-evaluate the same staleness
   // predicate on a fresh record and condition the write on that read's etag — never one fetched without looking.
   const fresh = await readFreshRun(coordinationConfig, runKeyResult.data, logger)
   if (fresh === null) return

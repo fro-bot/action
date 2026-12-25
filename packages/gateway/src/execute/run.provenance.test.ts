@@ -10,6 +10,7 @@ import {
   makeInMemoryRequest,
   makeMessage,
   makeStatusControllerMock,
+  makeStopOpencodeFn,
   makeUpdateFn,
   mockCreateDiscordStreamSink,
   mockRunOpenCodeCoreV2,
@@ -992,15 +993,15 @@ describe('the deterministic provenance line appears exactly once per delivery mo
   })
 
   it('quarantine: the flushed buffer carries the line exactly once', async () => {
-    // #given — a quarantined RunCoreError; the quarantine branch appends the line into
+    // #given — a failed run whose server stop is unconfirmed; the quarantine branch appends the line into
     // the SAME buffer/guard mechanism as the success path ("so the buffer-only web
     // transport still carries it"), before flushing
     const {launchWork} = await import('./run.js')
     const {RunCoreError} = await import('./run-core-shared.js')
     setupHappyPath()
-    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('stream-ended', 'stream closed', true))
+    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('stream-ended', 'stream closed'))
     const request = makeInMemoryRequest()
-    const deps = makeDeps({update: makeUpdateFn('ready')})
+    const deps = makeDeps({update: makeUpdateFn('ready'), stopOpencode: makeStopOpencodeFn('unconfirmed')})
 
     // #when
     await awaitLaunchWorkRun(launchWork, request, deps)

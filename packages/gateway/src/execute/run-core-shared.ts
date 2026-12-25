@@ -34,39 +34,26 @@ export type RunCoreErrorKind =
  * The `message` field is for internal logging only — never post it to Discord.
  * `run.ts` maps `kind` to coarse user-visible replies.
  *
- * `quarantined` is `true` only when this failure passed through the
- * termination barrier (`throwWithBarrier`, see below) and the barrier could
- * NOT confirm that the run's directory stayed quiet, so work it owns may still be running.
- * `kind` and `message` are never altered by quarantine — they always
- * describe the ORIGINAL causal failure; quarantine is additional safety
- * evidence layered on top, never a replacement explanation. `run.ts` must
- * treat a quarantined error as a signal to hold the lock, keep the heartbeat
- * renewing it, and refuse hand-off — never release or hand off resources for
- * a run whose owned work could not be confirmed settled.
- *
- * `providerFailureReason` is set only by `failFromProvider` (always with `kind: 'session-error'`): the
+ * `providerFailureReason` is set only for a provider rejection (always with `kind: 'session-error'`): the
  * closed, fixed-text reason from the provider-failure classifier. `run.ts` reads this typed property and
- * never parses `message`. It is carried through every `throwWithBarrier` throw site, quarantined or not.
+ * never parses `message`.
  *
  * `cause` is the underlying error when the failure wraps one (an event stream that rejected, an unexpected
  * throw in the event loop). Like `message`, it is for internal logging only.
  */
 export class RunCoreError extends Error {
   readonly kind: RunCoreErrorKind
-  readonly quarantined: boolean
   readonly providerFailureReason?: ProviderFailureReason
 
   constructor(
     kind: RunCoreErrorKind,
     internalMessage: string,
-    quarantined = false,
     providerFailureReason?: ProviderFailureReason,
     cause?: unknown,
   ) {
     super(internalMessage, cause === undefined ? undefined : {cause})
     this.name = 'RunCoreError'
     this.kind = kind
-    this.quarantined = quarantined
     if (providerFailureReason !== undefined) {
       this.providerFailureReason = providerFailureReason
     }

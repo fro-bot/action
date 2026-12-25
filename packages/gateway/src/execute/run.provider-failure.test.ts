@@ -12,6 +12,7 @@ import {
   makeEnsureCloneFn,
   makeInMemoryRequest,
   makeMessage,
+  makeStopOpencodeFn,
   makeUpdateFn,
   mockRunOpenCodeCoreV2,
   mockRuntime,
@@ -67,7 +68,7 @@ describe('provider failure reason — persisted at the terminal FAILED write (re
   it('the stand-in is NOT in play: the error class under test is the real RunCoreError', async () => {
     // #given the real run-core module swapped in above
     // #when a real error is built and the shared mock is the runner
-    const error = new RunCoreError('session-error', 'x', false, 'model not available')
+    const error = new RunCoreError('session-error', 'x', 'model not available')
 
     // #then the typed property exists on the real class (the stand-in has no such constructor parameter
     // behavior in production), and run.ts sees the same class through its own import
@@ -83,7 +84,7 @@ describe('provider failure reason — persisted at the terminal FAILED write (re
       const {runMention} = await import('./run.js')
       setupHappyPath()
       mockRunOpenCodeCoreV2.mockRejectedValue(
-        new RunCoreError('session-error', `Provider failure: ${internal}`, false, internal),
+        new RunCoreError('session-error', `Provider failure: ${internal}`, internal),
       )
 
       // #when
@@ -99,16 +100,11 @@ describe('provider failure reason — persisted at the terminal FAILED write (re
     const {runMention} = await import('./run.js')
     setupHappyPath()
     mockRunOpenCodeCoreV2.mockRejectedValue(
-      new RunCoreError(
-        'session-error',
-        'Provider failure: provider auth unavailable',
-        true,
-        'provider auth unavailable',
-      ),
+      new RunCoreError('session-error', 'Provider failure: provider auth unavailable', 'provider auth unavailable'),
     )
 
     // #when
-    await runMention(makeMessage(), makeBinding(), makeDeps())
+    await runMention(makeMessage(), makeBinding(), makeDeps({stopOpencode: makeStopOpencodeFn('unconfirmed')}))
 
     // #then
     expect(onlyFailedPatch()).toMatchObject({
@@ -156,11 +152,15 @@ describe('provider failure reason — persisted at the terminal FAILED write (re
       },
     )
     mockRunOpenCodeCoreV2.mockRejectedValue(
-      new RunCoreError('session-error', 'Provider failure: model not available', true, 'model not available'),
+      new RunCoreError('session-error', 'Provider failure: model not available', 'model not available'),
     )
 
     // #when
-    await runMention(makeMessage(), makeBinding(), makeDeps({coordinationConfig}))
+    await runMention(
+      makeMessage(),
+      makeBinding(),
+      makeDeps({coordinationConfig, stopOpencode: makeStopOpencodeFn('unconfirmed')}),
+    )
 
     // #then — two FAILED attempts, and BOTH carry the reason
     const writes = failedWrites()
@@ -203,7 +203,7 @@ describe('provider failure reason — persisted at the terminal FAILED write (re
     // #given — gate on kind: the reason refines `session-error` only
     const {runMention} = await import('./run.js')
     setupHappyPath()
-    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError(kind, 'boom', false, 'provider auth unavailable'))
+    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError(kind, 'boom', 'provider auth unavailable'))
 
     // #when
     await runMention(makeMessage(), makeBinding(), makeDeps())
@@ -253,7 +253,7 @@ describe('provider failure reason — persisted at the terminal FAILED write (re
     const {runMention} = await import('./run.js')
     setupHappyPath()
     mockRunOpenCodeCoreV2.mockRejectedValue(
-      new RunCoreError('session-error', 'Provider failure: SENTINEL-PROMPT-TEXT', false, 'model not available'),
+      new RunCoreError('session-error', 'Provider failure: SENTINEL-PROMPT-TEXT', 'model not available'),
     )
     const logger = {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()}
 
@@ -285,7 +285,6 @@ describe('provider failure reason — racing an operator cancel (real RunCoreErr
       throw new RunCoreError(
         'session-error',
         'Provider failure: provider auth unavailable',
-        false,
         'provider auth unavailable',
       )
     })

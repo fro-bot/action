@@ -1,19 +1,23 @@
 /**
- * Bearer-to-Basic reverse proxy for a stock OpenCode V2 server.
+ * Bearer-to-Basic reverse proxy for the per-run stock OpenCode V2 servers.
  *
- * This is the SOLE sandbox-net-reachable OpenCode entry point. The raw server is loopback-bound.
+ * This is the SOLE sandbox-net-reachable OpenCode entry point. The raw servers are loopback-bound.
  *
  * Measured against v2.2.0 (probe P14):
- * - The server demands Basic auth with a per-spawn password. The caller presents the gateway's bearer; the proxy
- *   checks it and replaces it with the credential of the server that is ready right now, read from the holder on
- *   every request, never captured. A respawn changes the password, so a captured value would answer 401 forever.
- * - While no server is ready the holder is empty and the proxy answers 503 without forwarding.
+ * - Each server demands Basic auth with its own password. The caller presents the gateway's bearer and names its run
+ *   in `x-fro-bot-run-id`; the proxy picks that run's server, swaps the bearer for that server's credential (read on
+ *   every request, never captured) and strips the run header.
+ * - A request with no run id (400), an unknown or ended run (410), a server still starting (503) or a server that
+ *   died (502) is not forwarded. `x-fro-bot-proxy-error` names which.
+ * - A run's requests may name only its own repository directory: in `x-opencode-directory`, in the `directory` and
+ *   `location[directory]` query parameters, and in the body of a session create, which is forwarded re-serialised from
+ *   what was checked. Anything else is 400.
  * - Every upstream 401 has the same body, so the proxy cannot tell a stale password from a missing one. It reports
  *   any upstream 401 as an upstream authentication failure (502 plus `x-fro-bot-proxy-error: upstream-auth`),
- *   which the caller can tell apart from its own wrong bearer (401) and from a server that is down (502 without
- *   the header). Passing the 401 through would tell the gateway its own token is wrong.
- * - `x-opencode-directory` selects the location and passes through untouched (all headers except `authorization`
- *   and `host` do). The SSE stream (`/api/event`) is delivered incrementally and sends a `: heartbeat` comment every
+ *   which the caller can tell apart from its own wrong bearer (401) and from a server that cannot be reached (502
+ *   without the header). Passing the 401 through would tell the gateway its own token is wrong.
+ * - `x-opencode-directory` selects the location and, once checked, passes through untouched (all headers except
+ *   `authorization`, `host` and the run id do). The SSE stream (`/api/event`) is delivered incrementally and sends a `: heartbeat` comment every
  *   15 seconds. From 2.6.6 the server gzips it, flushing each frame, when the caller accepts gzip (`fetch` does and
  *   decodes it). The proxy pipes the bytes through either way, so it needs no special handling beyond the timeout
  *   exemption.
@@ -36,8 +40,7 @@
  *    never forwarded, and only the method is logged.
  */
 
-import type {UpstreamCredentials} from './opencode-server-v2.js'
-import type {Logger} from './types.js'
+import type {Logger, RunTarget} from './types.js'
 
 import {Buffer} from 'node:buffer'
 import {timingSafeEqual} from 'node:crypto'
@@ -46,16 +49,31 @@ import process from 'node:process'
 import {URL} from 'node:url'
 
 import {isForwardableTarget as isCanonicalForwardableTarget, isGatewayRouteV2} from '@fro-bot/runtime/workspace-v2'
+import {isValidRunId} from './backups.js'
 
 const UNAUTHORIZED_BODY = 'Unauthorized\n'
-const SERVICE_UNAVAILABLE_BODY = 'Service Unavailable\n'
 const GATEWAY_TIMEOUT_BODY = 'Gateway Timeout\n'
 const UPSTREAM_AUTH_FAILED_BODY = 'Upstream Authentication Failed\n'
 const BAD_GATEWAY_BODY = 'Bad Gateway\n'
 const NOT_FOUND_BODY = 'Not Found\n'
 
-/** Names the cause of a 502 the proxy synthesised, so a caller can tell an auth failure from a missing server. */
+/** Names the cause of an error the proxy synthesised, so a caller can tell them apart. */
 const PROXY_ERROR_HEADER = 'x-fro-bot-proxy-error'
+
+/** The gateway names the run on every request. Never forwarded. */
+export const RUN_ID_HEADER = 'x-fro-bot-run-id'
+
+/** A session create names a directory and a few short strings. */
+const MAX_SESSION_BODY_BYTES = 64 * 1024
+
+/** The answer for each run that has no ready server. */
+const RUN_REFUSALS: Readonly<
+  Record<Exclude<RunTarget['kind'], 'ready'>, {readonly status: number; readonly error: string; readonly body: string}>
+> = {
+  unknown: {status: 410, error: 'run-not-found', body: 'Gone\n'},
+  starting: {status: 503, error: 'server-starting', body: 'Service Unavailable\n'},
+  exited: {status: 502, error: 'server-exited', body: 'Server Exited\n'},
+}
 
 /** Default inactivity timeout: 30 seconds. */
 const PROXY_TIMEOUT_DEFAULT_MS = 30_000
@@ -110,14 +128,59 @@ export function isForwardableTarget(method: string | undefined, target: string |
   return isCanonicalForwardableTarget(method, target, (routeMethod, path) => isGatewayRouteV2(routeMethod, path))
 }
 
+/**
+ * True when the header and the query name no location but `directory`. The server takes `location[directory]` over the
+ * header, and decodes the header; the query is parsed here with the same parser it uses.
+ */
+function namesOnly(req: http.IncomingMessage, directory: string): boolean {
+  const header = req.headers['x-opencode-directory']
+  if (header !== undefined && header !== directory && header !== encodeURIComponent(directory)) return false
+  const query = new URL(req.url ?? '', 'http://localhost').searchParams
+  return [...query.getAll('directory'), ...query.getAll('location[directory]')].every(value => value === directory)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * The session create body to forward, re-serialised from what was checked so the server cannot read it differently, or
+ * null when it names another location.
+ */
+function sessionCreateBody(raw: Buffer, directory: string): Buffer | null {
+  if (raw.length === 0) return raw
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw.toString('utf8'))
+  } catch {
+    return null
+  }
+  if (!isRecord(parsed)) return null
+  const {location} = parsed
+  const ownLocation =
+    location === undefined ||
+    (isRecord(location) && Object.keys(location).join(',') === 'directory' && location.directory === directory)
+  return ownLocation ? Buffer.from(JSON.stringify(parsed)) : null
+}
+
+/** The whole request body, or null when it is larger than `limit`. */
+async function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = []
+  let size = 0
+  // Read to the end even when too large, so the refusal can still be answered on this connection.
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length
+    if (size <= limit) chunks.push(chunk as Buffer)
+  }
+  return size <= limit ? Buffer.concat(chunks) : null
+}
+
 export interface OpencodeProxyV2Options {
   /** Expected bearer token. Compared with `timingSafeEqual`. Never logged. */
   readonly token: string
-  /** Upstream loopback URL, e.g. http://127.0.0.1:54321 */
-  readonly upstreamUrl: string
   readonly logger: Logger
-  /** The credential of the server that is ready now. Read on every request. */
-  readonly credentials: UpstreamCredentials
+  /** Where a run's requests go now. Read on every request. */
+  readonly resolveRun: (runId: string) => RunTarget
   /**
    * Inactivity timeout in milliseconds for non-SSE upstream requests. Defaults to `WORKSPACE_PROXY_TIMEOUT_MS`, or
    * 30000 if unset.
@@ -136,11 +199,10 @@ export interface OpencodeProxyHandle {
 
 /** Create the proxy. */
 export function createOpencodeProxyV2(options: OpencodeProxyV2Options): OpencodeProxyHandle {
-  const {token, upstreamUrl, logger, credentials} = options
+  const {token, logger, resolveRun} = options
   const inactivityTimeoutMs = options.timeoutMs === undefined ? readProxyTimeoutMs() : options.timeoutMs
 
   const expectedBuf = Buffer.from(token)
-  const upstream = new URL(upstreamUrl)
 
   const reply = (
     res: http.ServerResponse,
@@ -156,40 +218,27 @@ export function createOpencodeProxyV2(options: OpencodeProxyV2Options): Opencode
     res.end(body)
   }
 
-  const server = http.createServer((req, res) => {
-    // --- Caller auth: the gateway bearer ---
-    const authHeader = req.headers.authorization
-    let authorized = false
-    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-      const presentedBuf = Buffer.from(authHeader.slice('Bearer '.length))
-      // Guard length before timingSafeEqual (requires same-length buffers).
-      if (presentedBuf.length === expectedBuf.length) {
-        authorized = timingSafeEqual(presentedBuf, expectedBuf)
-      }
-    }
-    if (authorized === false) {
-      // Never log the Authorization header value or the url (the query can carry a directory).
-      logger.warn('opencode-proxy-v2: unauthorized request', {method: req.method})
-      reply(res, 401, UNAUTHORIZED_BODY)
-      return
-    }
+  const refuse = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    status: number,
+    error: string,
+    body: string,
+  ): void => {
+    logger.warn('opencode-proxy-v2: request not forwarded', {method: req.method, reason: error})
+    reply(res, status, body, {
+      [PROXY_ERROR_HEADER]: error,
+      ...(status === 503 ? {'Retry-After': '1'} : {}),
+    })
+  }
 
-    // --- Allowlist: only the gateway's own routes, in canonical origin-form ---
-    // After the bearer check (an unauthenticated caller learns nothing) and before the 503 and the forward, so the
-    // answer is the same whether or not a server is ready. Nothing request-derived is logged but the method.
-    if (!isForwardableTarget(req.method, req.url)) {
-      logger.warn('opencode-proxy-v2: route not allowed', {method: req.method})
-      reply(res, 404, NOT_FOUND_BODY)
-      return
-    }
-
-    // --- Upstream credential: the server that is ready now ---
-    const upstreamAuthorization = credentials.authorization()
-    if (upstreamAuthorization === undefined) {
-      logger.warn('opencode-proxy-v2: no server is ready, request not forwarded', {method: req.method})
-      reply(res, 503, SERVICE_UNAVAILABLE_BODY, {'Retry-After': '1'})
-      return
-    }
+  const forward = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    target: Extract<RunTarget, {kind: 'ready'}>,
+    sessionBody: Buffer | undefined,
+  ): void => {
+    const upstream = new URL(target.url)
 
     // --- Teardown logging ---
     // After auth, so an unauthorised caller can never produce a "forwarded" line. Logged when the response closes,
@@ -207,16 +256,23 @@ export function createOpencodeProxyV2(options: OpencodeProxyV2Options): Opencode
     }
 
     // --- Forward ---
-    // The caller's bearer and Host are replaced; every other header (x-opencode-directory included) is kept.
-    const forwardHeaders = Object.fromEntries(
-      Object.entries(req.headers).filter(([key]) => key !== 'authorization' && key !== 'host'),
-    )
+    // The caller's bearer and Host are replaced and the run id is dropped; every other header (x-opencode-directory
+    // included) is kept. A checked body is sent with its own framing.
+    const dropped = new Set(['authorization', 'host', RUN_ID_HEADER])
+    if (sessionBody !== undefined) {
+      for (const name of ['content-length', 'content-type', 'transfer-encoding', 'expect']) dropped.add(name)
+    }
+    const forwardHeaders = Object.fromEntries(Object.entries(req.headers).filter(([key]) => !dropped.has(key)))
+    const bodyHeaders =
+      sessionBody === undefined
+        ? {}
+        : {'content-type': 'application/json', 'content-length': String(sessionBody.length)}
     const forwardOptions: http.RequestOptions = {
       hostname: upstream.hostname,
       port: upstream.port === '' ? undefined : Number(upstream.port),
       path: req.url,
       method: req.method,
-      headers: {...forwardHeaders, authorization: upstreamAuthorization, host: upstream.host},
+      headers: {...forwardHeaders, ...bodyHeaders, authorization: target.authorization, host: upstream.host},
     }
 
     // --- Inactivity timer: armed on request start, reset per non-SSE data chunk, cancelled for SSE ---
@@ -247,8 +303,8 @@ export function createOpencodeProxyV2(options: OpencodeProxyV2Options): Opencode
     }
 
     const upstreamReq = http.request(forwardOptions, upstreamRes => {
-      // A 401 here means the server rejected the credential the holder supplied: the holder is stale, or this is
-      // not the server that was spawned. Say so, instead of passing a 401 the gateway would read as its own.
+      // A 401 here means the server rejected the credential of the run's server: this is not the server that was
+      // spawned. Say so, instead of passing a 401 the gateway would read as its own.
       if (upstreamRes.statusCode === 401) {
         settled = true
         cancelTimer()
@@ -325,11 +381,80 @@ export function createOpencodeProxyV2(options: OpencodeProxyV2Options): Opencode
       req.method !== 'GET' &&
       req.method !== 'HEAD' &&
       (Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined)
-    if (hasBody === true) {
+    if (sessionBody !== undefined) {
+      upstreamReq.end(sessionBody)
+    } else if (hasBody === true) {
       req.pipe(upstreamReq, {end: true})
     } else {
       upstreamReq.end()
     }
+  }
+
+  /** `sessionBody` is the read body of a session create, null when it was too large, undefined for any other route. */
+  const route = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    runId: string,
+    sessionBody: Buffer | null | undefined,
+  ): void => {
+    const target = resolveRun(runId)
+    if (target.kind !== 'ready') {
+      const {status, error, body} = RUN_REFUSALS[target.kind]
+      refuse(req, res, status, error, body)
+      return
+    }
+    const checkedBody =
+      sessionBody === undefined || sessionBody === null ? sessionBody : sessionCreateBody(sessionBody, target.directory)
+    if (checkedBody === null || !namesOnly(req, target.directory)) {
+      refuse(req, res, 400, 'directory-not-allowed', 'Bad Request\n')
+      return
+    }
+    forward(req, res, target, checkedBody)
+  }
+
+  const server = http.createServer((req, res) => {
+    // --- Caller auth: the gateway bearer ---
+    const authHeader = req.headers.authorization
+    let authorized = false
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      const presentedBuf = Buffer.from(authHeader.slice('Bearer '.length))
+      // Guard length before timingSafeEqual (requires same-length buffers).
+      if (presentedBuf.length === expectedBuf.length) {
+        authorized = timingSafeEqual(presentedBuf, expectedBuf)
+      }
+    }
+    if (authorized === false) {
+      // Never log the Authorization header value or the url (the query can carry a directory).
+      logger.warn('opencode-proxy-v2: unauthorized request', {method: req.method})
+      reply(res, 401, UNAUTHORIZED_BODY)
+      return
+    }
+
+    // --- Allowlist: only the gateway's own routes, in canonical origin-form ---
+    // After the bearer check (an unauthenticated caller learns nothing) and before the run and the forward, so the
+    // answer is the same whether or not a server is ready. Nothing request-derived is logged but the method.
+    if (!isForwardableTarget(req.method, req.url)) {
+      logger.warn('opencode-proxy-v2: route not allowed', {method: req.method})
+      reply(res, 404, NOT_FOUND_BODY)
+      return
+    }
+
+    const runId = req.headers[RUN_ID_HEADER]
+    if (typeof runId !== 'string' || !isValidRunId(runId)) {
+      refuse(req, res, 400, 'run-id-required', 'Bad Request\n')
+      return
+    }
+
+    // A session create names its location in the body, so it is read before anything is forwarded. The run is resolved
+    // after the read, so a run that ended meanwhile gets nothing.
+    if (req.method === 'POST' && (req.url ?? '').split('?', 1)[0] === '/api/session') {
+      readBody(req, MAX_SESSION_BODY_BYTES).then(
+        raw => route(req, res, runId, raw),
+        () => res.destroy(),
+      )
+      return
+    }
+    route(req, res, runId, undefined)
   })
 
   return {

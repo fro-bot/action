@@ -134,6 +134,7 @@ describe('run question wiring', () => {
     expect(attachModule.attachOpencodeV2).toHaveBeenCalledExactlyOnceWith(
       'http://workspace:9200',
       'secret-bearer-token',
+      mockRunOpenCodeCoreV2.mock.calls[0]?.[0].runId,
     )
   })
 

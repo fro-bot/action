@@ -38,6 +38,11 @@ import type {
   RecoverableUpdatePreview,
   RecoveryPreview,
   RetentionUsage,
+  StartOpencodeError,
+  StartOpencodeRefusal,
+  StartOpencodeRequest,
+  StopOpencodeError,
+  StoppedServer,
   UpdateRefusalReason,
   UpdateRequest,
   UpdateResult,
@@ -77,6 +82,11 @@ export interface WorkspaceClientOptions {
   /** Timeout for DELETE /backups/:id calls. Defaults to DEFAULT_DELETE_BACKUP_TIMEOUT_MS (30 seconds). */
   readonly deleteBackupTimeoutMs?: number
 }
+
+/** A failing start can take over 4 minutes. */
+const START_OPENCODE_TIMEOUT_MS = 300_000
+/** A stop answers once the process has exited: about 20 seconds at worst. */
+const STOP_OPENCODE_TIMEOUT_MS = 30_000
 
 export interface WorkspaceClient {
   readonly clone: (request: CloneRequest) => Promise<Result<CloneSuccess, CloneWorkspaceError>>
@@ -169,6 +179,13 @@ export interface WorkspaceClient {
     repo: string,
     id: string,
   ) => Promise<Result<DeleteBackupResult, DeleteBackupWorkspaceError>>
+  /**
+   * Start the OpenCode server of one run via POST /opencode/start; resolves once it is ready. A repeat for the same run
+   * joins it. Giving up does not cancel the start: stop the run.
+   */
+  readonly startOpencode: (request: StartOpencodeRequest) => Promise<Result<void, StartOpencodeError>>
+  /** Stop a run's server via POST /opencode/stop; resolves once its process has exited. Safe to repeat. */
+  readonly stopOpencode: (runId: string) => Promise<Result<StoppedServer, StopOpencodeError>>
 }
 
 const DEFAULT_TIMEOUT_MS = 300_000 // 5 minutes
@@ -223,19 +240,11 @@ const DEFAULT_LIST_BACKUPS_TIMEOUT_MS = 60_000 // 60 seconds
 const DEFAULT_DELETE_BACKUP_TIMEOUT_MS = 30_000 // 30 seconds
 
 /**
- * The workspace's own timeout for the best-effort OpenCode instance dispose it runs inside every
- * successful `/recover` (`DEFAULT_INSTANCE_DISPOSE_TIMEOUT_MS_V2` in apps/workspace-agent
- * `opencode-instance-v2.ts`). Copied, not imported, because the workspace is a separate container; a
- * test reads the workspace source and fails when the two drift.
- */
-export const WORKSPACE_INSTANCE_DISPOSE_CEILING_MS = 5_000
-
-/**
  * Worst-case wall-clock cost of the workspace calls one automatic dirty-checkout recovery makes:
- * preview, recover (including the dispose that runs inside it), the lookup of this run's backup after
+ * preview, recover, the lookup of this run's backup after
  * an ambiguous outcome, and the follow-up `update`, each at its configured ceiling (the options the
- * client was built with, else the defaults above). The caller adds the quiescence check; see
- * `totalRecoveryBudgetMs` in execute/checkout-recovery.ts.
+ * client was built with, else the defaults above). See `totalRecoveryBudgetMs` in
+ * execute/checkout-recovery.ts.
  */
 export function totalRecoveryCeilingMs(
   options: Pick<
@@ -249,13 +258,7 @@ export function totalRecoveryCeilingMs(
     recoverTimeoutMs = DEFAULT_RECOVER_TIMEOUT_MS,
     listBackupsTimeoutMs = DEFAULT_LIST_BACKUPS_TIMEOUT_MS,
   } = options
-  return (
-    previewRecoveryTimeoutMs +
-    recoverTimeoutMs +
-    WORKSPACE_INSTANCE_DISPOSE_CEILING_MS +
-    listBackupsTimeoutMs +
-    updateTimeoutMs
-  )
+  return previewRecoveryTimeoutMs + recoverTimeoutMs + listBackupsTimeoutMs + updateTimeoutMs
 }
 
 // Mirrors WORKSPACE_REPOS_ROOT in apps/workspace-agent/src/clone.ts (separate
@@ -308,6 +311,25 @@ export function canonicalWorkspaceDirectory(owner: string, repo: string): string
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')
 }
+
+/** The status each refusal arrives with, matching the workspace's `statusForStartRunResult`. */
+const START_REFUSALS: Readonly<Record<StartOpencodeRefusal, number>> = {
+  'no-checkout': 404,
+  'run-mismatch': 409,
+  stopped: 409,
+  'server-exited': 502,
+  'not-ready': 503,
+  'shutting-down': 503,
+  'server-start-failed': 500,
+  'prepare-failed': 500,
+  'permission-gate': 500,
+  'credential-missing': 500,
+  'model-config-invalid': 500,
+  'exit-unconfirmed': 500,
+}
+
+const START_REFUSAL_STATUSES: ReadonlySet<number> = new Set([...Object.values(START_REFUSALS), 409])
+const START_REFUSAL_NAMES: ReadonlySet<string> = new Set(Object.keys(START_REFUSALS))
 
 /**
  * Create a workspace-agent HTTP client.
@@ -687,12 +709,73 @@ export function createWorkspaceClient(options: WorkspaceClientOptions): Workspac
     return ok(parsed)
   }
 
-  return {clone, readyz, inspect, update, previewRecovery, recover, listBackups, deleteBackup}
+  async function startOpencode(request: StartOpencodeRequest): Promise<Result<void, StartOpencodeError>> {
+    const fetched = await postJsonWithin({
+      url: `${baseUrl}/opencode/start`,
+      body: JSON.stringify(request),
+      timeoutMs: START_OPENCODE_TIMEOUT_MS,
+      isAcceptedStatus: status => status === 200 || START_REFUSAL_STATUSES.has(status),
+    })
+    if (fetched.success === false) return fetched
+    return parseStartOpencodeResult(fetched.data.parsed, fetched.data.status)
+  }
+
+  async function stopOpencode(runId: string): Promise<Result<StoppedServer, StopOpencodeError>> {
+    const fetched = await postJsonWithin({
+      url: `${baseUrl}/opencode/stop`,
+      body: JSON.stringify({runId}),
+      timeoutMs: STOP_OPENCODE_TIMEOUT_MS,
+      isAcceptedStatus: status => status === 200 || status === 500,
+    })
+    if (fetched.success === false) return fetched
+    const {parsed, status} = fetched.data
+    if (typeof parsed !== 'object' || parsed === null) return err({kind: 'parse-error'})
+    const body = parsed as Record<string, unknown>
+    const server = body.server
+    if (status === 200 && body.ok === true && (server === 'stopped' || server === 'exited' || server === 'none')) {
+      return ok(body.shuttingDown === true ? 'shutting-down' : server)
+    }
+    if (status === 500 && body.ok === false && body.error === 'exit-unconfirmed') {
+      return err(
+        body.shuttingDown === true ? {kind: 'exit-unconfirmed', shuttingDown: true} : {kind: 'exit-unconfirmed'},
+      )
+    }
+    return err({kind: 'parse-error'})
+  }
+
+  return {
+    clone,
+    readyz,
+    inspect,
+    update,
+    previewRecovery,
+    recover,
+    listBackups,
+    deleteBackup,
+    startOpencode,
+    stopOpencode,
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Type guards
 // ---------------------------------------------------------------------------
+
+function isStartRefusal(value: unknown): value is StartOpencodeRefusal {
+  return typeof value === 'string' && START_REFUSAL_NAMES.has(value)
+}
+
+function parseStartOpencodeResult(value: unknown, status: number): Result<void, StartOpencodeError> {
+  if (typeof value !== 'object' || value === null) return err({kind: 'parse-error'})
+  const body = value as Record<string, unknown>
+  if (status === 200) return body.ok === true ? ok(undefined) : err({kind: 'parse-error'})
+  if (body.ok !== false) return err({kind: 'parse-error'})
+  if (status === 409 && body.error === 'repository-busy' && typeof body.runId === 'string') {
+    return err({kind: 'repository-busy', runId: body.runId})
+  }
+  if (!isStartRefusal(body.error) || START_REFUSALS[body.error] !== status) return err({kind: 'parse-error'})
+  return err({kind: 'start-refused', code: body.error})
+}
 
 function isReadyzResponse(value: unknown): value is ReadyzResponse {
   if (typeof value !== 'object' || value === null) return false

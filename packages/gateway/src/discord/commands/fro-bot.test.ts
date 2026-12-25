@@ -88,6 +88,8 @@ function makeDeps(overrides?: Partial<FroBotDeps>): FroBotDeps {
       recover: vi.fn(),
       listBackups: vi.fn(),
       deleteBackup: vi.fn(),
+      startOpencode: vi.fn(),
+      stopOpencode: vi.fn(),
     },
     installUrl: 'https://github.com/apps/fro-bot-agent/installations/new',
     logger: {
@@ -904,8 +906,12 @@ describe('/fro-bot force-release-lock — outcome mapping', () => {
   })
 
   it.each([
-    ['workspace-busy', /still shows running sessions/i, /wait for those sessions.*restart the workspace/i],
-    ['workspace-unknown', /could not be confirmed/i, /restart it and retry once its status endpoint is reachable/i],
+    ['workspace-busy', /run is still active/i, /cancel the run or wait for it to finish/i],
+    [
+      'workspace-unknown',
+      /could not confirm that the old run’s opencode server stopped/i,
+      /restart the workspace container/i,
+    ],
   ] as const)('%s → named blocked reply, lock not released', async (outcome, pattern, guidance) => {
     // #given
     const forceReleaseStaleLock = makeForceReleaseStaleLockMock({

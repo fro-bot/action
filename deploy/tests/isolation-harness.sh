@@ -51,6 +51,10 @@ CLONE_RESTART_HEALTHY_TIMEOUT_S="${ISOLATION_HARNESS_CLONE_RESTART_TIMEOUT_S:-60
 AGENT_UID=10001
 AGENT_GID=10001
 
+# The checkout the harness starts OpenCode servers on (POST /opencode/start).
+RUN_CHECKOUT_OWNER="harness"
+RUN_CHECKOUT_REPO="run"
+
 # Production security posture (deploy/compose.yaml `workspace` service, exact
 # mirror — see deploy/README.md "Workspace uid isolation").
 # shellcheck disable=SC2054 # the commas below are inside the --tmpfs VALUE, not array-element separators
@@ -191,6 +195,49 @@ resolve_svc_pid() {
   esac
 }
 
+# No OpenCode server exists until a run starts one. start_run <run-id> makes the same calls as the workspace smoke
+# steps in ci.yaml: wait for /readyz (a start can be accepted), create an agent-owned checkout under a root-owned owner
+# directory, POST /opencode/start and require {"ok":true}.
+start_run() {
+  local run_id="$1" ready=false started checkout="/workspace/repos/${RUN_CHECKOUT_OWNER}/${RUN_CHECKOUT_REPO}"
+  for _ in $(seq 1 90); do
+    if timeout 10 docker exec "$MAIN_CID" curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:9100/readyz 2>/dev/null; then
+      ready=true
+      break
+    fi
+    sleep 1
+  done
+  if [ "$ready" != "true" ]; then
+    docker logs "$MAIN_CID" >&2 2>&1 || true
+    fail "startup: /readyz did not return 200 within 90s"
+  fi
+  run_exec "$MAIN_CID" "0:0" sh -c "mkdir -p ${checkout} && chown ${AGENT_UID}:${AGENT_GID} ${checkout}"
+  # Its own bound: a start outlasts EXEC_TIMEOUT_S.
+  started="$(timeout 200 docker exec "$MAIN_CID" curl -sS --max-time 180 \
+    -H "Authorization: Bearer ${WORKSPACE_BEARER}" -H 'content-type: application/json' \
+    -d "{\"owner\":\"${RUN_CHECKOUT_OWNER}\",\"repo\":\"${RUN_CHECKOUT_REPO}\",\"runId\":\"${run_id}\"}" \
+    http://127.0.0.1:9100/opencode/start 2>&1 || true)"
+  if [ "$started" != '{"ok":true}' ]; then
+    docker logs "$MAIN_CID" >&2 2>&1 || true
+    fail "startup: POST /opencode/start for run ${run_id} did not start a server — got: ${started}"
+  fi
+}
+
+# resolve_oc_pid sets OC_PID to the started server, found inside the container's own pid namespace (pidof runs via
+# docker exec, so no host/container translation is needed). Fails unless it is a live `opencode serve`.
+OC_PID=""
+resolve_oc_pid() {
+  local cmdline
+  OC_PID="$(run_exec "$MAIN_CID" "" pidof opencode | awk '{print $1}')" || true
+  [ -n "$OC_PID" ] || fail "identity: could not find the opencode process after a successful start (pidof opencode returned nothing — is 'pidof' present in this image's busybox build?)"
+  cmdline="$(run_exec "$MAIN_CID" "" cat "/proc/${OC_PID}/cmdline" | tr '\0' ' ')" \
+    || fail "identity: could not read /proc/${OC_PID}/cmdline"
+  case "$cmdline" in
+    *' serve --stdio '*) ;;
+    *) fail "identity: pid ${OC_PID} is not the run's OpenCode server — cmdline: '${cmdline}'" ;;
+  esac
+}
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 0: start the main long-lived container with production security
 # settings, a real volume at /workspace/repos, and the secret/CA mounts nested
@@ -227,6 +274,7 @@ MAIN_CID="$(docker run -d \
   "${WORKSPACE_SECURITY_ARGS[@]}" \
   -e WORKSPACE_OPENCODE_TOKEN_FILE=/run/workspace-agent/secrets/workspace_opencode_token \
   -e WORKSPACE_OPENCODE_AUTH_FILE=/run/workspace-agent/secrets/workspace_opencode_auth \
+  -e WORKSPACE_OPENCODE_MODEL=anthropic/claude-sonnet-4-6 \
   -e MITMPROXY_CA_PATH=/run/workspace-agent/mitmproxy/mitmproxy-ca-cert.pem \
   -e MITMPROXY_CA_OPTIONAL=true \
   -e NO_PROXY='*' \
@@ -261,13 +309,10 @@ echo "$svc_uid_line" | awk '{print $2}' | grep -qx '0' || fail "identity: worksp
 echo "$svc_gid_line" | awk '{print $2}' | grep -qx '0' || fail "identity: workspace-agent service (pid ${SVC_PID}) real gid is not 0 (${svc_gid_line})"
 pass "workspace agent service (pid ${SVC_PID}) runs as uid/gid 0:0"
 
-# OpenCode's pid, found INSIDE the container's own pid namespace (pidof runs
-# via docker exec, so PIDs are already container-relative — no host/container
-# translation needed).
-set +e
-OC_PID="$(run_exec "$MAIN_CID" "" pidof opencode | awk '{print $1}')"
-set -e
-[ -n "$OC_PID" ] || fail "identity: could not find the opencode process (pidof opencode returned nothing — is 'pidof' present in this image's busybox build?)"
+MAIN_RUN_ID="isolation-harness-run-1"
+start_run "$MAIN_RUN_ID"
+pass "POST /opencode/start starts a run's OpenCode server on an agent-owned checkout"
+resolve_oc_pid
 
 if ! oc_status="$(run_exec "$MAIN_CID" "" cat "/proc/${OC_PID}/status")"; then
   fail "identity: could not read /proc/${OC_PID}/status (OpenCode) as root — unexpected: this file is not ptrace-gated, only environ/mem are"
@@ -647,44 +692,30 @@ root_dir_written="$(run_exec "$MAIN_CID" "0:0" sh -c 'find /root -mindepth 1 2>/
 [ -z "$root_dir_written" ] || fail "service behavior: something was written under /root: ${root_dir_written} (the service HOME is /var/lib/workspace-agent/home, never /root)"
 pass "OpenCode's files under /home/opencode are all owned by uid 10001; nothing under /root"
 
-# The 9200 bearer proxy reaches OpenCode, and the bearer token is not exposed
-# via OpenCode's own /proc/<pid>/environ (read as root) or any file OpenCode
-# can read.
-proxy_probe="$(run_exec "$MAIN_CID" "0:0" sh -c "curl -sS -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ${WORKSPACE_BEARER}' http://127.0.0.1:9200/ 2>&1 || true")"
-case "$proxy_probe" in
-  2* | 3* | 4[0-9][0-9]) : ;; # any HTTP response (even 404/405 from the upstream) proves the proxy reached OpenCode and forwarded
-  *) fail "service behavior: :9200 bearer proxy did not produce an HTTP response (got '${proxy_probe}') — proxy or upstream may be down" ;;
-esac
-# NOTE: reading a DIFFERENT uid's /proc/<pid>/environ is gated by the kernel's
-# ptrace_may_access() check, which (unlike ordinary file permissions) is NOT
-# satisfied by CAP_DAC_OVERRIDE — it requires either matching uid/gid or
-# CAP_SYS_PTRACE. The production capability set (and this harness's
-# WORKSPACE_SECURITY_ARGS, deliberately mirroring it) does NOT grant
-# CAP_SYS_PTRACE, so root here may not even be able to OPEN OpenCode's (uid
-# 10001) environ at all. Both outcomes support the same security claim: if
-# the read fails outright, the token is a fortiori not exposed via this
-# channel (an even stronger result than "present but not visible"); if it
-# succeeds, its content must not contain the token.
-# Same NUL-safety technique as the earlier environ captures: redirect the
-# raw (possibly NUL-laden) bytes to a file inside the container first so
-# cat's own exit status survives a failed read, then only the already-clean
-# (NUL-stripped) text reaches this script's command substitution.
+# The 9200 bearer proxy reaches the run's OpenCode server. The route is on the allowlist and the request names the run,
+# so only that server can answer 200: every refusal by the proxy itself is a 4xx or 5xx.
+proxy_probe="$(run_exec "$MAIN_CID" "0:0" sh -c "curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -H 'Authorization: Bearer ${WORKSPACE_BEARER}' -H 'x-fro-bot-run-id: ${MAIN_RUN_ID}' http://127.0.0.1:9200/api/session/active" 2>&1 || true)"
+[ "$proxy_probe" = "200" ] || fail "service behavior: GET /api/session/active through the :9200 bearer proxy returned '${proxy_probe}', expected 200"
+pass ":9200 bearer proxy reaches the run's OpenCode server"
+
+# The bearer token is not exposed via the server's own environment. Read as the agent uid, which is what code running
+# in the workspace can do (root cannot open it: the capability set omits CAP_SYS_PTRACE). OPENCODE_DB shows that this
+# is the environment of a server the service started. Raw NUL bytes are turned into newlines inside the container, as in
+# the earlier environ captures.
 set +e
-oc_environ_raw="$(run_exec "$MAIN_CID" "0:0" \
+oc_environ="$(run_exec "$MAIN_CID" "$AGENT_USER" \
   sh -c "cat /proc/${OC_PID}/environ >/tmp/isolation-harness-oc-environ-capture 2>&1; st=\$?; tr '\\0' '\\n' </tmp/isolation-harness-oc-environ-capture; rm -f /tmp/isolation-harness-oc-environ-capture; exit \$st")"
 oc_environ_status=$?
 set -e
-if [ "$oc_environ_status" -eq 0 ]; then
-  oc_environ="$(printf '%s' "$oc_environ_raw" | tr '\0' '\n')"
-  grep -qi 'bearer-token\|isolation-harness-dummy-bearer-token' <<<"$oc_environ" && \
-    fail "service behavior: the bearer token appears in OpenCode's own /proc/${OC_PID}/environ"
-  grep -qi 'WORKSPACE_OPENCODE_TOKEN' <<<"$oc_environ" && \
-    fail "service behavior: WORKSPACE_OPENCODE_TOKEN* is present in OpenCode's own environ (should be allowlisted out — see buildOpencodeEnv)"
-  pass ":9200 bearer proxy reaches OpenCode; the bearer token is absent from OpenCode's own /proc/<pid>/environ (root COULD read it — CAP_SYS_PTRACE must be present after all, or the kernel's dumpable/same-userns rules allowed it — and it was clean)"
-else
-  log "root could not open /proc/${OC_PID}/environ at all (status=${oc_environ_status}: ${oc_environ_raw}) — expected, since the production capability set omits CAP_SYS_PTRACE and ptrace_may_access() requires it for cross-uid access. This is a STRONGER result than the token merely being absent from readable content."
-  pass ":9200 bearer proxy reaches OpenCode; OpenCode's own /proc/<pid>/environ is not even readable cross-uid by root (missing CAP_SYS_PTRACE), so the bearer token cannot be exposed via that channel"
+[ "$oc_environ_status" -eq 0 ] || fail "service behavior: could not read /proc/${OC_PID}/environ as the agent uid (status=${oc_environ_status}: ${oc_environ}) — the check needs the server's environment"
+grep -q '^OPENCODE_DB=' <<<"$oc_environ" || fail "service behavior: /proc/${OC_PID}/environ has no OPENCODE_DB — this is not the environment the service gives a server"
+if grep -qF "$WORKSPACE_BEARER" <<<"$oc_environ"; then
+  fail "service behavior: the bearer token appears in OpenCode's own /proc/${OC_PID}/environ"
 fi
+if grep -q 'WORKSPACE_OPENCODE_TOKEN' <<<"$oc_environ"; then
+  fail "service behavior: WORKSPACE_OPENCODE_TOKEN* is present in OpenCode's own environ (should be allowlisted out — see buildOpencodeEnv)"
+fi
+pass "the bearer token is absent from the server's own /proc/<pid>/environ"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 4b: /clone hands new checkouts to the agent uid (real /clone, real repo)
@@ -1247,28 +1278,18 @@ must_succeed "signal handling negative control: the service (pid ${SVC_PID}) is 
 wait_for_healthz "$MAIN_CID" 10 || fail "signal handling negative control: the container is no longer healthy after the denied 10001->root kill attempt (the service should be completely unaffected)"
 pass "signal handling negative control: uid 10001 cannot signal the root service (pid ${SVC_PID}); it and the container's healthz remain unaffected"
 
-# OpenCode's own process group, read-only — never killed through this path.
-# Whether OpenCode is actually serving at this point in the harness: yes for
-# this specific check (it only needs `opencode serve` to be listening, which
-# happens on boot independent of provider credentials — the credential-only
-# gap this harness cannot exercise is a live AGENTIC TURN through the
-# mention loop, e.g. the :9200 proxy-reaches-OpenCode check in phase 4 and
-# this group-membership check, not "is the process up at all").
-set +e
-oc_pid_now="$(run_exec "$MAIN_CID" "0:0" pidof opencode 2>/dev/null | awk '{print $1}')"
-set -e
-if [ -z "$oc_pid_now" ]; then
-  log "  OpenCode is not running at this point in the harness (pidof opencode found nothing) — skipping the OpenCode-group-membership check; not a failure of this phase's own properties"
-else
-  oc_group_scan="$(run_exec "$MAIN_CID" "0:0" /tmp/group-scan.sh "$oc_pid_now")"
-  log "  OpenCode (pid ${oc_pid_now}) process-group scan:"
-  printf '%s\n' "$oc_group_scan" | while IFS= read -r scan_line; do log "    ${scan_line}"; done
-  oc_group_non_agent="$(printf '%s\n' "$oc_group_scan" | grep '^MEMBER' | grep -v 'uid=10001' || true)"
-  [ -z "$oc_group_non_agent" ] || fail "signal handling: OpenCode's process group contains non-10001 member(s): ${oc_group_non_agent}"
-  oc_member_count="$(printf '%s\n' "$oc_group_scan" | grep -c '^MEMBER')"
-  [ "$oc_member_count" -ge 1 ] || fail "signal handling: OpenCode's process-group scan found zero members, including OpenCode itself — scan logic is broken"
-  pass "OpenCode's own process group (pid ${oc_pid_now}) has ${oc_member_count} member(s), all uid 10001 — confirms detached:true made it a group leader of an all-agent-uid group (read-only check, never killed)"
-fi
+# OpenCode's own process group, read-only — never killed through this path. The restart in phase 4b ended the first
+# run's server, so start another. It is still running at the `docker stop` below.
+start_run isolation-harness-run-2
+resolve_oc_pid
+oc_group_scan="$(run_exec "$MAIN_CID" "0:0" /tmp/group-scan.sh "$OC_PID")"
+log "  OpenCode (pid ${OC_PID}) process-group scan:"
+printf '%s\n' "$oc_group_scan" | while IFS= read -r scan_line; do log "    ${scan_line}"; done
+oc_group_non_agent="$(printf '%s\n' "$oc_group_scan" | grep '^MEMBER' | grep -v 'uid=10001' || true)"
+[ -z "$oc_group_non_agent" ] || fail "signal handling: OpenCode's process group contains non-10001 member(s): ${oc_group_non_agent}"
+oc_member_count="$(printf '%s\n' "$oc_group_scan" | grep -c '^MEMBER')"
+[ "$oc_member_count" -ge 1 ] || fail "signal handling: OpenCode's process-group scan found zero members, including OpenCode itself — scan logic is broken"
+pass "OpenCode's own process group (pid ${OC_PID}) has ${oc_member_count} member(s), all uid 10001 — confirms detached:true made it a group leader of an all-agent-uid group (read-only check, never killed)"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # docker stop: kept for its own real purpose — a clean shutdown within the

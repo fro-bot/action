@@ -7,6 +7,7 @@ import {
   buildMockRunState,
   makeDeps,
   makeInMemoryRequest,
+  makeStopOpencodeFn,
   mockRunOpenCodeCoreV2,
   mockRuntime,
   setupHappyPath,
@@ -266,7 +267,7 @@ describe('terminal RunState writes retry', () => {
     // #given the barrier could not confirm owned work stopped, and every FAILED write loses
     setupHappyPath()
     failTerminal('FAILED', Number.POSITIVE_INFINITY)
-    mockRunOpenCodeCoreV2.mockRejectedValue(new runCoreModule.RunCoreError('session-error', 'quota exceeded', true))
+    mockRunOpenCodeCoreV2.mockRejectedValue(new runCoreModule.RunCoreError('session-error', 'quota exceeded'))
     const pushDispatcher = {
       dispatchApprovalPending: vi.fn().mockResolvedValue(undefined),
       dispatchRunFailed: vi.fn().mockResolvedValue(undefined),
@@ -277,6 +278,7 @@ describe('terminal RunState writes retry', () => {
       coordinationConfig: configStoring('EXECUTING'),
       logger,
       operatorPushDispatcher: pushDispatcher,
+      stopOpencode: makeStopOpencodeFn('unconfirmed'),
     })
 
     // #when

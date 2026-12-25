@@ -88,6 +88,8 @@ function makeDeps(
       recover: vi.fn(),
       listBackups: vi.fn(),
       deleteBackup: vi.fn(),
+      startOpencode: vi.fn(),
+      stopOpencode: vi.fn(),
     },
     installUrl: INSTALL_URL,
     logger: {info: vi.fn(), warn: vi.fn(), error: vi.fn()},

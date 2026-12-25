@@ -306,6 +306,8 @@ function makeBrowserGuardStubDeps(): OperatorServerDeps {
       statusMode: 'live-status' as const,
       ensureClone: vi.fn(async () => ({success: true as const, data: '/workspace'})),
       readyz: vi.fn(async () => ({success: true as const, data: {ready: true as const, opencode: 'ready' as const}})),
+      startOpencode: vi.fn().mockResolvedValue({success: true, data: undefined}),
+      stopOpencode: vi.fn().mockResolvedValue({success: true, data: 'stopped'}),
       update: vi.fn(async () => ({
         success: true as const,
         data: {
@@ -319,7 +321,7 @@ function makeBrowserGuardStubDeps(): OperatorServerDeps {
       previewRecovery: vi.fn(),
       recover: vi.fn(),
       listBackups: vi.fn(),
-      recoveryBudgetMs: 574_000,
+      recoveryBudgetMs: 569_000,
     },
     dispatchWorkflow: vi.fn(async (owner: string, repo: string) => ({outcome: 'accepted' as const, owner, repo})),
     // Provide cancelRunDeps so the cancel route is registered in the pinned inventory.

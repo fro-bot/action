@@ -6,6 +6,14 @@ import process from 'node:process'
 
 export const DEFAULT_DRAIN_MS = 25_000
 
+/**
+ * How long a shutdown lets runs finish before they are aborted to stop their OpenCode servers. The rest of
+ * `DEFAULT_DRAIN_MS` is left for the stop, the final run record and the reply; `deploy/compose.yaml` gives the
+ * container 30 s, past that drain. A stop normally answers in under a second. The worst case, a hung server, is about
+ * 22 s and does not fit: the process exits first, and startup recovery or the sweep repairs the record.
+ */
+export const SHUTDOWN_STOP_RUNS_AFTER_MS = 5_000
+
 // Todo 008: module-level guard so two installShutdownHandlers calls share state.
 // The first handler to see a signal owns the destroy chain; subsequent calls are no-ops.
 let shuttingDown = false

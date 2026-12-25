@@ -68,6 +68,9 @@ services:
       # live-status (default): posts a single live status message + typing indicator while the agent works.
       # typing-only: shows only the typing indicator (quieter; no status message).
       # GATEWAY_STATUS_MODE: live-status
+      # Optional — how many tasks may run at once (default 2). Each has its own OpenCode server in the
+      # workspace container: read "Memory" in deploy/README.md before raising it.
+      # GATEWAY_MAX_CONCURRENT_RUNS: 2
       HTTPS_PROXY: http://mitmproxy:8080
       HTTP_PROXY: http://mitmproxy:8080
       NO_PROXY: workspace,localhost,127.0.0.1
@@ -219,6 +222,9 @@ services:
       - gateway-net
       - sandbox-net
     restart: unless-stopped
+    # The gateway drains for up to 25 s on SIGTERM (runs stop their servers and report);
+    # Docker's default would kill it at 10 s.
+    stop_grace_period: 30s
     # Container hardening (#1053). The gateway binds the operator listener on an
     # unprivileged port (4000) and its healthcheck uses `nc -z` (TCP connect, not
     # a raw socket), so it needs no added capabilities — drop the full set. Root
@@ -339,19 +345,23 @@ services:
     # Port model:
     #   9100 — Hono API (/healthz, /clone) — sandbox-net only, no host mapping
     #   9200 — OpenCode bearer-token proxy — sandbox-net only, no host mapping
-    #   54321 — raw OpenCode SDK server — loopback (127.0.0.1) ONLY, not published
+    #   per-run raw OpenCode servers — loopback (127.0.0.1) ONLY, a free port each, not published
     # No `ports:` entries: all access is container-to-container on sandbox-net.
     networks:
       - sandbox-net
     restart: unless-stopped
+    # The service drains for up to 25 s on SIGTERM (stopping its OpenCode servers);
+    # Docker's default would kill it at 10 s.
+    stop_grace_period: 30s
     logging:
       driver: json-file
       options:
         max-size: 10m
         max-file: '3'
     healthcheck:
-      # /healthz returns 200 once the Hono clone API is up, independently of
-      # OpenCode readiness (it reports opencode: ready|starting|down in the body).
+      # /healthz returns 200 once the Hono clone API is up. No OpenCode server runs
+      # until a run starts one; the body reports whether a start can be accepted
+      # (opencode: ready|starting|down|degraded).
       # localhost is in NO_PROXY so this probe does not traverse mitmproxy.
       test: [CMD-SHELL, 'curl -fsS http://127.0.0.1:9100/healthz || exit 1']
       interval: 10s

@@ -9,8 +9,7 @@ import {
 } from './test-helpers.js'
 
 // ---------------------------------------------------------------------------
-// #1889 — the run id must reach the execution core, whose termination barrier stamps it on every
-// settle-owned-sessions log line. Without it, an abort/quarantine log cannot be joined to a run.
+// The run id must reach the execution core, which keys the run's wait reason on it.
 // ---------------------------------------------------------------------------
 
 describe('run id hand-off to the execution core', () => {

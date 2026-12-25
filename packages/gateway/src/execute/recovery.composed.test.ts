@@ -20,7 +20,7 @@ const RUN_ID = 'run-composed-1'
 
 const CLEAR = {
   kind: 'clear' as const,
-  source: 'opencode-session-status' as const,
+  source: 'workspace-server-stop' as const,
   directory: '/workspace/repos/acme/widget',
   checkedAt: '2026-01-01T00:00:00.000Z',
 }

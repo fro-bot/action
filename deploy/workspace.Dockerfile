@@ -8,7 +8,7 @@
 # Port model (enforced by main.ts + compose, not published here):
 #   - 9100 (Hono API: /healthz, /clone) — sandbox-net reachable
 #   - 9200 (OpenCode bearer-token proxy) — sandbox-net reachable (gateway attaches here)
-#   - 54321 (raw OpenCode server) — loopback (127.0.0.1) ONLY, never exposed
+#   - one raw OpenCode server per run, on a free loopback (127.0.0.1) port, never exposed
 #
 # OPENCODE_VERSION is an optional build argument that defaults to the V2 version in
 # packages/runtime/src/shared/opencode-v2-pin.json. A Docker ARG default cannot be

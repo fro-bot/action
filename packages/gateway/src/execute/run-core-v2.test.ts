@@ -5,7 +5,6 @@
  * v2.2.0 frames (see `run-core-v2.fixture.ts`). Root stop, drain and approvals have their own files.
  */
 
-import {ok} from '@fro-bot/runtime'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
 import {EVENT_STREAM_CONNECT_TIMEOUT_MS} from './run-core-shared.js'
@@ -632,51 +631,17 @@ describe('runOpenCodeCoreV2: failures the server reports', () => {
     expect(failure(own).kind).toBe('timeout')
   })
 
-  it('fails closed on a session move of an owned session and interrupts it where it now lives', async () => {
-    // #given — the outside-checkout rules re-base on the destination after a move (probe P12). The session is stored
-    // under its destination from then on, so the directory no longer places it.
+  it('fails closed on a session move of an owned session', async () => {
+    // #given — the outside-checkout rules re-base on the destination after a move (probe P12)
     const run = startRun()
     await vi.advanceTimersByTimeAsync(10)
 
     // #when
     run.emit(frames.moved(ROOT))
-    await vi.advanceTimersByTimeAsync(20_000)
-
-    // #then — never confirmed (the destination's shells cannot be seen from here), and still interrupted
-    const error = failure(run)
-    expect(error.kind).toBe('session-error')
-    expect(error.quarantined).toBe(true)
-    expect(run.interrupt).toHaveBeenCalledWith(expect.objectContaining({sessionId: ROOT}))
-  })
-
-  it('keeps interrupting a moved session through the quarantine hold while it stays active', async () => {
-    // #given — the moved root keeps running at its destination and ignores the interrupt
-    let rootBusy = true
-    const run = startRun({
-      activeReply: async (): Promise<Record<string, {readonly type: string}>> =>
-        rootBusy ? {[ROOT]: {type: 'running'}} : {},
-      interrupt: async () => ok({interrupted: true}),
-    })
     await vi.advanceTimersByTimeAsync(10)
-    run.emit(frames.moved(ROOT))
-    await vi.advanceTimersByTimeAsync(20_000)
-    expect(failure(run).quarantined).toBe(true)
-    const atQuarantine = run.interrupt.mock.calls.length
 
-    // #when — the hold goes on
-    await vi.advanceTimersByTimeAsync(5_000)
-
-    // #then — the watch still reaches it, wherever the directory would place it
-    expect(run.interrupt.mock.calls.length).toBeGreaterThan(atQuarantine)
-
-    // #when — it stops
-    rootBusy = false
-    await vi.advanceTimersByTimeAsync(2_000)
-    const atStop = run.interrupt.mock.calls.length
-    await vi.advanceTimersByTimeAsync(5_000)
-
-    // #then — nothing more is sent once it is off the active list
-    expect(run.interrupt.mock.calls.length).toBe(atStop)
+    // #then
+    expect(failure(run).kind).toBe('session-error')
   })
 
   it('ignores a session move of a session it does not own', async () => {
@@ -720,7 +685,7 @@ describe('runOpenCodeCoreV2: failures the server reports', () => {
 })
 
 describe('runOpenCodeCoreV2: the stream itself', () => {
-  it('fails through the barrier when the stream is lost mid-run', async () => {
+  it('fails as stream-ended when the stream is lost mid-run', async () => {
     // #given
     const run = startRun()
     await vi.advanceTimersByTimeAsync(10)
@@ -729,10 +694,8 @@ describe('runOpenCodeCoreV2: the stream itself', () => {
     run.failStream(new Error('socket hang up'))
     await vi.advanceTimersByTimeAsync(20_000)
 
-    // #then — the prompt keeps running server-side, so the root was interrupted and confirmed
-    const error = failure(run)
-    expect(error.kind).toBe('stream-ended')
-    expect(run.interrupt).toHaveBeenCalledWith(expect.objectContaining({sessionId: ROOT}))
+    // #then
+    expect(failure(run).kind).toBe('stream-ended')
   })
 
   it('fails as stream-ended when the stream closes before the root finishes', async () => {
@@ -746,7 +709,6 @@ describe('runOpenCodeCoreV2: the stream itself', () => {
 
     // #then
     expect(failure(run).kind).toBe('stream-ended')
-    expect(run.interrupt).toHaveBeenCalled()
   })
 
   it('fails when a second server.connected shows the stream was replaced', async () => {
@@ -762,7 +724,7 @@ describe('runOpenCodeCoreV2: the stream itself', () => {
     expect(failure(run).kind).toBe('stream-ended')
   })
 
-  it('fails as stream-ended through the barrier when nothing arrives for the silence window', async () => {
+  it('fails as stream-ended when nothing arrives for the silence window', async () => {
     // #given
     const run = startRun({streamSilenceTimeoutMs: 30_000})
     await vi.advanceTimersByTimeAsync(10)
@@ -773,7 +735,6 @@ describe('runOpenCodeCoreV2: the stream itself', () => {
 
     // #then
     expect(failure(run).kind).toBe('stream-ended')
-    expect(run.interrupt).toHaveBeenCalled()
   })
 
   it('treats a heartbeat as a sign of life, so a quiet but live stream is not cut', async () => {
