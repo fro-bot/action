@@ -24,8 +24,10 @@ import {
   type runtimeModule,
 } from './test-helpers.js'
 import {OPERATOR_LAUNCH_PROMPT_MAX_LENGTH} from '../operator-contract/launch-prompt.js'
+import {createConcurrencyRegistry} from './concurrency.js'
 import * as promptModule from './prompt.js'
-import {getInFlightRuns} from './run.js'
+import {createChannelQueue} from './queue.js'
+import {getInFlightRuns, type RunTask} from './run.js'
 /* eslint-enable perfectionist/sort-imports */
 
 /**
@@ -2129,5 +2131,167 @@ describe('launchWork — operator prompt persistence (contract 1.12.0)', () => {
       expect.stringContaining('admission block threw'),
     )
     expect(loggedText(logger)).not.toContain(SENTINEL)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// A mention queued while the run ahead of it ends. Admission sees the channel busy and then writes the run record; a
+// run that ends in that gap finds an empty queue and releases the slot.
+// ---------------------------------------------------------------------------
+
+/** Real slot and queue, with turns and one admission's record write held until the test says so. */
+function heldAdmission(options: {readonly cap?: number; readonly isShuttingDown?: () => boolean} = {}) {
+  const turns: (() => void)[] = []
+  mockRunOpenCodeCoreV2.mockImplementation(
+    async () =>
+      new Promise<void>(resolve => {
+        turns.push(resolve)
+      }),
+  )
+  const concurrency = createConcurrencyRegistry(options.cap ?? 2)
+  const queue = createChannelQueue<RunTask>()
+  const deps = makeDeps({concurrency, queue, isShuttingDown: options.isShuttingDown})
+  /** Hold the next `createRun` call. */
+  const holdNextRecord = () => {
+    const written = Promise.withResolvers<boolean>()
+    mockRuntime.createRun.mockImplementationOnce(async () =>
+      (await written.promise)
+        ? {success: true as const, data: {etag: 'run-etag-held'}}
+        : {success: false as const, error: new Error('store down')},
+    )
+    return {finish: () => written.resolve(true), fail: () => written.resolve(false)}
+  }
+  const sends = (request: ReturnType<typeof makeInMemoryRequest>): string =>
+    request._replySink._sends.map(send => send.content).join('\n')
+  return {deps, turns, concurrency, queue, holdNextRecord, sends}
+}
+
+/** A first run under way, and a second mention in its channel stopped at its record write. */
+async function firstRunningSecondAdmitting(harness: ReturnType<typeof heldAdmission>) {
+  const {launchWork} = await import('./run.js')
+  const first = await launchWork(makeInMemoryRequest(), harness.deps)
+  await vi.waitFor(() => expect(harness.turns).toHaveLength(1))
+  const record = harness.holdNextRecord()
+  const request = makeInMemoryRequest()
+  const second = launchWork(request, harness.deps)
+  await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalledTimes(2))
+  const endFirst = async (): Promise<void> => {
+    harness.turns[0]?.()
+    await (first.accepted === true ? first.runPromise : undefined)
+  }
+  return {request, second, record, endFirst, launchWork}
+}
+
+describe('a mention queued as the run ahead of it ends', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setupHappyPath()
+  })
+
+  it('is started once, with no third mention needed', async () => {
+    // #given the first run ends while the second is being admitted
+    const harness = heldAdmission()
+    const {request, second, record, endFirst} = await firstRunningSecondAdmitting(harness)
+    await endFirst()
+
+    // #when
+    record.finish()
+    const admission = await second
+
+    // #then it runs, and is not told it is queued
+    expect(admission).toMatchObject({accepted: true})
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(2))
+    expect(harness.sends(request)).not.toMatch(/Queued/i)
+    harness.turns[1]?.()
+    await (admission.accepted === true ? admission.runPromise : undefined)
+    expect(harness.turns).toHaveLength(2)
+    expect(harness.queue.pendingCount(request.channelId)).toBe(0)
+    expect(harness.concurrency.activeCount()).toBe(0)
+  })
+
+  it('is started when it was queued behind a queued mention that has since run', async () => {
+    // #given one running, one queued, and a third stopped at its record write because work was pending
+    const harness = heldAdmission()
+    const {launchWork} = await import('./run.js')
+    const first = await launchWork(makeInMemoryRequest(), harness.deps)
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(1))
+    await launchWork(makeInMemoryRequest(), harness.deps)
+    const record = harness.holdNextRecord()
+    const third = launchWork(makeInMemoryRequest(), harness.deps)
+    await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalledTimes(3))
+
+    // #when both runs ahead end before it is queued
+    harness.turns[0]?.()
+    await (first.accepted === true ? first.runPromise : undefined)
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(2))
+    harness.turns[1]?.()
+    await vi.waitFor(() => expect(harness.concurrency.activeCount()).toBe(0))
+    record.finish()
+    await third
+
+    // #then
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(3))
+    harness.turns[2]?.()
+    await vi.waitFor(() => expect(harness.concurrency.activeCount()).toBe(0))
+  })
+
+  it('is refused as at capacity when another channel has taken the slot', async () => {
+    // #given the first run ends in the gap and another channel takes the only slot
+    const harness = heldAdmission({cap: 1})
+    const {request, second, record, endFirst, launchWork} = await firstRunningSecondAdmitting(harness)
+    await endFirst()
+    await launchWork(makeInMemoryRequest({channelId: 'another-channel'}), harness.deps)
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(2))
+
+    // #when
+    record.finish()
+    const admission = await second
+
+    // #then nothing is left waiting on a queue no one drains
+    expect(admission).toEqual({accepted: false, reason: 'cap'})
+    expect(harness.sends(request)).toMatch(/at capacity/)
+    expect(harness.queue.pendingCount(request.channelId)).toBe(0)
+    expect(mockRuntime.transitionRun.mock.calls.some(call => call[4] === 'FAILED')).toBe(true)
+
+    // #and it never runs
+    harness.turns[1]?.()
+    await vi.waitFor(() => expect(harness.concurrency.activeCount()).toBe(0))
+    expect(harness.turns).toHaveLength(2)
+  })
+
+  it('starts nothing once shutdown has begun', async () => {
+    // #given
+    let shuttingDown = false
+    const harness = heldAdmission({isShuttingDown: () => shuttingDown})
+    const {second, record, endFirst} = await firstRunningSecondAdmitting(harness)
+    await endFirst()
+    shuttingDown = true
+
+    // #when
+    record.finish()
+    await second
+    await new Promise(resolve => setTimeout(resolve, 10))
+
+    // #then
+    expect(harness.turns).toHaveLength(1)
+    expect(harness.concurrency.activeCount()).toBe(0)
+  })
+
+  it('is started when the run ahead of it never gets admitted', async () => {
+    // #given the first mention holds the slot at its record write, and a second is queued behind it
+    const harness = heldAdmission()
+    const {launchWork} = await import('./run.js')
+    const record = harness.holdNextRecord()
+    const first = launchWork(makeInMemoryRequest(), harness.deps)
+    await launchWork(makeInMemoryRequest(), harness.deps)
+
+    // #when the first record cannot be written, which releases the slot
+    record.fail()
+    await expect(first).rejects.toThrow('createRun failed')
+
+    // #then
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(1))
+    harness.turns[0]?.()
+    await vi.waitFor(() => expect(harness.concurrency.activeCount()).toBe(0))
   })
 })

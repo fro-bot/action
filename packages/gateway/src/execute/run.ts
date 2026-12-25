@@ -2563,6 +2563,33 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
   }
 }
 
+const AT_CAPACITY_REPLY = 'fro-bot is at capacity right now — please try again shortly.'
+
+/**
+ * Start the oldest queued task of a channel that has no run. A run that ends hands over to its queue itself; this covers
+ * what it cannot see: admission writes the run record between finding the channel busy and queueing the task, and the
+ * run ahead can end, or fail to be admitted, in that gap.
+ *
+ * `cap`: the channel has no run and no slot is free, so nothing will ever drain its queue.
+ */
+function startQueuedIfIdle(
+  deps: RunMentionDeps,
+  channelId: string,
+):
+  | {readonly kind: 'started'; readonly runId: string; readonly runPromise: Promise<void>}
+  | {readonly kind: 'none' | 'cap'} {
+  const {concurrency, queue} = deps
+  if (deps.isShuttingDown?.() === true || queue.pendingCount(channelId) === 0) return {kind: 'none'}
+  const slot = concurrency.tryAcquire(channelId)
+  if (slot !== 'ok') return {kind: slot === 'cap' ? 'cap' : 'none'}
+  const next = queue.takeNext(channelId)
+  if (next === undefined) {
+    concurrency.release(channelId)
+    return {kind: 'none'}
+  }
+  return {kind: 'started', runId: next.runId, runPromise: startRunOnHeldSlot(next, 'run: queued startRun failed')}
+}
+
 // ---------------------------------------------------------------------------
 // launchWork — the public, queue-and-cap-preserving front door
 // ---------------------------------------------------------------------------
@@ -2581,7 +2608,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
  * Decides whether to run immediately or enqueue, in this order:
  * 1. Empty-prompt guard — returns `{accepted:false,'empty-prompt'}` before any admission.
  * 2. Decide disposition FIRST (without admitting):
- *    - `'cap'` (no slot AND queue full) → capacity reply, return `{accepted:false,'cap'}`, NO createRun.
+ *    - `'cap'` (no slot AND queue full) → capacity reply, return `{accepted:false,'cap'}`, NO createRun. The one
+ *      exception is a queued task whose run ahead ended during admission with no slot left (`startQueuedIfIdle`).
  * 3. For accepted dispositions (queued or immediate), run the fail-closed admission block:
  *    `createRun(PENDING)` → `runIndex.register` → `notifyObserver(PENDING)`.
  *    If anything after `createRun` throws, terminalize to FAILED before propagating.
@@ -2590,7 +2618,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
  *    - Immediate → start it in the in-flight set (`startRunOnHeldSlot`); return `{accepted:true, runId}`.
  *
  * Hard invariants:
- * - `'cap'` is TERMINAL — no queue, no retry, no createRun.
+ * - `'cap'` is TERMINAL — no queue and no retry, and a `'cap'` decided before admission makes no `createRun`.
  * - Internal identifiers (lock etags, holder IDs, workspace URLs, run IDs,
  *   raw errors) are logged but NEVER posted to the transport.
  * - Bearer token (`attachToken`) is never logged.
@@ -2636,7 +2664,7 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
 
   // ── FIFO gate: if pending work exists, enqueue without consulting tryAcquire ──
   // A new request must never leapfrog older queued work, even if a slot is free.
-  // Only the handoff path (executeWorkOnHeldSlot's outer finally) may start the next task.
+  // Only the handoff paths, and `startQueuedIfIdle` when a channel has no run, may start the next task.
   const hasPending = queue.pendingCount(channelId) > 0
 
   // ── Concurrency cap + per-channel in-flight guard ──────────────────────────
@@ -2645,7 +2673,7 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
 
   if (slotResult === 'cap') {
     // Hard capacity reject — non-admitted, no createRun.
-    await request.replySink.send('source', {content: 'fro-bot is at capacity right now — please try again shortly.'})
+    await request.replySink.send('source', {content: AT_CAPACITY_REPLY})
     return {accepted: false, reason: 'cap'}
   }
 
@@ -2686,6 +2714,7 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
     // Capacity was acquired (slotResult === 'ok') — release it since we're not proceeding.
     if (slotResult === 'ok') {
       concurrency.release(channelId)
+      startQueuedIfIdle(deps, channelId)
     }
     // createRun failed — no run-state to terminalize; just reject admission.
     // The adapter message can quote the record being written (it carries the operator's prompt), so the thrown
@@ -2716,6 +2745,7 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
     // Release the slot if we acquired it.
     if (slotResult === 'ok') {
       concurrency.release(channelId)
+      startQueuedIfIdle(deps, channelId)
     }
     throw admissionError
   }
@@ -2747,6 +2777,19 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
       content: 'The queue is full for this channel — please wait for pending tasks to complete.',
     })
     return {accepted: false, reason: 'queue-full'}
+  }
+
+  // The run this was queued behind may be gone. Checked before any await, so nothing changes in between.
+  const drained = startQueuedIfIdle(deps, channelId)
+  if (drained.kind === 'started' && drained.runId === runId) {
+    return {accepted: true, runId, runPromise: drained.runPromise}
+  }
+  if (drained.kind === 'cap') {
+    // Another channel took the slot: take the task back rather than leave it where no run will come for it.
+    queue.removeBy(channelId, queued => queued.runId === runId)
+    await failAdmittedRun(deps, repo, runId, adoptionEtag)
+    await request.replySink.send('source', {content: AT_CAPACITY_REPLY})
+    return {accepted: false, reason: 'cap'}
   }
 
   await ackEnqueueResult(request, enqueueResult)
