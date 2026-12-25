@@ -56,7 +56,7 @@ import {createConcurrencyRegistry} from './execute/concurrency.js'
 import {isRunQuarantined, listLiveRuns} from './execute/live-run-registry.js'
 import {createChannelQueue, DEFAULT_MAX_QUEUE_DEPTH} from './execute/queue.js'
 import {recoverStaleRuns} from './execute/recovery.js'
-import {createRepoQuiescenceCheckerV2} from './execute/repo-quiescence-v2.js'
+import {createRepoQuiescenceChecker} from './execute/repo-quiescence.js'
 import {createRunIndex} from './execute/run-index.js'
 import {getInFlightRuns} from './execute/run.js'
 import {createStrandedRunPass, createStrandedRunSweep, isRunOwnedByThisProcess} from './execute/stranded-run-sweep.js'
@@ -69,7 +69,7 @@ import {createDenylistCache} from './redaction/denylist.js'
 import {createAppClientMetadataReader} from './redaction/reader-app-client.js'
 import {projectRunStatusWithKey} from './redaction/surface-gate.js'
 import {forceReleaseStaleLockEffect} from './runtime-effect.js'
-import {DEFAULT_DRAIN_MS, installShutdownHandlers, isShuttingDown} from './shutdown.js'
+import {DEFAULT_DRAIN_MS, installShutdownHandlers, isShuttingDown, SHUTDOWN_STOP_RUNS_AFTER_MS} from './shutdown.js'
 import {emitAudit} from './web/audit.js'
 import {buildGitHubOAuthDeps} from './web/auth/github.js'
 import {createSessionPersistence, deriveSessionRecordKey} from './web/auth/session-persistence.js'
@@ -508,11 +508,11 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
     // (execute/workspace-calls.ts).
     const workspaceCalls = createWorkspaceCalls({appClient, workspaceClient, logger})
 
-    // One workspace quiescence checker shared by acquisition, maintenance, recovery and operator release: the V2
-    // active-list join, `unknown` when the workspace cannot be asked.
-    const checkRepoQuiescence = createRepoQuiescenceCheckerV2({
-      workspaceOpencodeUrl: config.workspaceOpencodeUrl,
-      workspaceOpencodeToken: config.workspaceOpencodeToken,
+    // One workspace quiescence checker shared by acquisition, maintenance, recovery and operator release: stop the
+    // recorded run's server, `unknown` when that cannot be confirmed, `busy` for a run this process still owns.
+    const checkRepoQuiescence = createRepoQuiescenceChecker({
+      stopServer: workspaceClient.stopOpencode,
+      isRunOwned: isRunOwnedByThisProcess,
       logger,
     })
 
@@ -797,6 +797,9 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
     // for the rest of program startup and for any deployment with push disabled.
     let operatorPushDispatcher: PushDispatcher | undefined
 
+    // Aborted during shutdown, so runs still working stop their servers while there is time to say so.
+    const runShutdown = new AbortController()
+
     const runEngineDeps: import('./execute/run.js').RunMentionDeps = {
       coordinationConfig: makeCoordinationConfig(s3Adapter, config),
       identity: config.identity,
@@ -850,6 +853,9 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       // Workspace readiness gate — uses the same :9100 base as the clone endpoint.
       // Placed inside run so it is called after the concurrency gate, not before.
       readyz: async () => workspaceClient.readyz(),
+      startOpencode: workspaceClient.startOpencode,
+      stopOpencode: workspaceClient.stopOpencode,
+      shutdownSignal: runShutdown.signal,
       // Ensure workspace checkout exists. Called after the concurrency gate so
       // same-channel mention storms do not each mint GitHub App tokens before
       // the busy/cap rejection fires. Adapts GatewayLogger (context-first) to
@@ -1228,19 +1234,22 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       const drainDeadline = new Promise<void>(resolve => {
         setTimeout(() => {
           const discordCount = inFlightRuns.size
-          const webCount = getInFlightRuns().size
-          const total = discordCount + webCount
-          if (total > 0) {
-            logger.warn({discordCount, webCount}, `shutdown drain timed out with ${total} run(s) still in flight`)
+          const runCount = getInFlightRuns().size
+          if (discordCount + runCount > 0) {
+            // A mention run is in both sets, so the two counts are reported apart.
+            logger.warn({discordCount, runCount}, 'shutdown drain timed out with runs still in flight')
           }
           resolve()
         }, DEFAULT_DRAIN_MS)
       })
 
-      // Drain Discord mention runs (owned by this program-scoped set).
-      // Drain web immediate runs (owned by run.ts's module-scoped in-flight set).
-      // Both sets are drained concurrently; the deadline races both.
+      // Drain the Discord mention handlers (this program-scoped set) and every started run, queued hand-offs included
+      // (run.ts's module-scoped in-flight set).
+      // Both sets are drained concurrently; the deadline races both. A run that has not finished by
+      // SHUTDOWN_STOP_RUNS_AFTER_MS is aborted: it stops its server, says so and releases its lock.
+      const stopRuns = setTimeout(() => runShutdown.abort(), SHUTDOWN_STOP_RUNS_AFTER_MS)
       await Promise.race([Promise.all([...inFlightRuns, ...getInFlightRuns()]), drainDeadline])
+      clearTimeout(stopRuns)
     })
 
     // i. Login

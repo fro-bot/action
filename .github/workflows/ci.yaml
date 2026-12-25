@@ -225,6 +225,7 @@ jobs:
           bunx vitest run --testTimeout=30000 --hookTimeout=60000 \
             apps/workspace-agent/src/opencode-server-v2.integration.test.ts \
             packages/gateway/src/execute/run-core-v2.e2e.test.ts \
+            scripts/gateway-workspace-server.e2e.test.ts \
             packages/runtime/src/agent/server-v2.integration.test.ts \
             src/harness/phases/execute-v2.integration.test.ts \
             src/harness/phases/key-proxy.integration.test.ts \
@@ -730,7 +731,7 @@ jobs:
         run: |
           set -e
           # No CA is mounted in CI, so the entrypoint skips proxy trust immediately
-          # (MITMPROXY_CA_WAIT_SECONDS=0). A dummy token keeps the supervisor alive
+          # (MITMPROXY_CA_WAIT_SECONDS=0). A dummy token keeps the service alive
           # (main.ts exits without it). NO_PROXY=* keeps the local health probe direct.
           cid="$(docker run -d \
             -e WORKSPACE_OPENCODE_TOKEN=dummy-smoke-token \
@@ -798,9 +799,10 @@ jobs:
             "@fro.bot/systematic@${systematic_version}" "@fro.bot/opencode-plugin@${plugin_version}"
 
           # 2. The real entrypoint, with the production security posture and no network. /readyz is 200
-          #    only after the supervisor's plugin gate (systematic + fro-bot.opencode-plugin active) and
-          #    permission gate pass, and it echoes the version the gateway admits runs on.
-          #    Readiness needs no provider and no network: the plugins are installed at image build.
+          #    once the service can accept a start, and it echoes the version the gateway admits runs on.
+          #    A start answers ok only after the plugin gate (systematic + fro-bot.opencode-plugin active)
+          #    and the permission gate pass. It needs no provider and no network: the plugins are
+          #    installed at image build.
           cid="$(docker run -d --network none \
             -e WORKSPACE_OPENCODE_TOKEN=dummy-smoke-token \
             -e MITMPROXY_CA_WAIT_SECONDS=0 \
@@ -835,6 +837,20 @@ jobs:
               process.exit(1)
             }
           ' "${v2_version}"
+
+          # One run's server on an empty checkout, owned as a clone leaves it: the owner directory is root's.
+          docker exec "$cid" sh -c 'mkdir -p /workspace/repos/smoke/repo && chown 10001:10001 /workspace/repos/smoke/repo'
+          started="$(docker exec "$cid" curl -sS --max-time 180 \
+            -H 'Authorization: Bearer dummy-smoke-token' -H 'content-type: application/json' \
+            -d '{"owner":"smoke","repo":"repo","runId":"smoke-run"}' http://127.0.0.1:9100/opencode/start)"
+          echo "start: ${started}"
+          logs="$(docker logs "$cid" 2>&1)"
+          echo "--- workspace logs after the start ---"
+          echo "${logs}"
+          if [ "${started}" != '{"ok":true}' ]; then
+            echo "REGRESSION: the V2 server did not start"
+            exit 1
+          fi
           grep -q "opencode-server-v2: ready" <<<"${logs}"
           if grep -q "ERR_MODULE_NOT_FOUND" <<<"${logs}"; then
             echo "REGRESSION: module resolution failed (ERR_MODULE_NOT_FOUND)"
@@ -858,7 +874,7 @@ jobs:
         run: |
           set -euo pipefail
           # fro-bot/agent#1992: V2 imports auth.json only through a migration that a fresh per-spawn database
-          # skips, so every V2 model call went out with no key. The supervisor writes each key of the root-only
+          # skips, so every V2 model call went out with no key. The service writes each key of the root-only
           # credential blob to a private file that the spawn config references. This step proves it through the real
           # entrypoint, where the file is handed to the agent uid: a no-network fake Anthropic-compatible provider runs
           # INSIDE the container (loopback only) and answers 401 unless the request carries the provisioned dummy key in
@@ -906,7 +922,6 @@ jobs:
           done
           [ "${fake_up}" = "true" ] || { echo "REGRESSION: the fake provider did not start"; exit 1; }
 
-          # Readiness now includes the credential gate: the model's provider must hold a credential.
           ready=false
           for _ in $(seq 1 90); do
             if docker exec "${cid}" curl -fsS --max-time 5 http://127.0.0.1:9100/readyz >/dev/null 2>&1; then
@@ -917,14 +932,23 @@ jobs:
           done
           [ "${ready}" = "true" ] || { echo "REGRESSION: /readyz did not return 200 within 90s with a provisioned credential"; exit 1; }
 
+          # The start includes the credential gate: the model's provider must hold a credential.
+          docker exec "${cid}" sh -c 'mkdir -p /workspace/repos/smoke/repo && chown 10001:10001 /workspace/repos/smoke/repo'
+          started="$(docker exec "${cid}" curl -sS --max-time 180 \
+            -H 'Authorization: Bearer dummy-smoke-token' -H 'content-type: application/json' \
+            -d '{"owner":"smoke","repo":"repo","runId":"smoke-run"}' http://127.0.0.1:9100/opencode/start)"
+          echo "start: ${started}"
+          [ "${started}" = '{"ok":true}' ] || { echo "REGRESSION: the start failed with a provisioned credential"; exit 1; }
+
           # One prompt through the :9200 bearer proxy, the path the gateway uses.
-          dir_header="x-opencode-directory: $(node -p 'encodeURIComponent("/workspace/repos")')"
+          dir_header="x-opencode-directory: $(node -p 'encodeURIComponent("/workspace/repos/smoke/repo")')"
+          run_header='x-fro-bot-run-id: smoke-run'
           session="$(docker exec "${cid}" curl -fsS --max-time 15 \
-            -H 'Authorization: Bearer dummy-smoke-token' -H "${dir_header}" -H 'content-type: application/json' \
-            -d '{"location":{"directory":"/workspace/repos"}}' http://127.0.0.1:9200/api/session)"
+            -H 'Authorization: Bearer dummy-smoke-token' -H "${run_header}" -H "${dir_header}" -H 'content-type: application/json' \
+            -d '{"location":{"directory":"/workspace/repos/smoke/repo"}}' http://127.0.0.1:9200/api/session)"
           session_id="$(echo "${session}" | node -p 'JSON.parse(fs.readFileSync(0, "utf8")).data.id')"
           docker exec "${cid}" curl -fsS --max-time 15 \
-            -H 'Authorization: Bearer dummy-smoke-token' -H "${dir_header}" -H 'content-type: application/json' \
+            -H 'Authorization: Bearer dummy-smoke-token' -H "${run_header}" -H "${dir_header}" -H 'content-type: application/json' \
             -d '{"text":"ping"}' "http://127.0.0.1:9200/api/session/${session_id}/prompt" >/dev/null
 
           # The loopback server returns key values through /api/provider, so the bearer proxy forwards only
@@ -933,7 +957,7 @@ jobs:
           for target in /api/credential /api/CREDENTIAL /api/%63redential /api/credential/cred_x \
             'http://localhost/api/credential' '/api/credential;ignored/../info' /api/info /api/integration/anthropic; do
             proxy_status="$(docker exec "${cid}" curl -s -o /dev/null -w '%{http_code}' --max-time 10 --path-as-is \
-              --request-target "${target}" -H 'Authorization: Bearer dummy-smoke-token' http://127.0.0.1:9200/)"
+              --request-target "${target}" -H 'Authorization: Bearer dummy-smoke-token' -H "${run_header}" http://127.0.0.1:9200/)"
             if [ "${proxy_status}" != "404" ]; then
               echo "REGRESSION: the :9200 proxy answered ${proxy_status} for ${target}, expected 404"
               exit 1
@@ -964,18 +988,18 @@ jobs:
           echo "${logs}"
           case "${logs}" in
             *"provider credentials provisioned"*) : ;;
-            *) echo "REGRESSION: the supervisor did not log credential provisioning"; exit 1 ;;
+            *) echo "REGRESSION: the service did not log credential provisioning"; exit 1 ;;
           esac
           if grep -qF "${smoke_key}" <<<"${logs}"; then
             echo "REGRESSION: the provider key leaked into the workspace logs"
             exit 1
           fi
           echo "OK: V2 supplied the credential as a key file; the model request carried it in x-api-key"
-      - name: Smoke-test OpenCode V2 credential gate (model configured, no credential, never ready)
+      - name: Smoke-test OpenCode V2 credential gate (model configured, no credential, start refused)
         run: |
           set -euo pipefail
-          # The fail-loud half of #1992: with a model configured and no credential blob, the supervisor must
-          # refuse readiness at spawn instead of letting the first model call 401.
+          # The fail-loud half of #1992: with a model configured and no credential blob, a start must be
+          # refused instead of letting the first model call 401.
           fake_port=9701
           cid="$(docker run -d --network none \
             -e WORKSPACE_OPENCODE_TOKEN=dummy-smoke-token \
@@ -998,28 +1022,32 @@ jobs:
 
           docker exec -d "${cid}" node /fake-provider.mjs "${fake_port}" 'sk-ci-v2-smoke-dummy-not-real'
 
-          # Wait for the supervisor's verdict, failing at once if /readyz ever answers 200.
-          decided=false
+          ready=false
           for _ in $(seq 1 90); do
             if docker exec "${cid}" curl -fsS --max-time 5 http://127.0.0.1:9100/readyz >/dev/null 2>&1; then
-              echo "REGRESSION: /readyz returned 200 with a model configured and no credential"
-              exit 1
+              ready=true
+              break
             fi
-            logs="$(docker logs "${cid}" 2>&1)"
-            case "${logs}" in
-              *"credential gate failed"*) decided=true; break ;;
-            esac
             sleep 1
           done
-          [ "${decided}" = "true" ] || { echo "REGRESSION: the credential gate never reported within 90s"; exit 1; }
+          [ "${ready}" = "true" ] || { echo "REGRESSION: /readyz did not return 200 within 90s"; exit 1; }
+          docker exec "${cid}" sh -c 'mkdir -p /workspace/repos/smoke/repo && chown 10001:10001 /workspace/repos/smoke/repo'
 
-          # Keep watching across the respawns: readiness must stay refused.
-          for _ in $(seq 1 15); do
-            if docker exec "${cid}" curl -fsS --max-time 5 http://127.0.0.1:9100/readyz >/dev/null 2>&1; then
-              echo "REGRESSION: /readyz turned 200 after the credential gate failed"
+          # Refused, and refused again: nothing about a first refusal lets a later start through.
+          for run_id in smoke-run smoke-run-2; do
+            refused="$(docker exec "${cid}" curl -sS --max-time 180 \
+              -H 'Authorization: Bearer dummy-smoke-token' -H 'content-type: application/json' \
+              -d "{\"owner\":\"smoke\",\"repo\":\"repo\",\"runId\":\"${run_id}\"}" http://127.0.0.1:9100/opencode/start)"
+            echo "start: ${refused}"
+            if [ "${refused}" != '{"ok":false,"error":"credential-missing"}' ]; then
+              echo "REGRESSION: a start with a model configured and no credential was not refused as credential-missing"
               exit 1
             fi
-            sleep 1
+            # The refused run has no server to reach.
+            proxy_status="$(docker exec "${cid}" curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+              -H 'Authorization: Bearer dummy-smoke-token' -H "x-fro-bot-run-id: ${run_id}" \
+              http://127.0.0.1:9200/api/session/active)"
+            [ "${proxy_status}" = "410" ] || { echo "REGRESSION: the proxy answered ${proxy_status} for a refused run"; exit 1; }
           done
 
           logs="$(docker logs "${cid}" 2>&1)"
@@ -1030,19 +1058,19 @@ jobs:
             *) echo "REGRESSION: the gate failure was not credential-missing"; exit 1 ;;
           esac
           case "${logs}" in
-            *"opencode-server-v2: ready"*) echo "REGRESSION: the supervisor reported ready without a credential"; exit 1 ;;
+            *"opencode-server-v2: ready"*) echo "REGRESSION: a server reported ready without a credential"; exit 1 ;;
           esac
           hits="$(docker exec "${cid}" curl -fsS --max-time 5 "http://127.0.0.1:${fake_port}/__hits")"
           echo "provider verdicts: ${hits}"
           echo "${hits}" | node -e 'if (JSON.parse(fs.readFileSync(0, "utf8")).requests.length !== 0) process.exit(1)' \
             || { echo "REGRESSION: a model request reached the provider with no credential provisioned"; exit 1; }
-          echo "OK: no credential → the credential gate refused readiness and no model request was made"
+          echo "OK: no credential → the credential gate refused the start and no model request was made"
       - name: Smoke-test auth provisioning (valid blob → validated, no auth.json written)
         run: |
           set -e
           # NOTE: This proves the entrypoint VALIDATES the credential file and writes no copy under the agent
-          # home — NOT that the credential authenticates or that a model-backed turn completes. The supervisor
-          # writes the key file of each spawn; the provider credential step above proves it reaches a model request.
+          # home — NOT that the credential authenticates or that a model-backed turn completes. The service
+          # writes the key file of each start; the provider credential step above proves it reaches a model request.
           printf '{"anthropic":{"type":"api","key":"sk-dummy-not-real"}}' > /tmp/auth.json
           cid="$(docker run -d \
             -e WORKSPACE_OPENCODE_TOKEN=dummy-smoke-token \

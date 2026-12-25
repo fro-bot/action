@@ -503,15 +503,15 @@ The workspace container exposes two internal ports, both accessible only within 
 | Port | Service | Purpose |
 | --- | --- | --- |
 | 9100 | Workspace agent (`workspace-api`) | Handles repo clone requests from the `/add-project` slash command |
-| 9200 | OpenCode reverse proxy | Bearer-authenticated endpoint the gateway uses when attaching to an OpenCode session. Validates `WORKSPACE_OPENCODE_TOKEN` before forwarding to the loopback-bound OpenCode process. |
+| 9200 | OpenCode reverse proxy | Bearer-authenticated endpoint the gateway uses when attaching to an OpenCode session. Validates `WORKSPACE_OPENCODE_TOKEN` before forwarding to the run's loopback-bound OpenCode process. |
 
 Neither port is exposed on the host. The egress proxy (`mitmproxy`) permits only outbound traffic to the allowlisted hosts; these ports are inbound-only from the gateway's perspective and not reachable from outside the sandbox network.
 
-The raw OpenCode SDK server binds to loopback (`127.0.0.1:54321`) only and is never reachable on the sandbox network — the gateway always attaches through the bearer-authenticated proxy on 9200.
+No OpenCode server runs until a run starts one (`POST /opencode/start` on 9100) and none is left after its stop. Each binds a free loopback port and is never reachable on the sandbox network — the gateway always attaches through the bearer-authenticated proxy on 9200, naming the run in `x-fro-bot-run-id`.
 
 ### Workspace executor image
 
-The workspace image builds the workspace agent and bakes the OpenCode CLI, so the container serves repo clones and hosts an OpenCode server. `deploy/secrets/workspace-opencode-token` is required (the bearer proxy and the gateway share it).
+The workspace image builds the workspace agent and bakes the OpenCode CLI, so the container serves repo clones and hosts one OpenCode server per active run. `deploy/secrets/workspace-opencode-token` is required (the bearer proxy and the gateway share it).
 
 The workspace control API (`/clone`, `/inspect` on :9100) now requires this same bearer, not just the :9200 OpenCode proxy — so the gateway and workspace images must always be upgraded and rolled back together. If the two images disagree on the token (e.g. a gateway rollback against a newer workspace image, or vice versa), every clone request gets rejected with HTTP 401 and surfaces to users as `workspace-unavailable`.
 
@@ -554,11 +554,11 @@ docker build -f deploy/workspace.Dockerfile -t workspace-v2 .
 
 An explicit value is only a check. The gate refuses a build whose `OPENCODE_VERSION` contains disallowed characters, is a retired `+harness` build, is not a V2 version (`latest` included), or is a V2 version other than the pin's `version`. Every other stage starts from it, so the build fails there with a message that names the pin file, before any package or binary is downloaded. The gateway image has no OpenCode version. A build of the deployed images (for example in `marcusrbrown/infra`) needs no build-arg; passing one is only worthwhile as a check that the pin it expects is the pin in this tree.
 
-**What the image carries.** The binary is the stock `opencode-linux-*-musl` release. `@fro.bot/systematic` and `@fro.bot/opencode-plugin` are installed at image build and loaded from the config content the workspace agent passes at each spawn; nothing installs at boot, so readiness needs no network and no provider. The base config (`/usr/local/share/fro-bot/opencode.base.json`) is `{"update":"disable"}` with no plugin entry, and `/etc/opencode/opencode.json` is `deploy/managed-config/opencode-v2.json`. The image sets `WORKSPACE_IMAGE_OPENCODE_VERSION` to the build-arg; the workspace agent exits at startup with a named error when it is unset or is not a V2 version.
+**What the image carries.** The binary is the stock `opencode-linux-*-musl` release. `@fro.bot/systematic` and `@fro.bot/opencode-plugin` are installed at image build and loaded from the config content the workspace agent passes at each spawn; nothing installs at boot, so neither readiness nor a start needs the network or a provider. The base config (`/usr/local/share/fro-bot/opencode.base.json`) is `{"update":"disable"}` with no plugin entry, and `/etc/opencode/opencode.json` is `deploy/managed-config/opencode-v2.json`. The image sets `WORKSPACE_IMAGE_OPENCODE_VERSION` to the build-arg; the workspace agent exits at startup with a named error when it is unset or is not a V2 version.
 
-**Readiness and the gateway's gate.** The workspace agent's `/readyz` returns `{"ready":true,"opencode":"ready","opencodeVersion":"<version>"}`. It turns 200 only after both plugins (`systematic`, `fro-bot.opencode-plugin`) are active, the permission gate passes, and the credential gate passes: the supervisor writes each key of the `workspace-opencode-auth` blob to a private file that the spawn's config references (see [Model and provider configuration](#model-and-provider-configuration)) and refuses readiness (`credential-missing` in the workspace log) when the effective model (from `WORKSPACE_OPENCODE_MODEL`, or a `model` in the `WORKSPACE_OPENCODE_CONFIG` overlay) names a provider with no credential. A deployment with no model configured (clone-only) skips that check. The gateway reads `opencodeVersion` on every run and admits it only when it is a V2 version (major 2 or higher). A missing, older or unreadable version is not ready: the operator sees the usual "workspace not reachable" reply and no run starts.
+**Readiness and the gateway's gate.** The workspace agent's `/readyz` returns `{"ready":true,"opencode":"ready","opencodeVersion":"<version>"}`. It turns 200 once the agent can accept a start: its config builds and the `workspace-opencode-auth` blob parses. No OpenCode process is involved. A start then answers only after both plugins (`systematic`, `fro-bot.opencode-plugin`) are active, the permission gate passes, and the credential gate passes: the agent writes each key of the blob to a private file that the spawn's config references (see [Model and provider configuration](#model-and-provider-configuration)) and refuses the start (`credential-missing` in the answer and the workspace log) when the effective model (from `WORKSPACE_OPENCODE_MODEL`, or a `model` in the `WORKSPACE_OPENCODE_CONFIG` overlay) names a provider with no credential. A deployment with no model configured (clone-only) skips that check. The gateway reads `opencodeVersion` on every run and admits it only when it is a V2 version (major 2 or higher). A missing, older or unreadable version is not ready: the operator sees the usual "workspace not reachable" reply and no run starts.
 
-**No session history across spawns.** Each OpenCode spawn deletes and recreates its database (`/var/lib/workspace-agent/opencode-v2-db`), so a workspace restart drops all OpenCode session state. The gateway keeps no OpenCode session history of its own.
+**No session history across runs.** Each run's server gets an empty database in its own directory under `/var/lib/workspace-agent/opencode-v2-db`, removed when the server stops. The gateway keeps no OpenCode session history of its own. A server that dies is not restarted; its run fails and the next run starts a new one. The shell commands OpenCode manages, background ones included, end with the server. A command that detached itself, for example with `setsid` or `nohup`, may keep running and write to the checkout after the repo lock is released.
 
 **Paired deploy.** Deploy the gateway and the workspace from the same ref. A gateway refuses a workspace that does not report a V2 version, and a workspace image that does not carry one does not start.
 
@@ -581,11 +581,11 @@ The mention-loop agent needs a model and a provider to talk to. These mirror the
 
 - `WORKSPACE_OPENCODE_MODEL` — the `provider/model` string (e.g. `anthropic/claude-sonnet-4-6`, `openai/gpt-5.4-mini`).
 - `WORKSPACE_OPENCODE_CONFIG` — a JSON object shallow-merged over the baked base config; supply the `provider` block that points OpenCode at your endpoint.
-- `WORKSPACE_OPENCODE_READY_TIMEOUT_MS` — how long (in milliseconds) the workspace agent waits for the OpenCode server to become ready before marking it `down`. Default: `60000` (60 s — sized for a cold boot behind the egress proxy). Absent or empty → default applies (fail-soft). Set to a non-numeric value, zero, or a negative number → startup fails immediately with an explicit error (fail-fast).
+- `WORKSPACE_OPENCODE_READY_TIMEOUT_MS` — how long (in milliseconds) the workspace agent waits for a run's OpenCode server to become ready before that run fails. Default: `60000` (60 s — sized for a cold boot behind the egress proxy). Absent or empty → default applies (fail-soft). Set to a non-numeric value, zero, or a negative number → startup fails immediately with an explicit error (fail-fast).
 
 The image bakes no default model — the entrypoint overlays these onto the base config at startup (a malformed value fails fast; the managed config layer is root-owned and unaffected by the overlay). Provider **credentials** stay in the `workspace-opencode-auth` secret (above); these two are non-secret operator config.
 
-**How the workspace uses the keys.** No key is stored in the OpenCode session database. For each server start the workspace agent writes one file per provider under `/var/lib/workspace-agent/opencode-v2-keys` (mode `0400`, owned by the agent uid `10001`, in root-owned directories) and references it as `provider.<id>.options.apiKey: "{file:…}"`. The files are removed when that server stops, and any that a killed container left are removed when the workspace agent's supervisor next starts. If the entrypoint refuses to start the container first (for example on an invalid credential blob), they stay until a start that gets that far. The agent's own processes can read them, as they could read a key stored in the database.
+**How the workspace uses the keys.** No key is stored in the OpenCode session database. For each server start the workspace agent writes one file per provider under `/var/lib/workspace-agent/opencode-v2-keys` (mode `0400`, owned by the agent uid `10001`, in root-owned directories) and references it as `provider.<id>.options.apiKey: "{file:…}"`. The files are removed when that server stops, and any that a killed container left are removed when the workspace agent next boots. If the entrypoint refuses to start the container first (for example on an invalid credential blob), they stay until a start that gets that far. The agent's own processes can read them, as they could read a key stored in the database.
 
 A key from the secret replaces a provider-level `apiKey` for the same provider in `WORKSPACE_OPENCODE_CONFIG`; the provider's other options, such as `baseURL`, are kept. Don't also set these there for a provider that is in the secret: an `authToken` or `accessToken` makes that provider's requests fail, and a model-level `apiKey` is used instead of the secret's key for that model.
 
@@ -633,7 +633,7 @@ A refusal (dirty tree, detached HEAD, non-default branch, diverged history, unsu
 
 ### Automatic recovery
 
-When a run is refused because the checkout is dirty, the gateway still holds the repo lock, the run has enough budget left for the quiet check, an installation token, a preview, a recovery, a backup lookup and a second update (574 seconds with the default time limits), and OpenCode reports the repository quiet, the gateway runs one preserve-and-replace recovery without the confirmation prompt, then updates again. The run continues on the fresh checkout, and its answer names the backup that holds the previous one. If recovery declines because nothing could move, the dirty refusal above is sent. If the retention cap or free disk space is the cause, the reply says so and names `/fro-bot checkout-backup delete <id>`, with no Recover button. If something may have moved, the run updates again first, then looks up its own backup by run id, and the reply comes from the state that update observes. A known backup is named; the reply says a fresh checkout was installed only when the checkout is ready, and otherwise says only that the previous one was preserved and points at the status that follows. When no backup can be matched the reply says a recovery was attempted and points at `/fro-bot checkout-backup list`. A recovery whose cleanup could not be confirmed (`rollback-failed`) replies that the checkout was not changed, that the workspace retries the cleanup when it restarts, and that an admin clears one that persists; the repository refuses runs as needing recovery until then, and no Recover button is offered. Each incident preserves the whole checkout, so it counts against the retention cap below. A process detached from OpenCode is invisible to the quiet check, and a cancel during this preparation takes effect only after it ends, which can take up to about the sum of every step's time limit (514 seconds by default). After a successful recovery the workspace asks OpenCode to drop its cached view of the directory, so the next session does not list files from the old checkout.
+When a run is refused because the checkout is dirty, the gateway still holds the repo lock, and the run has enough budget left for two installation tokens, a preview, a recovery, a backup lookup and a second update (565 seconds with the default time limits), the gateway runs one preserve-and-replace recovery without the confirmation prompt, then updates again. The run continues on the fresh checkout, and its answer names the backup that holds the previous one. If recovery declines because nothing could move, the dirty refusal above is sent. If the retention cap or free disk space is the cause, the reply says so and names `/fro-bot checkout-backup delete <id>`, with no Recover button. If something may have moved, the run updates again first, then looks up its own backup by run id, and the reply comes from the state that update observes. A known backup is named; the reply says a fresh checkout was installed only when the checkout is ready, and otherwise says only that the previous one was preserved and points at the status that follows. When no backup can be matched the reply says a recovery was attempted and points at `/fro-bot checkout-backup list`. A recovery whose cleanup could not be confirmed (`rollback-failed`) replies that the checkout was not changed, that the workspace retries the cleanup when it restarts, and that an admin clears one that persists; the repository refuses runs as needing recovery until then, and no Recover button is offered. Each incident preserves the whole checkout, so it counts against the retention cap below. A process detached from OpenCode outlives its server and is not seen, and a cancel during this preparation takes effect only after it ends, which can take up to about the sum of every step's time limit (509 seconds by default).
 
 ### Backups
 
@@ -725,6 +725,21 @@ GATEWAY_STATUS_MODE=typing-only
 
 Absent or empty → `live-status` applies.
 
+## Memory
+
+Each running task has its own OpenCode server in the `workspace` container, about 160–220 MiB when idle. None runs between tasks.
+
+Peak anonymous memory, measured with the built image at 1 GiB, no swap, 1 CPU, a fake model provider and small repositories:
+
+| Tasks working at once | Peak          | Kernel out-of-memory kill |
+| --------------------- | ------------- | ------------------------- |
+| 2                     | 824–840 MiB   | none in 4 tries           |
+| 3                     | 1002–1011 MiB | in 3 of 4 tries           |
+
+Real transcripts and repositories need more, so treat these as a minimum. When the kernel kills a server, that task fails with a message and the others carry on.
+
+`GATEWAY_MAX_CONCURRENT_RUNS` (on the `gateway` service, default `2`) sets how many tasks run at once. Raise it only together with the memory the `workspace` container may use. Over the limit, a mention in a channel with no running task is refused with the "at capacity" reply, not queued. A channel with a running task still queues its own mentions.
+
 ## Persistent Volumes
 
 The stack uses two named Docker volumes that survive container recreation and daemon upgrades:
@@ -758,6 +773,8 @@ After a `down -v`, re-run `bash deploy/init-certs.sh` to regenerate the mitmprox
 ```bash
 docker compose -f deploy/compose.yaml down
 ```
+
+`gateway` and `workspace` have a 30 s `stop_grace_period`, so stopping or redeploying either can take that long. Each drains for up to 25 s: the workspace stops its OpenCode servers, and the gateway gives runs 5 s to finish before it aborts them, stops their servers and releases their repository locks. The two have no `depends_on` between them: `docker compose down` stops them together, and `docker compose up -d` with new images stops the workspace first, before the gateway has heard anything. While it closes, the workspace says so in its stop answers and start refusals, so a run it cuts short still tells its thread that the service is restarting, and releases its repository lock. If the workspace is gone before the gateway's call reaches it, the thread reads an ordinary failure and the repository stays locked until its lease lapses (up to 15 minutes).
 
 ## mitmproxy CA Cert (Dev Only)
 

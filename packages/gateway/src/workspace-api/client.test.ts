@@ -7,11 +7,10 @@ import type {
   UpdateRequest,
 } from './types.js'
 
-import {readFile} from 'node:fs/promises'
 import {err, ok} from '@fro-bot/runtime'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
-import {createWorkspaceClient, totalRecoveryCeilingMs, WORKSPACE_INSTANCE_DISPOSE_CEILING_MS} from './client.js'
+import {createWorkspaceClient, totalRecoveryCeilingMs} from './client.js'
 
 // ---------------------------------------------------------------------------
 // readyz tests
@@ -2198,9 +2197,9 @@ describe('WorkspaceClient.deleteBackup', () => {
 
 describe('totalRecoveryCeilingMs', () => {
   it('sums every workspace call a recovery makes at the ceilings the client applies by default', () => {
-    // #given preview 45s, recover 300s, update 100s, the backup lookup 60s, and the 5s dispose inside recover
+    // #given preview 45s, recover 300s, update 100s and the backup lookup 60s
     // #when / #then
-    expect(totalRecoveryCeilingMs()).toBe(45_000 + 300_000 + 100_000 + 60_000 + 5_000)
+    expect(totalRecoveryCeilingMs()).toBe(45_000 + 300_000 + 100_000 + 60_000)
   })
 
   it('uses the configured ceilings, not the defaults, when the client was built with overrides', () => {
@@ -2212,26 +2211,14 @@ describe('totalRecoveryCeilingMs', () => {
       listBackupsTimeoutMs: 4_000,
     }
 
-    // #when / #then only the dispose ceiling (fixed on the workspace side) stays at its constant
-    expect(totalRecoveryCeilingMs(options)).toBe(28_000 + WORKSPACE_INSTANCE_DISPOSE_CEILING_MS)
+    // #when / #then
+    expect(totalRecoveryCeilingMs(options)).toBe(28_000)
   })
 
   it('falls back to the default for each ceiling that is not configured', () => {
     // #given only recover is overridden
     // #when / #then
-    expect(totalRecoveryCeilingMs({recoverTimeoutMs: 10_000})).toBe(45_000 + 10_000 + 100_000 + 60_000 + 5_000)
-  })
-
-  it("mirrors the workspace's own dispose timeout (separate container, so the constant is copied, not imported)", async () => {
-    // #given the workspace source of truth
-    const source = await readFile(
-      new URL('../../../../apps/workspace-agent/src/opencode-instance-v2.ts', import.meta.url),
-      'utf8',
-    )
-    const declared = /DEFAULT_INSTANCE_DISPOSE_TIMEOUT_MS_V2\s*=\s*([\d_]+)/.exec(source)?.[1]
-
-    // #when / #then a change over there must change the budget here
-    expect(Number(declared?.replaceAll('_', ''))).toBe(WORKSPACE_INSTANCE_DISPOSE_CEILING_MS)
+    expect(totalRecoveryCeilingMs({recoverTimeoutMs: 10_000})).toBe(45_000 + 10_000 + 100_000 + 60_000)
   })
 })
 

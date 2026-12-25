@@ -450,6 +450,18 @@ export function buildOperatorApp(deps: OperatorServerDeps, config: OperatorServe
 
   // ── Global middleware ──────────────────────────────────────────────────────
 
+  // 0. Default Cache-Control for the operator surface (health excluded). Registered first so it wraps
+  //    everything below: early rejections, thrown errors and the not-found catch-all pass back through it.
+  //    A response that already sets Cache-Control (the SSE stream included) is left as it is.
+  app.use('*', async (c, next) => {
+    await next()
+    const {path} = c.req
+    const isOperatorPath = path === '/operator' || path.startsWith('/operator/')
+    if (isOperatorPath === true && path !== '/operator/health' && c.res.headers.has('cache-control') === false) {
+      c.header('Cache-Control', 'no-store, private')
+    }
+  })
+
   // 1. Drain gate — refuse new requests during graceful shutdown.
   //    Must run before body-limit so draining returns 503 without reading the body.
   app.use('*', async (c, next) => {

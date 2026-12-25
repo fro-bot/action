@@ -340,7 +340,7 @@ export function createFroBotCommand(deps: FroBotDeps): SlashCommand {
               yield* editInteraction(
                 ctx.interaction,
                 {
-                  content: `🔒 The lock for \`${repoSlug}\` has expired, but its workspace still shows running sessions — not released. Wait for those sessions to finish or cancel them, then retry. If it stays busy, restart the workspace (this ends its sessions) and retry once it is back up.`,
+                  content: `🔒 The lock for \`${repoSlug}\` has expired, but its run is still active — not released. Cancel the run or wait for it to finish, then retry.`,
                 },
                 ctx.log,
               )
@@ -351,7 +351,7 @@ export function createFroBotCommand(deps: FroBotDeps): SlashCommand {
               yield* editInteraction(
                 ctx.interaction,
                 {
-                  content: `⚠️ The lock for \`${repoSlug}\` has expired, but its workspace activity could not be confirmed — not released. If the workspace is down, restart it and retry once its status endpoint is reachable again.`,
+                  content: `⚠️ The lock for \`${repoSlug}\` has expired, but the workspace could not confirm that the old run’s OpenCode server stopped — not released. Restart the workspace container, then retry once it is back up.`,
                 },
                 ctx.log,
               )

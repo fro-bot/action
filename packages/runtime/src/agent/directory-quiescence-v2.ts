@@ -1,9 +1,7 @@
-import type {Result} from '@bfra.me/es/result'
 import type {V2SessionApi} from './ledger-reconcile-v2.js'
 import type {OwnershipLedger} from './ownership-ledger.js'
 import type {RemoteOpenCodeV2Client, V2InboxItemMeta} from './remote-client-v2.js'
 
-import {err, ok} from '@bfra.me/es/result'
 import {toError} from '../shared/errors.js'
 import {listV2SessionsInDirectory} from './ledger-reconcile-v2.js'
 import {isShellLedgerKey} from './ownership-ledger.js'
@@ -43,11 +41,9 @@ import {isShellLedgerKey} from './ownership-ledger.js'
  * stop can act on it; only the release treats it as unreadable.
  *
  * What this does not prove: an upstream producer paused for longer than the window that wakes later. That is the
- * residual risk; it is mitigated by quarantining a stop that could not be confirmed and by the next run's acquire check
- * (`repo-quiescence-v2.ts`), and it is tracked upstream.
+ * residual risk, and it is tracked upstream. Both surfaces end their server after the run, which ends such a producer.
  *
- * Consequence: every session and shell in a gateway checkout directory is treated as the run's. Nothing else shares
- * the directory, so there is no way to tell them apart, and on a stop they are killed or interrupted.
+ * Consequence: every session and shell in the directory is treated as the run's. Nothing else shares it.
  */
 
 /** Consecutive quiet readings the gate needs. */
@@ -105,24 +101,11 @@ export type DirectoryObservation =
  * `directory` is canonicalised first because the server stores the directory a session was created with and this
  * compares it as an exact string. A failed `realpath` fails the call: the raw path would silently miss sessions and
  * read as "quiet". A session deleted between the two reads is skipped (it has nothing left to run); any other failed
- * lookup, an unreadable location or a malformed list fails the call, never reads as quiet. An aborted `signal` fails it.
+ * lookup, an unreadable location or a malformed list is a `failure`, never quiet. The sessions that were placed are
+ * kept: the caller that has to stop what runs wants every session that is known to be here.
  *
  * Known limit (probe P12): a session that moved is located at its destination, so it drops out of a check keyed on the
  * directory it started in. A run treats a move of an owned session as fatal (`mapV2EventStream`).
- */
-export async function listActiveSessionIdsInDirectoryV2(
-  client: Pick<DirectoryQuiescenceClient, 'getSession' | 'session'>,
-  directory: string,
-  options: {readonly realpath: (path: string) => Promise<string>; readonly signal?: AbortSignal},
-): Promise<Result<readonly string[], Error>> {
-  const located = await locateActiveSessionsV2(client, directory, options)
-  return located.failure === null ? ok(located.placed) : err(new Error(located.failure))
-}
-
-/**
- * What `listActiveSessionIdsInDirectoryV2` found, without discarding the sessions it did place when something else
- * failed: a failed or unfinished lookup of one active session says nothing about the others, and the caller that has to
- * stop what runs wants every session that is known to be here. `failure` is `null` only when the whole list was placed.
  */
 interface LocatedActiveSessions {
   readonly placed: readonly string[]

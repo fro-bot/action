@@ -85,14 +85,14 @@ function makeCoordinationConfig() {
 
 const CLEAR = {
   kind: 'clear' as const,
-  source: 'opencode-session-status' as const,
+  source: 'workspace-server-stop' as const,
   directory: '/workspace/repos/acme/widget',
   checkedAt: '2026-01-01T00:00:00.000Z',
 }
 const BUSY = {...CLEAR, kind: 'busy' as const, sessionIds: ['ses-child']}
 const UNKNOWN = {
   kind: 'unknown' as const,
-  source: 'opencode-session-status' as const,
+  source: 'workspace-server-stop' as const,
   directory: '/workspace/repos/acme/widget',
   reason: 'status-request-failed',
 }
@@ -178,8 +178,12 @@ describe('recoverStaleRuns', () => {
       await recoverStaleRuns(deps)
 
       // #then
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- vitest asymmetric matcher typing
-      expect(checker).toHaveBeenCalledWith(expect.objectContaining({repo: REPO_SLUG, signal: expect.any(AbortSignal)}))
+
+      expect(checker).toHaveBeenCalledWith(
+        // the dead run's own id: its server is the one to stop
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- vitest asymmetric matcher typing
+        expect.objectContaining({repo: REPO_SLUG, holder: {run_id: RUN_ID}, signal: expect.any(AbortSignal)}),
+      )
       expect(mockTransitionRun).toHaveBeenCalledWith(
         expect.anything(),
         'discord-gateway',
@@ -434,7 +438,7 @@ describe('recoverStaleRuns', () => {
 describe('recoverStaleRuns — options for the periodic sweep', () => {
   const SWEEP_NOTE = "This run's status was reconciled: it is no longer running."
 
-  it('with no options, behaves as startup recovery: every stale phase, the owner check absent, the quiescence gate on', async () => {
+  it('with no options, behaves as startup recovery: every stale phase, the owner check absent, the server stopped first', async () => {
     // #given
     mockFindStaleRuns.mockResolvedValue({success: true, data: [makeStaleRun()]})
     const thread = makeThread()
@@ -463,7 +467,6 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     await recoverStaleRuns(deps, {
       phases: new Set<RunPhase>(['EXECUTING']),
       isOwned: () => false,
-      requireQuiescence: false,
       note: SWEEP_NOTE,
     })
 
@@ -490,7 +493,7 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     const {deps} = makeDeps()
 
     // #when
-    await recoverStaleRuns(deps, {phases: new Set<RunPhase>(['EXECUTING']), requireQuiescence: false})
+    await recoverStaleRuns(deps, {phases: new Set<RunPhase>(['EXECUTING'])})
 
     // #then
     expect(mockTransitionRun).not.toHaveBeenCalled()
@@ -506,7 +509,7 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     const {deps} = makeDeps()
 
     // #when
-    await recoverStaleRuns(deps, {isOwned, requireQuiescence: false})
+    await recoverStaleRuns(deps, {isOwned})
 
     // #then
     expect(isOwned).toHaveBeenCalledWith('run-owned')
@@ -525,37 +528,30 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     const {deps} = makeDeps()
 
     // #when
-    await recoverStaleRuns(deps, {isOwned, requireQuiescence: false})
+    await recoverStaleRuns(deps, {isOwned})
 
     // #then
     expect(mockTransitionRun).not.toHaveBeenCalled()
   })
 
-  it('does not let a busy or unknown workspace block the record write, and releases no lock', async () => {
-    // #given a workspace that is busy (the run is dead, but OpenCode is working for someone)
+  it.each([
+    ['busy', BUSY],
+    ['unknown', UNKNOWN],
+  ])('the sweep leaves a record and its thread alone while the server stop is %s', async (_label, result) => {
+    // #given a stale record whose server is not confirmed stopped
     mockFindStaleRuns.mockResolvedValue({success: true, data: [makeStaleRun()]})
-    const checker: Checker = vi.fn().mockResolvedValue(BUSY)
-    const {deps, conditionalDelete} = makeDeps({}, checker)
+    const checker: Checker = vi.fn().mockResolvedValue(result)
+    const thread = makeThread()
+    const {deps, conditionalDelete} = makeDeps({resolveThread: vi.fn().mockResolvedValue(thread)}, checker)
 
     // #when
-    await recoverStaleRuns(deps, {requireQuiescence: false})
+    await recoverStaleRuns(deps, {isOwned: () => false, note: SWEEP_NOTE})
 
-    // #then the gate was never consulted and the record was written, and no lock was touched
-    expect(checker).not.toHaveBeenCalled()
-    expect(mockTransitionRun).toHaveBeenCalledOnce()
+    // #then
+    expect(checker).toHaveBeenCalledOnce()
+    expect(mockTransitionRun).not.toHaveBeenCalled()
+    expect(thread.send).not.toHaveBeenCalled()
     expectNoLockDeletion(conditionalDelete)
-  })
-
-  it('still honours the quiescence gate by default: a busy workspace blocks the write', async () => {
-    // #given
-    mockFindStaleRuns.mockResolvedValue({success: true, data: [makeStaleRun()]})
-    const {deps} = makeDeps({}, vi.fn().mockResolvedValue(BUSY))
-
-    // #when
-    await recoverStaleRuns(deps, {isOwned: () => false})
-
-    // #then
-    expect(mockTransitionRun).not.toHaveBeenCalled()
   })
 
   it('does not write when a heartbeat landed between the read and the write: the fresh record is no longer stale', async () => {
@@ -573,7 +569,7 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     const {deps} = makeDeps({coordinationConfig: config, resolveThread: vi.fn().mockResolvedValue(thread)})
 
     // #when
-    await recoverStaleRuns(deps, {requireQuiescence: false, note: SWEEP_NOTE})
+    await recoverStaleRuns(deps, {note: SWEEP_NOTE})
 
     // #then
     expect(mockTransitionRun).not.toHaveBeenCalled()
@@ -588,7 +584,7 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     const {deps} = makeDeps({resolveThread: vi.fn().mockResolvedValue(thread)})
 
     // #when
-    await recoverStaleRuns(deps, {requireQuiescence: false, note: SWEEP_NOTE})
+    await recoverStaleRuns(deps, {note: SWEEP_NOTE})
 
     // #then
     expect(mockTransitionRun).toHaveBeenCalledOnce()
@@ -611,7 +607,7 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     })
 
     // #when
-    await recoverStaleRuns(deps, {requireQuiescence: false, signal: controller.signal})
+    await recoverStaleRuns(deps, {signal: controller.signal})
 
     // #then only the first repo was scanned
     expect(mockFindStaleRuns).toHaveBeenCalledTimes(1)
@@ -634,7 +630,7 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     const {deps} = makeDeps({coordinationConfig: config})
 
     // #when
-    await recoverStaleRuns(deps, {phases: new Set<RunPhase>(['EXECUTING']), requireQuiescence: false})
+    await recoverStaleRuns(deps, {phases: new Set<RunPhase>(['EXECUTING'])})
 
     // #then
     expect(mockTransitionRun).not.toHaveBeenCalled()
@@ -647,7 +643,7 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     const {deps} = makeDeps()
 
     // #when
-    await recoverStaleRuns(deps, {requireQuiescence: false, signal: controller.signal, modifiedSince})
+    await recoverStaleRuns(deps, {signal: controller.signal, modifiedSince})
     await recoverStaleRuns(deps)
 
     // #then
@@ -678,7 +674,7 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     const {deps} = makeDeps({coordinationConfig: config})
 
     // #when
-    await recoverStaleRuns(deps, {requireQuiescence: false, observeTerminal})
+    await recoverStaleRuns(deps, {observeTerminal})
 
     // #then
     expect(observeTerminal).toHaveBeenCalledExactlyOnceWith(failed)
@@ -692,7 +688,6 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
 
     // #when
     await recoverStaleRuns(deps, {
-      requireQuiescence: false,
       observeTerminal: () => {
         throw new Error('observer down')
       },
@@ -725,7 +720,6 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     await recoverStaleRuns(deps, {
       phases: new Set<RunPhase>(['EXECUTING', 'ACKNOWLEDGED']),
       isOwned: runId => runId === 'run-live',
-      requireQuiescence: false,
     })
 
     // #then
@@ -781,7 +775,7 @@ describe('recoverStaleRuns — options for the periodic sweep', () => {
     })
 
     // #when
-    await recoverStaleRuns(deps, {requireQuiescence: false, signal: controller.signal})
+    await recoverStaleRuns(deps, {signal: controller.signal})
 
     // #then the first run finished, the second was not started
     expect(mockTransitionRun).toHaveBeenCalledOnce()

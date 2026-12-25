@@ -18,6 +18,8 @@ import type {
   ExecuteRecoveryResult,
   ListBackupsResult,
   PreviewRecoveryResult,
+  StartRunResult,
+  StopRunResult,
   UpdateRequest,
   UpdateResult,
 } from './types.js'
@@ -2095,40 +2097,122 @@ describe('POST /recover — run attribution and signal plumbing', () => {
   })
 })
 
-describe('POST /recover \u2014 OpenCode instance disposer plumbing', () => {
-  it('hands the configured disposer and the process logger to the recovery executor', async () => {
+async function postRun(
+  app: ReturnType<typeof createApp>,
+  path: string,
+  body: string,
+  headers: Record<string, string> = {},
+) {
+  return app.request(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': String(new TextEncoder().encode(body).length),
+      ...headers,
+    },
+    body,
+  })
+}
+
+describe('POST /opencode/start and /opencode/stop', () => {
+  const TOKEN = `auth-token-${'z'.repeat(32)}`
+
+  function runs(results: {start?: StartRunResult; stop?: StopRunResult} = {}) {
+    return {
+      start: vi.fn(async () => results.start ?? ({ok: true} as const)),
+      stop: vi.fn(async () => results.stop ?? ({ok: true, server: 'stopped'} as const)),
+    }
+  }
+
+  it.each(['/opencode/start', '/opencode/stop'])('%s needs the control bearer', async path => {
     // #given
-    let captured: ExecuteRecoveryDeps | undefined
-    const executeRecoveryExecutor = vi.fn(async (_request: ExecuteRecoveryRequest, deps?: ExecuteRecoveryDeps) => {
-      captured = deps
-      return {kind: 'no-checkout'} satisfies ExecuteRecoveryResult
-    }) as ExecuteRecoveryExecutorFn & ReturnType<typeof vi.fn>
-    const instanceDisposer = vi.fn(async () => ({kind: 'disposed'}) as const)
-    const logger = {info: vi.fn(), warn: vi.fn(), error: vi.fn()}
-    const app = appWithoutAuth({executeRecoveryExecutor, instanceDisposer, logger})
+    const opencodeRuns = runs()
+    const app = appWithBearerAuth(TOKEN, {opencodeRuns})
+    const body = JSON.stringify({owner: 'fro-bot', repo: 'agent', runId: 'run-1'})
 
     // #when
-    await postRecover(app, {owner: 'fro-bot', repo: 'agent', token: VALID_TOKEN, fingerprint: 'abc'})
+    const anonymous = await postRun(app, path, body)
+    const authorized = await postRun(app, path, body, {Authorization: `Bearer ${TOKEN}`})
 
     // #then
-    expect(captured?.disposeInstance).toBe(instanceDisposer)
-    expect(captured?.logger).toBe(logger)
+    expect(anonymous.status).toBe(401)
+    expect(authorized.status).toBe(200)
+    expect(opencodeRuns.start.mock.calls.length + opencodeRuns.stop.mock.calls.length).toBe(1)
   })
 
-  it('passes no disposer when none is configured (route tests, legacy wiring)', async () => {
+  it('starts the run it is given, and stops by run id', async () => {
     // #given
-    let captured: ExecuteRecoveryDeps | undefined
-    const executeRecoveryExecutor = vi.fn(async (_request: ExecuteRecoveryRequest, deps?: ExecuteRecoveryDeps) => {
-      captured = deps
-      return {kind: 'no-checkout'} satisfies ExecuteRecoveryResult
-    }) as ExecuteRecoveryExecutorFn & ReturnType<typeof vi.fn>
-    const app = appWithoutAuth({executeRecoveryExecutor})
+    const opencodeRuns = runs()
+    const app = appWithoutAuth({opencodeRuns})
 
     // #when
-    await postRecover(app, {owner: 'fro-bot', repo: 'agent', token: VALID_TOKEN, fingerprint: 'abc'})
+    const started = await postRun(
+      app,
+      '/opencode/start',
+      JSON.stringify({owner: 'fro-bot', repo: 'agent', runId: 'run-1'}),
+    )
+    const stopped = await postRun(app, '/opencode/stop', JSON.stringify({runId: 'run-1'}))
 
     // #then
-    expect(captured?.disposeInstance).toBeUndefined()
+    expect(opencodeRuns.start).toHaveBeenCalledWith({owner: 'fro-bot', repo: 'agent', runId: 'run-1'})
+    expect(await started.json()).toEqual({ok: true})
+    expect(opencodeRuns.stop).toHaveBeenCalledWith('run-1')
+    expect(await stopped.json()).toEqual({ok: true, server: 'stopped'})
+  })
+
+  it.each([
+    [{ok: false, error: 'repository-busy', runId: 'run-9'}, 409],
+    [{ok: false, error: 'run-mismatch'}, 409],
+    [{ok: false, error: 'stopped'}, 409],
+    [{ok: false, error: 'no-checkout'}, 404],
+    [{ok: false, error: 'server-exited'}, 502],
+    [{ok: false, error: 'not-ready'}, 503],
+    [{ok: false, error: 'shutting-down'}, 503],
+    [{ok: false, error: 'prepare-failed'}, 500],
+    [{ok: false, error: 'server-start-failed', reason: 'plugin-gate'}, 500],
+    [{ok: false, error: 'permission-gate'}, 500],
+    [{ok: false, error: 'credential-missing'}, 500],
+    [{ok: false, error: 'model-config-invalid'}, 500],
+    [{ok: false, error: 'exit-unconfirmed'}, 500],
+  ] as const)('answers a start of %j with %i and the result as the body', async (result, status) => {
+    const app = appWithoutAuth({opencodeRuns: runs({start: result})})
+
+    const res = await postRun(app, '/opencode/start', JSON.stringify({owner: 'o', repo: 'r', runId: 'run-1'}))
+
+    expect(res.status).toBe(status)
+    expect(await res.json()).toEqual(result)
+  })
+
+  it('answers 500 when a stop could not confirm the exit', async () => {
+    const app = appWithoutAuth({opencodeRuns: runs({stop: {ok: false, error: 'exit-unconfirmed'}})})
+
+    const res = await postRun(app, '/opencode/stop', JSON.stringify({runId: 'run-1'}))
+
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ok: false, error: 'exit-unconfirmed'})
+  })
+
+  it.each([
+    ['/opencode/start', 'not json', 400, 'malformed-body'],
+    ['/opencode/start', 'null', 400, 'malformed-body'],
+    ['/opencode/start', JSON.stringify({repo: 'r', runId: 'run-1'}), 400, 'invalid-owner'],
+    ['/opencode/start', JSON.stringify({owner: '..', repo: 'r', runId: 'run-1'}), 400, 'invalid-owner'],
+    ['/opencode/start', JSON.stringify({owner: 'o', repo: 'a/b', runId: 'run-1'}), 400, 'invalid-repo'],
+    ['/opencode/start', JSON.stringify({owner: 'o', repo: 'r'}), 400, 'invalid-run-id'],
+    ['/opencode/start', JSON.stringify({owner: 'o', repo: 'r', runId: 'a b'}), 400, 'invalid-run-id'],
+    ['/opencode/start', JSON.stringify({pad: 'x'.repeat(5000)}), 413, 'body-too-large'],
+    ['/opencode/stop', JSON.stringify({}), 400, 'invalid-run-id'],
+    ['/opencode/stop', 'not json', 400, 'malformed-body'],
+  ])('refuses %s with body %j', async (path, body, status, error) => {
+    const opencodeRuns = runs()
+    const app = appWithoutAuth({opencodeRuns})
+
+    const res = await postRun(app, path, body)
+
+    expect(res.status).toBe(status)
+    expect(await res.json()).toEqual({ok: false, error})
+    expect(opencodeRuns.start).not.toHaveBeenCalled()
+    expect(opencodeRuns.stop).not.toHaveBeenCalled()
   })
 })
 

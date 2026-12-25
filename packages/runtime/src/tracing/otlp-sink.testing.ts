@@ -37,6 +37,10 @@ export interface SinkResponse {
   readonly delayMs?: number
   /** Never answer: the connection stays open until the sink stops, which destroys it. No timer is left running. */
   readonly hold?: boolean
+  /** Start the answer and never end it, a byte every 20 ms: the connection is never idle. `stop` ends it. */
+  readonly trickle?: boolean
+  /** Read the whole request, then close the connection without an answer. */
+  readonly reset?: boolean
 }
 
 export interface OtlpSink {
@@ -56,6 +60,8 @@ export interface OtlpSink {
 export interface OtlpSinkOptions {
   /** Decides the answer to request number `n` (from 1). Default: 200 with an empty JSON body. */
   readonly respond?: (n: number, request: Omit<SinkRequest, 'status'>) => SinkResponse
+  /** Listen on this port, to bring a stopped collector back where its sender still looks for it. Default: any free one. */
+  readonly port?: number
 }
 
 /** A loopback OTLP/HTTP collector that records every request and answers as scripted. */
@@ -91,6 +97,21 @@ export async function startOtlpSink(options: OtlpSinkOptions = {}): Promise<Otlp
       const answer = options.respond?.(count, seen) ?? {status: 200, body: '{}'}
       // Held: no answer and no timer; `stop` destroys the connection.
       if (answer.hold === true) return
+      if (answer.reset === true) {
+        requests.push({...seen, status: answer.status})
+        inFlight -= 1
+        res.socket?.destroy()
+        return
+      }
+      if (answer.trickle === true) {
+        requests.push({...seen, status: answer.status})
+        res.writeHead(answer.status, {'content-type': 'application/json'})
+        const tick = setInterval(() => {
+          if (!res.destroyed) res.write(' ')
+        }, 20)
+        res.on('close', () => clearInterval(tick))
+        return
+      }
       const finish = (): void => {
         requests.push({...seen, status: answer.status})
         res.writeHead(answer.status, {'content-type': 'application/json', ...answer.headers})
@@ -101,7 +122,7 @@ export async function startOtlpSink(options: OtlpSinkOptions = {}): Promise<Otlp
       else setTimeout(finish, answer.delayMs)
     })
   })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  await new Promise<void>(resolve => server.listen(options.port ?? 0, '127.0.0.1', resolve))
   const address = server.address()
   if (address == null || typeof address === 'string') throw new Error('OTLP sink did not bind a TCP port')
   return {
@@ -252,6 +273,25 @@ export function resolveHostToLoopback(host: string): () => void {
       if (typeof options === 'object' && options.all === true) callback(null, [{address: '127.0.0.1', family: 4}])
       else callback(null, '127.0.0.1', 4)
     })
+    return undefined
+  }
+  dns.lookup = patched as typeof dns.lookup
+  return () => {
+    dns.lookup = original
+  }
+}
+
+/** Makes looking `host` up fail as a name that does not exist, for this process. Returns the restore. */
+export function failHostLookup(host: string): () => void {
+  const original = dns.lookup
+  const patched = (hostname: string, ...rest: unknown[]): unknown => {
+    if (hostname !== host) return (original as (...args: unknown[]) => unknown)(hostname, ...rest)
+    const callback = rest.at(-1) as (...args: unknown[]) => void
+    const error = Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), {
+      code: 'ENOTFOUND',
+      syscall: 'getaddrinfo',
+    })
+    process.nextTick(() => callback(error))
     return undefined
   }
   dns.lookup = patched as typeof dns.lookup

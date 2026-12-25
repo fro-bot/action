@@ -73,7 +73,7 @@ function createCoordinationConfig(storeAdapter: Required<ObjectStoreAdapter>): C
 
 const clearConfirmation: ConfirmExpiredHolder = async () => ({
   kind: 'clear',
-  source: 'opencode-session-status',
+  source: 'workspace-server-stop',
   directory: '/workspace/repos/owner/repo',
   checkedAt: '2026-04-24T18:15:00.000Z',
 })
@@ -81,7 +81,7 @@ const clearConfirmation: ConfirmExpiredHolder = async () => ({
 function busyConfirmation(sessionIds: readonly string[]): RepoQuiescence {
   return {
     kind: 'busy',
-    source: 'opencode-session-status',
+    source: 'workspace-server-stop',
     directory: '/workspace/repos/owner/repo',
     checkedAt: '2026-04-24T18:15:00.000Z',
     sessionIds,
@@ -677,7 +677,7 @@ describe('forceReleaseStaleLock', () => {
     const unknown = await forceReleaseStaleLock(config, 'owner/repo', createLogger(), {
       confirmExpiredHolder: async () => ({
         kind: 'unknown',
-        source: 'opencode-session-status',
+        source: 'workspace-server-stop',
         directory: '/workspace/repos/owner/repo',
         reason: 'status-request-failed',
       }),

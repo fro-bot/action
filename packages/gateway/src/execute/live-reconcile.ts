@@ -18,14 +18,12 @@
 import type {OwnershipLedger, ReconcileLedgerOptions} from '@fro-bot/runtime'
 
 import {reconcileLedgerOnce} from '@fro-bot/runtime'
-import {DEFAULT_SETTLE_TIMEOUT_MS} from './settle-owned-sessions-v2.js'
 
 /**
- * Bound on one live-path reconcile pass, in milliseconds. The same budget teardown's settle gives its confirmation
- * pass: a server that is slow but still answers must not be turned into a pass that always times out, because a
- * child left `unknown` by every pass is never admitted by the drain.
+ * Bound on one live-path reconcile pass, in milliseconds. A server that is slow but still answers must not be turned
+ * into a pass that always times out, because a child left `unknown` by every pass is never admitted by the drain.
  */
-export const LIVE_RECONCILE_TIMEOUT_MS = DEFAULT_SETTLE_TIMEOUT_MS
+export const LIVE_RECONCILE_TIMEOUT_MS = 15_000
 
 /**
  * Runs one reconcile pass under `LIVE_RECONCILE_TIMEOUT_MS`. Never rejects. `isClosed` reports that the run no

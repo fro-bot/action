@@ -28,7 +28,7 @@
  * activity or a new notice during the wait ends it and drops the readings taken so far: they described the old evidence.
  *
  * Whatever never becomes quiet never admits: the run's hard deadline reports it incomplete. The stream is trusted as the
- * run's own record: a stream that is lost fails the run through the barrier, so a stream that is delivering is complete.
+ * run's own record: a stream that is lost fails the run, so a stream that is delivering is complete.
  * That is why no reply-delivery fence is needed: the follow-up turn's text arrives before its `execution.succeeded`.
  *
  * Not a state machine framework: a revision counter, an idle stamp, the notices seen, and one validation in flight.

@@ -1,14 +1,14 @@
 /**
  * Provider credentials for an OpenCode V2 spawn (fro-bot/agent#1992).
  *
- * V2 reads `auth.json` in exactly one place, the legacy-import migration, and a fresh per-spawn database bootstraps by
- * marking that migration applied without running it. So the supervisor supplies the credentials itself, and never
- * through the database:
+ * V2 reads `auth.json` in exactly one place, the legacy-import migration, and a fresh database bootstraps by marking
+ * that migration applied without running it. So the service supplies the credentials itself, and never through the
+ * database:
  *
  * 1. `parseAuthBlob` turns the root-only secret (the `{"<provider>":{"type":"api","key":"…"}}` blob the entrypoint
- *    reads) into typed entries, once, before any spawn.
+ *    reads) into typed entries, once, at boot.
  * 2. `prepareKeyFiles` writes one file per provider for each server start, and the spawn config references it as
- *    `{file:/abs/path}`. The supervisor removes the files when that server is gone.
+ *    `{file:/abs/path}`. The service removes the files when that server is gone.
  * 3. `verifyCredentialGate` refuses unless the model's provider has a key file, an inline setting or a connection.
  *
  * SECURITY INVARIANTS:
@@ -21,7 +21,8 @@
 
 import type {CredentialRequestOptions, CredentialResult, ProviderKeyEntryV2} from '@fro-bot/runtime/workspace-v2'
 import type {Logger} from './types.js'
-import {chmod, mkdir, chown as nodeChown, rm} from 'node:fs/promises'
+import {chmod, mkdir, mkdtemp, chown as nodeChown, rm} from 'node:fs/promises'
+import path from 'node:path'
 import {
   credentialFailure,
   modelProviderId,
@@ -51,7 +52,7 @@ const fail = credentialFailure
 const PROVIDER_ID_PATTERN = /^[\w.-]+$/
 
 /**
- * Where per-spawn key files live: beside the database directory, never inside it. The service creates it, so no path
+ * Where the runs' key files live: beside the database directory, never inside it. The service creates it, so no path
  * component is agent-writable.
  */
 export const WORKSPACE_OPENCODE_V2_KEY_DIR = '/var/lib/workspace-agent/opencode-v2-keys'
@@ -124,9 +125,9 @@ function errorCode(error: unknown): string {
 }
 
 /**
- * Writes the key files for the next server start. Everything under `baseDir` is removed first, so files a killed
- * service left are gone, and with no entries nothing else happens. The files are handed to the agent while their
- * directory is still closed to everyone but root, so no path the `chown` acts on can be swapped for a symlink.
+ * Writes the key files of one server start into a directory of their own, so removing them touches no other server's.
+ * With no entries nothing is created. The files are handed to the agent while their directory is still closed to
+ * everyone but root, so no path the `chown` acts on can be swapped for a symlink.
  */
 export async function prepareKeyFiles(options: PrepareKeyFilesOptions): Promise<CredentialResult<PreparedKeyFiles>> {
   const {
@@ -139,21 +140,24 @@ export async function prepareKeyFiles(options: PrepareKeyFilesOptions): Promise<
   } = options
   const writeFailed = (code: string): CredentialResult<never> =>
     fail('credential-provision-failed', `Could not write the provider key files (${code})`)
+  let runDirectory: string | undefined
   const discard = async (): Promise<void> => {
+    if (runDirectory === undefined) return
     try {
-      await rm(baseDir, {recursive: true, force: true})
+      await rm(runDirectory, {recursive: true, force: true})
     } catch (error) {
       logger.warn('opencode-server-v2: could not remove the provider key files', {code: errorCode(error)})
     }
   }
 
   try {
-    await rm(baseDir, {recursive: true, force: true})
     if (entries.length === 0) return {success: true, data: {keyFiles: {}, remove: discard}}
     await mkdir(baseDir, {recursive: true, mode: 0o711})
     // `mkdir` applies the umask; the mode the agent needs is exact.
     await chmod(baseDir, 0o711)
-    const written = await writeProviderKeyFilesV2({entries, baseDir, prefix: 'spawn-'})
+    runDirectory = await mkdtemp(path.join(baseDir, 'run-'))
+    await chmod(runDirectory, 0o711)
+    const written = await writeProviderKeyFilesV2({entries, baseDir: runDirectory, prefix: 'spawn-'})
     if (!written.success) {
       await discard()
       return writeFailed(written.error.kind === 'write-failed' ? written.error.code : written.error.kind)

@@ -468,7 +468,7 @@ describe('runOpenCodeCoreV2: draining', () => {
     await vi.advanceTimersByTimeAsync(20_000)
   })
 
-  it('fails with drain-timeout at the deadline and interrupts the unsettled child', async () => {
+  it('fails with drain-timeout at the deadline, leaving the child for the server stop', async () => {
     // #given — the child never ends
     const ledger = createOwnershipLedger()
     const controller = new AbortController()
@@ -483,9 +483,8 @@ describe('runOpenCodeCoreV2: draining', () => {
     // #then
     const error = failure(run)
     expect(error.kind).toBe('drain-timeout')
-    expect(run.interrupt).toHaveBeenCalledWith(expect.objectContaining({sessionId: CHILD}))
-    // the root is idle while it drains, so there is nothing to interrupt on it
-    expect(run.interrupt).not.toHaveBeenCalledWith(expect.objectContaining({sessionId: ROOT}))
+    // the caller stops the run's server: the core stops nothing itself
+    expect(run.interrupt).not.toHaveBeenCalled()
   })
 
   it('does not trip the inactivity timer while it waits on a quiet child', async () => {
@@ -665,7 +664,7 @@ describe('runOpenCodeCoreV2: the wait reason before the root has succeeded (#200
 })
 
 /** A run whose root has dispatched a background child and has not succeeded yet, so the reason is showing. */
-async function startWithPreSuccessChild(runId: string, options: {readonly stoppable: boolean}) {
+async function startWithPreSuccessChild(runId: string) {
   const ledger = createOwnershipLedger()
   const controller = new AbortController()
   const persisted: (readonly string[])[] = []
@@ -675,8 +674,6 @@ async function startWithPreSuccessChild(runId: string, options: {readonly stoppa
     runId,
     active: [CHILD],
     children: [CHILD],
-    // A child the server will not stop keeps the directory busy, so the barrier cannot confirm it quiet.
-    ...(options.stoppable ? {} : {interrupt: async () => ok({interrupted: true})}),
     onOwnershipChange: change => persisted.push(change.ownedSessionIds),
   })
   await vi.advanceTimersByTimeAsync(10)
@@ -700,46 +697,21 @@ describe('runOpenCodeCoreV2: the wait reason through teardown (#2007)', () => {
     ['the stream closes early', 'stream-ended', (run: ReturnType<typeof startWindowedRun>) => run.close()],
   ] as const
 
-  it.each(ENDINGS)(
-    'leaves no reason behind when %s and the barrier cannot confirm the directory quiet',
-    async (_label, kind, end) => {
-      // #given — a pre-success background child, with its reason showing
-      const {ledger, controller, run, persisted} = await startWithPreSuccessChild(`run-teardown-${kind}`, {
-        stoppable: false,
-      })
-      expect(toOperatorWaitReason(getWaitReason(`run-teardown-${kind}`))).toBe('awaiting-background-task')
+  it.each(ENDINGS)('leaves no reason behind when %s', async (_label, kind, end) => {
+    // #given — a pre-success background child, with its reason showing
+    const {ledger, controller, run, persisted} = await startWithPreSuccessChild(`run-teardown-${kind}`)
+    expect(toOperatorWaitReason(getWaitReason(`run-teardown-${kind}`))).toBe('awaiting-background-task')
 
-      // #when — the barrier gives up and marks the child unknown, which is a ledger mutation after the loop exited
-      end(run, controller)
-      await vi.advanceTimersByTimeAsync(30_000)
+    // #when
+    end(run, controller)
+    await vi.advanceTimersByTimeAsync(30_000)
 
-      // #then — the run rejects, quarantined, with the child still owned (unknown) and persisted; nothing reports
-      expect(failure(run).kind).toBe(kind)
-      expect(failure(run).quarantined).toBe(true)
-      expect(states(ledger)).toEqual({[CHILD]: 'unknown'})
-      expect(persisted.at(-1)).toEqual([CHILD])
-      expect(getWaitReason(`run-teardown-${kind}`)).toBeUndefined()
-    },
-  )
-
-  it.each(ENDINGS)(
-    'leaves no reason behind when %s and the barrier confirms termination',
-    async (_label, kind, end) => {
-      // #given
-      const {ledger, controller, run} = await startWithPreSuccessChild(`run-teardown-ok-${kind}`, {stoppable: true})
-      expect(toOperatorWaitReason(getWaitReason(`run-teardown-ok-${kind}`))).toBe('awaiting-background-task')
-
-      // #when
-      end(run, controller)
-      await vi.advanceTimersByTimeAsync(30_000)
-
-      // #then
-      expect(failure(run).kind).toBe(kind)
-      expect(failure(run).quarantined).toBe(false)
-      expect(states(ledger)).toEqual({[CHILD]: 'settled'})
-      expect(getWaitReason(`run-teardown-ok-${kind}`)).toBeUndefined()
-    },
-  )
+    // #then — the run rejects with the child still owned and persisted, and nothing reports a wait
+    expect(failure(run).kind).toBe(kind)
+    expect(states(ledger)).toEqual({[CHILD]: 'outstanding'})
+    expect(persisted.at(-1)).toEqual([CHILD])
+    expect(getWaitReason(`run-teardown-${kind}`)).toBeUndefined()
+  })
 })
 
 describe('runOpenCodeCoreV2: bounded reconcile passes', () => {
@@ -846,115 +818,6 @@ describe('runOpenCodeCoreV2: a notice queued into a busy child', () => {
     expect(run.outcome()).toBeUndefined()
     run.close()
     await vi.advanceTimersByTimeAsync(20_000)
-  })
-})
-
-/**
- * The root dispatches a child in the background, then halts before it ever reports a success. Cancelling the child
- * delivers a notice that makes the server start a successor root turn; `successor` says when, relative to the cancel.
- */
-async function haltWithChildRunning(
-  halt: (run: ReturnType<typeof startWindowedRun>) => void,
-  successor: {readonly afterMs: number; readonly stoppable: boolean},
-) {
-  const ledger = createOwnershipLedger()
-  let rootBusy = false
-  let rootInterrupts = 0
-  const run: ReturnType<typeof startWindowedRun> = startWindowedRun({
-    ownershipLedger: ledger,
-    children: [CHILD],
-    active: [CHILD],
-    activeReply: async (): Promise<Record<string, {readonly type: string}>> => ({
-      ...(rootBusy ? {[ROOT]: {type: 'running'}} : {}),
-      ...(run.activeSet.has(CHILD) ? {[CHILD]: {type: 'running'}} : {}),
-    }),
-    interrupt: async sessionId => {
-      if (sessionId === ROOT) {
-        rootInterrupts += 1
-        if (successor.stoppable) rootBusy = false
-        return ok({interrupted: true})
-      }
-      // Cancelling the child delivers its notice, which wakes the root a moment later.
-      run.activeSet.delete(CHILD)
-      setTimeout(() => {
-        rootBusy = true
-      }, successor.afterMs)
-      return ok({interrupted: true})
-    },
-  })
-  await vi.advanceTimersByTimeAsync(10)
-  run.emit(
-    frames.started(),
-    frames.toolStarted('subagent', 'call_dispatch'),
-    frames.toolCalled('call_dispatch', {description: 'bg child', prompt: 'work', background: true}),
-    frames.dispatch(CHILD),
-  )
-  await vi.advanceTimersByTimeAsync(10)
-  expect(states(ledger)).toEqual({[CHILD]: 'outstanding'})
-  halt(run)
-  await vi.advanceTimersByTimeAsync(20_000)
-  return {
-    run,
-    rootInterrupts: () => rootInterrupts,
-    startSuccessor: () => {
-      rootBusy = true
-    },
-  }
-}
-
-describe('runOpenCodeCoreV2: a halted root with background work outstanding', () => {
-  const HALTS = [
-    ['execution.failed', (run: ReturnType<typeof startWindowedRun>) => run.emit(frames.failed())],
-    [
-      'execution.interrupted by a user',
-      (run: ReturnType<typeof startWindowedRun>) => run.emit(frames.interrupted(ROOT, 'user')),
-    ],
-  ] as const
-
-  it.each(HALTS)(
-    'stops the successor root turn the child’s cancel wakes inside the window, on %s',
-    async (_label, halt) => {
-      // #given / #when — the root halts with the child running; the child's cancel wakes the root 200 ms later
-      const {run, rootInterrupts} = await haltWithChildRunning(halt, {afterMs: 200, stoppable: true})
-
-      // #then — the wake was seen in the window and interrupted, and the run released once the directory stayed quiet
-      expect(rootInterrupts()).toBeGreaterThanOrEqual(1)
-      expect(failure(run).quarantined).toBe(false)
-    },
-  )
-
-  it.each(HALTS)(
-    'quarantines on %s when the successor root turn cannot be stopped, and keeps interrupting through the hold',
-    async (_label, halt) => {
-      // #given / #when
-      const {run, rootInterrupts, startSuccessor} = await haltWithChildRunning(halt, {afterMs: 200, stoppable: false})
-
-      // #then
-      expect(failure(run).quarantined).toBe(true)
-      const interruptsAtQuarantine = rootInterrupts()
-
-      // #when — the server starts yet another successor turn during the hold
-      startSuccessor()
-      await vi.advanceTimersByTimeAsync(2_000)
-
-      // #then — the root is interrupted again
-      expect(rootInterrupts()).toBeGreaterThan(interruptsAtQuarantine)
-    },
-  )
-
-  it('has no fast path for a halted root that owns no background work: it still reads the directory', async () => {
-    // #given
-    const ledger = createOwnershipLedger()
-    const run = startWindowedRun({ownershipLedger: ledger})
-    await vi.advanceTimersByTimeAsync(10)
-
-    // #when
-    run.emit(frames.failed())
-    await vi.advanceTimersByTimeAsync(1_000)
-
-    // #then
-    expect(failure(run).quarantined).toBe(false)
-    expect(run.interrupt).not.toHaveBeenCalled()
   })
 })
 

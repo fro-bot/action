@@ -5,10 +5,13 @@
  * P14): Basic auth with a per-spawn password, an identical 401 body for every auth failure, `x-opencode-directory`
  * selecting the location, and an uncompressed SSE stream with a heartbeat comment. Requests use `http.request` for
  * precise connection control.
+ *
+ * Each request names its run; the proxy forwards it to that run's server, with that server's credential, and only for
+ * that run's repository directory.
  */
 
 import type {AddressInfo} from 'node:net'
-import type {Logger} from './types.js'
+import type {Logger, RunTarget} from './types.js'
 
 import {Buffer} from 'node:buffer'
 import http from 'node:http'
@@ -17,10 +20,12 @@ import net from 'node:net'
 import {V2_GATEWAY_ROUTES} from '@fro-bot/runtime/workspace-v2'
 import {afterEach, describe, expect, it} from 'vitest'
 
-import {createOpencodeProxyV2, isForwardableTarget} from './opencode-proxy-v2.js'
-import {createUpstreamCredentials} from './opencode-server-v2.js'
+import {createOpencodeProxyV2, isForwardableTarget, RUN_ID_HEADER} from './opencode-proxy-v2.js'
 
 const TOKEN = 'gateway-bearer-token-xyz'
+const RUN_ID = 'run-1'
+const DIRECTORY = '/workspace/repos/acme/widget'
+const OTHER_DIRECTORY = '/workspace/repos/acme/gadget'
 
 interface LogLine {
   readonly level: 'error' | 'info' | 'warn'
@@ -154,14 +159,20 @@ async function request(
   })
 }
 
-const BEARER = {authorization: `Bearer ${TOKEN}`}
+const AUTH = {authorization: `Bearer ${TOKEN}`}
+/** What the gateway sends with every request: its bearer and the run. */
+const BEARER = {...AUTH, [RUN_ID_HEADER]: RUN_ID}
 
 function basic(password: string): string {
   return `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`
 }
 
 /** A raw request: the request line is written exactly as given (absolute-form, `*` and unescaped bytes included). */
-async function raw(base: string, requestLine: string, headers: string[] = [`authorization: Bearer ${TOKEN}`]) {
+async function raw(
+  base: string,
+  requestLine: string,
+  headers: string[] = [`authorization: Bearer ${TOKEN}`, `${RUN_ID_HEADER}: ${RUN_ID}`],
+) {
   const parsed = new URL(base)
   return new Promise<{status: number; body: string}>((resolve, reject) => {
     const socket = net.connect(Number(parsed.port), parsed.hostname, () => {
@@ -184,16 +195,27 @@ describe('opencode-proxy-v2', () => {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
   })
 
-  async function setup(options: {password?: string; credentialed?: boolean; timeoutMs?: number} = {}) {
+  async function setup(options: {password?: string; starting?: boolean; timeoutMs?: number} = {}) {
     const upstream = await startUpstream(options.password ?? 'pw-one')
-    const credentials = createUpstreamCredentials()
-    if (options.credentialed !== false) credentials.set(() => basic(upstream.password))
+    const runs = new Map<string, RunTarget>()
+    /** A ready run on `upstream`, reading the password it holds now. */
+    const register = (runId: string, server: Upstream = upstream, directory: string = DIRECTORY): void => {
+      runs.set(runId, {
+        kind: 'ready',
+        url: server.url,
+        get authorization() {
+          return basic(server.password)
+        },
+        directory,
+      })
+    }
+    if (options.starting === true) runs.set(RUN_ID, {kind: 'starting'})
+    else register(RUN_ID)
     const {logger, lines} = makeLogger()
     const proxy = createOpencodeProxyV2({
       token: TOKEN,
-      upstreamUrl: upstream.url,
+      resolveRun: runId => runs.get(runId) ?? {kind: 'unknown'},
       logger,
-      credentials,
       timeoutMs: options.timeoutMs,
     })
     await proxy.listen(0, '127.0.0.1')
@@ -203,7 +225,7 @@ describe('opencode-proxy-v2', () => {
       proxy.server.closeAllConnections()
       await proxy.close()
     })
-    return {upstream, credentials, proxy, url, lines}
+    return {upstream, runs, register, proxy, url, lines}
   }
 
   it('turns the caller bearer into the server Basic credential and drops the bearer', async () => {
@@ -219,7 +241,7 @@ describe('opencode-proxy-v2', () => {
     expect(JSON.stringify(upstream.seen)).not.toContain(TOKEN)
   })
 
-  it('passes x-opencode-directory through untouched', async () => {
+  it('passes x-opencode-directory through untouched, and strips the run id header', async () => {
     // #given
     const {upstream, url} = await setup()
 
@@ -228,6 +250,7 @@ describe('opencode-proxy-v2', () => {
       path: '/api/session',
       headers: {...BEARER, 'x-opencode-directory': '%2Fworkspace%2Frepos%2Facme%2Fwidget'},
     })
+    expect(upstream.seen[0]?.headers).not.toHaveProperty(RUN_ID_HEADER)
 
     // #then the location the gateway chose is the location the server used
     expect((JSON.parse(reply.body) as {directory: string}).directory).toBe('%2Fworkspace%2Frepos%2Facme%2Fwidget')
@@ -287,39 +310,72 @@ describe('opencode-proxy-v2', () => {
     expect(serialized).not.toContain('pw-one')
   })
 
-  it('answers 503 and forwards nothing while no server is ready', async () => {
-    // #given a proxy whose server has not published a credential yet
-    const {upstream, url} = await setup({credentialed: false})
+  it('answers 503 and forwards nothing while the run has no ready server yet', async () => {
+    // #given a run whose server is still starting
+    const {upstream, url} = await setup({starting: true})
 
     // #when
     const reply = await request(url, {path: '/api/session/active', headers: BEARER})
 
-    // #then a request is never sent unauthenticated to a server that is not the current one
+    // #then
     expect(reply.status).toBe(503)
-    expect(reply.body).toBe('Service Unavailable\n')
+    expect(reply.headers['x-fro-bot-proxy-error']).toBe('server-starting')
     expect(upstream.seen).toHaveLength(0)
   })
 
-  it('uses the new password for the next request after a respawn', async () => {
-    // #given a ready server, then a respawn that rotates the password in the holder
-    const {upstream, credentials, url} = await setup({password: 'pw-one'})
+  it.each([
+    ['no run id header', {}, 400, 'run-id-required'],
+    ['a run id that is not an identifier', {[RUN_ID_HEADER]: 'run 1;x'}, 400, 'run-id-required'],
+    ['a run that was never started, or has ended', {[RUN_ID_HEADER]: 'run-earlier'}, 410, 'run-not-found'],
+    ['a run whose server died', {[RUN_ID_HEADER]: 'run-dead'}, 502, 'server-exited'],
+  ] as const)('refuses %s and forwards nothing', async (_label, headers, status, error) => {
+    // #given one ready run and one whose server died
+    const {upstream, runs, url} = await setup()
+    runs.set('run-dead', {kind: 'exited'})
+
+    // #when
+    const reply = await request(url, {path: '/api/session/active', headers: {...AUTH, ...headers}})
+
+    // #then the caller can tell each apart, and no server was sent a credential
+    expect(reply.status).toBe(status)
+    expect(reply.headers['x-fro-bot-proxy-error']).toBe(error)
+    expect(upstream.seen).toHaveLength(0)
+  })
+
+  it('sends each run to its own server with that server credential', async () => {
+    // #given two runs on two servers
+    const {upstream, register, url} = await setup({password: 'pw-one'})
+    const second = await startUpstream('pw-two')
+    cleanups.push(async () => second.close())
+    register('run-2', second, OTHER_DIRECTORY)
+
+    // #when
+    await request(url, {path: '/api/session/active', headers: BEARER})
+    await request(url, {path: '/api/session/active', headers: {...AUTH, [RUN_ID_HEADER]: 'run-2'}})
+
+    // #then
+    expect(upstream.seen.map(entry => entry.headers.authorization)).toEqual([basic('pw-one')])
+    expect(second.seen.map(entry => entry.headers.authorization)).toEqual([basic('pw-two')])
+  })
+
+  it('reads the run credential on every request', async () => {
+    // #given a ready run, then a password that changes behind the proxy
+    const {upstream, url} = await setup({password: 'pw-one'})
     expect((await request(url, {path: '/api/session/active', headers: BEARER})).status).toBe(200)
-    credentials.clear()
     upstream.password = 'pw-two'
-    credentials.set(() => basic('pw-two'))
 
     // #when
     const reply = await request(url, {path: '/api/session/active', headers: BEARER})
 
-    // #then the proxy read the holder again and the request succeeds
+    // #then
     expect(reply.status).toBe(200)
     expect(upstream.seen.at(-1)?.headers.authorization).toBe(basic('pw-two'))
   })
 
   it('reports an upstream 401 as an authentication failure, not as a missing server or a bad bearer', async () => {
-    // #given a holder that is stale: the server was respawned and the holder was not updated
-    const {upstream, credentials, url, lines} = await setup({password: 'pw-one'})
-    credentials.set(() => basic('pw-one'))
+    // #given a credential the server does not hold
+    const {upstream, runs, url, lines} = await setup({password: 'pw-one'})
+    runs.set(RUN_ID, {kind: 'ready', url: upstream.url, authorization: basic('pw-one'), directory: DIRECTORY})
     upstream.password = 'pw-rotated'
 
     // #when
@@ -332,6 +388,115 @@ describe('opencode-proxy-v2', () => {
     const failure = lines.find(line => line.message.includes('rejected the credential'))
     expect(failure?.level).toBe('error')
     expect(JSON.stringify(lines)).not.toContain('pw-one')
+  })
+
+  describe("the run's repository directory", () => {
+    const ENCODED = encodeURIComponent(DIRECTORY)
+
+    it.each([
+      ['the header, raw', '/api/shell', {'x-opencode-directory': DIRECTORY}],
+      ['the header, percent-encoded', '/api/shell', {'x-opencode-directory': ENCODED}],
+      ['the directory query', `/api/session?directory=${ENCODED}`, {}],
+      ['the location query', `/api/shell?location[directory]=${ENCODED}`, {}],
+    ])('forwards a request that names its own directory in %s', async (_label, path, headers) => {
+      // #given
+      const {upstream, url} = await setup()
+
+      // #when
+      const reply = await request(url, {path, headers: {...BEARER, ...headers}})
+
+      // #then
+      expect(reply.status).toBe(200)
+      expect(upstream.seen).toHaveLength(1)
+    })
+
+    it.each([
+      ['the header', '/api/shell', {'x-opencode-directory': OTHER_DIRECTORY}],
+      ['the header, percent-encoded', '/api/shell', {'x-opencode-directory': encodeURIComponent(OTHER_DIRECTORY)}],
+      ['the header, a path under its own', '/api/shell', {'x-opencode-directory': `${DIRECTORY}/sub`}],
+      ['the header, a traversal', '/api/shell', {'x-opencode-directory': `${DIRECTORY}/../gadget`}],
+      ['the header, the repos root', '/api/event', {'x-opencode-directory': '/workspace/repos'}],
+      ['the directory query', `/api/session?directory=${OTHER_DIRECTORY}`, {}],
+      ['the location query', `/api/shell?location[directory]=${OTHER_DIRECTORY}`, {}],
+      ['an encoded location query key', `/api/shell?location%5Bdirectory%5D=${OTHER_DIRECTORY}`, {}],
+      [
+        'a second location query',
+        `/api/shell?location[directory]=${ENCODED}&location[directory]=${OTHER_DIRECTORY}`,
+        {},
+      ],
+      ['an empty location query', '/api/shell?location[directory]=', {}],
+      [
+        'the query, with its own directory in the header',
+        `/api/shell?location[directory]=${OTHER_DIRECTORY}`,
+        {'x-opencode-directory': ENCODED},
+      ],
+    ])('refuses another directory in %s and never calls the server', async (_label, path, headers) => {
+      // #given
+      const {upstream, url} = await setup()
+
+      // #when
+      const reply = await request(url, {path, headers: {...BEARER, ...headers}})
+
+      // #then
+      expect(reply.status).toBe(400)
+      expect(reply.headers['x-fro-bot-proxy-error']).toBe('directory-not-allowed')
+      expect(upstream.seen).toHaveLength(0)
+    })
+
+    const create = async (url: string, body: string) =>
+      request(url, {
+        method: 'POST',
+        path: '/api/session',
+        headers: {...BEARER, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body))},
+        body,
+      })
+
+    it.each([
+      ['its own directory', JSON.stringify({location: {directory: DIRECTORY}, title: 'x'})],
+      ['no location', JSON.stringify({title: 'x'})],
+    ])('forwards a session create that names %s', async (_label, body) => {
+      // #given
+      const {upstream, url} = await setup()
+
+      // #when
+      const reply = await create(url, body)
+
+      // #then
+      expect(reply.status).toBe(200)
+      expect(upstream.seen[0]?.body).toBe(body)
+      expect(upstream.seen[0]?.headers['content-type']).toBe('application/json')
+    })
+
+    it.each([
+      ['another directory', JSON.stringify({location: {directory: OTHER_DIRECTORY}})],
+      ['a location with more than a directory', JSON.stringify({location: {directory: DIRECTORY, workspaceID: 'w'}})],
+      ['a location that is not an object', JSON.stringify({location: null})],
+      ['a body that is not an object', '[]'],
+      ['a body that is not JSON', 'location[directory]=/etc'],
+      ['a body over the limit', JSON.stringify({title: 'x'.repeat(100_000)})],
+    ])('refuses a session create with %s and never calls the server', async (_label, body) => {
+      // #given
+      const {upstream, url} = await setup()
+
+      // #when
+      const reply = await create(url, body)
+
+      // #then
+      expect(reply.status).toBe(400)
+      expect(reply.headers['x-fro-bot-proxy-error']).toBe('directory-not-allowed')
+      expect(upstream.seen).toHaveLength(0)
+    })
+
+    it('forwards only what it checked, so a repeated key cannot name a second directory', async () => {
+      // #given a body whose first location a different parser might prefer
+      const {upstream, url} = await setup()
+
+      // #when
+      await create(url, `{"location":{"directory":"${OTHER_DIRECTORY}"},"location":{"directory":"${DIRECTORY}"}}`)
+
+      // #then
+      expect(upstream.seen[0]?.body).toBe(JSON.stringify({location: {directory: DIRECTORY}}))
+    })
   })
 
   it('answers 502 when the server is not listening', async () => {
@@ -563,7 +728,7 @@ describe('opencode-proxy-v2', () => {
 
     it('answers 404 for a route outside the allowlist while no server is ready, and still asks for the bearer first', async () => {
       // #given
-      const {upstream, url} = await setup({credentialed: false})
+      const {upstream, url} = await setup({starting: true})
 
       // #when
       const noBearer = await request(url, {path: '/api/credential'})
@@ -651,7 +816,9 @@ describe('opencode-proxy-v2', () => {
   describe('teardown logging', () => {
     it('logs an interrupt with the session id, the status the caller saw, and no directory', async () => {
       // #given
-      const {url, lines} = await setup()
+      const {register, url, lines} = await setup()
+
+      register(RUN_ID, undefined, '/workspace/repos/secret-org/secret-repo')
 
       // #when
       await request(url, {

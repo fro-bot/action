@@ -8,7 +8,7 @@
 import type {BackupsDeps} from './backups.js'
 import type {CloneHandlerDeps, CloneHandlerResult} from './clone.js'
 import type {InspectHandlerDeps, InspectHandlerResult} from './inspect.js'
-import type {InstanceDisposer} from './opencode-instance-v2.js'
+import type {OpencodeRunsV2} from './opencode-server-v2.js'
 import type {ExecuteRecoveryDeps, PreviewRecoveryDeps} from './recover.js'
 import type {
   BackupsValidationFailure,
@@ -27,6 +27,9 @@ import type {
   PreviewRecoveryResult,
   PreviewRecoveryValidationFailure,
   ReadyzResponse,
+  RunValidationFailure,
+  StartRunResult,
+  StopRunResult,
   UpdateRequest,
   UpdateResult,
   UpdateValidationFailure,
@@ -36,7 +39,7 @@ import type {UpdateHandlerDeps} from './update.js'
 import {Buffer} from 'node:buffer'
 import {timingSafeEqual} from 'node:crypto'
 
-import {Hono} from 'hono'
+import {Hono, type Context} from 'hono'
 import {deleteBackup, isValidRunId, listBackups} from './backups.js'
 import {executeClone, scrubCredentials} from './clone.js'
 import {inspectCheckout} from './inspect.js'
@@ -184,6 +187,23 @@ function statusForExecuteRecoveryResult(result: ExecuteRecoveryResult): 200 | 40
   return 503
 }
 
+/**
+ * `ok` → 200. 409: another run holds the repository, or the run id is in another state. 404: no checkout (as `/inspect`).
+ * 502: this run's server died. 503: the service cannot accept a start. 500: the server could not be started.
+ */
+function statusForStartRunResult(result: StartRunResult): 200 | 404 | 409 | 500 | 502 | 503 {
+  if (result.ok) return 200
+  if (result.error === 'repository-busy' || result.error === 'run-mismatch' || result.error === 'stopped') return 409
+  if (result.error === 'no-checkout') return 404
+  if (result.error === 'server-exited') return 502
+  if (result.error === 'not-ready' || result.error === 'shutting-down') return 503
+  return 500
+}
+
+function statusForStopRunResult(result: StopRunResult): 200 | 500 {
+  return result.ok ? 200 : 500
+}
+
 /** `ok` → 200; `failed` (an unreadable quarantine directory, or an unexpected fs error) → 503 — transient, safe to retry. */
 function statusForListBackupsResult(result: ListBackupsResult): 200 | 503 {
   return result.kind === 'ok' ? 200 : 503
@@ -227,11 +247,12 @@ function isSimplePathSegment(id: string): boolean {
 }
 
 /**
- * OpenCode readiness state shared between the lifecycle and the server.
- * - starting: not yet ready (initial boot or mid-respawn transition)
- * - ready: OpenCode HTTP server is accepting connections
- * - down: terminal failure (unmanaged / unexpected)
- * - degraded: retries exhausted; clone API still alive, /readyz returns 503
+ * Whether a run's server can be started, shared between the run holder and the server. No OpenCode process exists
+ * until a start.
+ * - starting: boot is not finished
+ * - ready: a start can be accepted
+ * - down: the service is stopping, or boot failed unexpectedly
+ * - degraded: the config or credential blob is broken; clone API still alive, /readyz returns 503
  */
 export type OpencodeStatus = 'starting' | 'ready' | 'down' | 'degraded'
 
@@ -285,13 +306,9 @@ export interface ServerDeps {
     readonly caBundlePath?: string
     readonly proxy?: {readonly https: string; readonly noProxy?: string}
   }
-  /**
-   * Disposes OpenCode's cached instance for a directory, run best-effort after every successful
-   * `/recover` (the manual flow and the automatic one both land here). Built once in `main.ts`
-   * against the loopback OpenCode upstream. When absent, `/recover` simply skips it.
-   */
-  readonly instanceDisposer?: InstanceDisposer
-  /** OpenCode server readiness reference. When absent, opencode field is omitted from /healthz. */
+  /** Starts and stops the per-run OpenCode servers. When absent, the `/opencode/*` routes do not exist. */
+  readonly opencodeRuns?: Pick<OpencodeRunsV2, 'start' | 'stop'>
+  /** Whether a start can be accepted. When absent, opencode field is omitted from /healthz. */
   readonly opencodeStatus?: OpencodeStatusRef
   /**
    * The OpenCode version this image runs, reported on /healthz and /readyz so the gateway can choose its run loop
@@ -338,7 +355,7 @@ export function createApp(deps: ServerDeps): Hono {
     deleteBackupExecutor = deleteBackup,
     updateNetworkConfig,
     logger,
-    instanceDisposer,
+    opencodeRuns,
     opencodeStatus,
     opencodeVersion,
     proxyListening,
@@ -717,11 +734,7 @@ export function createApp(deps: ServerDeps): Hono {
     // The gateway's HTTP call has its own deadline; when the CLIENT disconnects (or its own request
     // times out), this propagates as an abort — honored by executeRecovery up to the quarantine
     // rename, ignored from there on (executeRecovery's own documented contract).
-    const result = await executeRecoveryExecutor(request, {
-      signal: c.req.raw.signal,
-      disposeInstance: instanceDisposer,
-      logger,
-    })
+    const result = await executeRecoveryExecutor(request, {signal: c.req.raw.signal})
     return c.json(result, statusForExecuteRecoveryResult(result))
   })
 
@@ -772,6 +785,48 @@ export function createApp(deps: ServerDeps): Hono {
     const result = await deleteBackupExecutor(owner, repo, id)
     return c.json(result, statusForDeleteBackupResult(result))
   })
+
+  if (opencodeRuns !== undefined) {
+    const invalid = (error: RunValidationFailure['error']): RunValidationFailure => ({ok: false, error})
+
+    /** The JSON object of a start or stop request, or the refusal. */
+    const readRunBody = async (
+      c: Context,
+    ): Promise<{readonly raw: Record<string, unknown>} | {readonly refused: Response}> => {
+      const contentLength = Number.parseInt(c.req.header('content-length') ?? '', 10)
+      if (Number.isNaN(contentLength) || contentLength > MAX_BODY_BYTES) {
+        return {refused: c.json(invalid('body-too-large'), 413)}
+      }
+      const body: unknown = await c.req.json().catch(() => null)
+      if (typeof body !== 'object' || body === null) return {refused: c.json(invalid('malformed-body'), 400)}
+      return {raw: body as Record<string, unknown>}
+    }
+
+    // POST /opencode/start — start the OpenCode server of one run; answers when it is ready. A caller that gives up
+    // does not cancel the start: it stops the run.
+    app.post('/opencode/start', async c => {
+      const read = await readRunBody(c)
+      if ('refused' in read) return read.refused
+      const owner = sanitizeOwner(read.raw.owner)
+      if (owner === null) return c.json(invalid('invalid-owner'), 400)
+      const repo = sanitizeRepo(read.raw.repo)
+      if (repo === null) return c.json(invalid('invalid-repo'), 400)
+      const {runId} = read.raw
+      if (!isValidRunId(runId)) return c.json(invalid('invalid-run-id'), 400)
+      const result = await opencodeRuns.start({owner, repo, runId})
+      return c.json(result, statusForStartRunResult(result))
+    })
+
+    // POST /opencode/stop — stop a run's server; answers once its process has exited.
+    app.post('/opencode/stop', async c => {
+      const read = await readRunBody(c)
+      if ('refused' in read) return read.refused
+      const {runId} = read.raw
+      if (!isValidRunId(runId)) return c.json(invalid('invalid-run-id'), 400)
+      const result = await opencodeRuns.stop(runId)
+      return c.json(result, statusForStopRunResult(result))
+    })
+  }
 
   // 404 for unknown routes
   app.notFound(c => {

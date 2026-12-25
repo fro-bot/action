@@ -8,7 +8,7 @@
 # Port model (enforced by main.ts + compose, not published here):
 #   - 9100 (Hono API: /healthz, /clone) — sandbox-net reachable
 #   - 9200 (OpenCode bearer-token proxy) — sandbox-net reachable (gateway attaches here)
-#   - 54321 (raw OpenCode server) — loopback (127.0.0.1) ONLY, never exposed
+#   - one raw OpenCode server per run, on a free loopback (127.0.0.1) port, never exposed
 #
 # OPENCODE_VERSION is an optional build argument that defaults to the V2 version in
 # packages/runtime/src/shared/opencode-v2-pin.json. A Docker ARG default cannot be
@@ -237,7 +237,7 @@ FROM version-gate AS runtime
 WORKDIR /app
 
 # Pinned tool versions (track the runtime constants noted in the header).
-ARG SYSTEMATIC_VERSION=3.45.0
+ARG SYSTEMATIC_VERSION=3.46.0
 
 # System packages come from the base image's Alpine 3.24 branch and are not
 # pinned: the branch index drops older versions, so exact pins would break the
@@ -351,7 +351,7 @@ RUN set -euo pipefail \
 # Systematic installs at SYSTEMATIC_VERSION (declared above), and the versions must equal DEFAULT_SYSTEMATIC_VERSION
 # and FRO_BOT_PLUGIN_VERSION in packages/runtime/src/shared/constants.ts; deploy/scripts/workspace-v2-image.test.mjs
 # keeps them in step, and the plugin gate refuses a server whose plugins differ from what the workspace expects.
-ARG FRO_BOT_PLUGIN_VERSION=0.3.20
+ARG FRO_BOT_PLUGIN_VERSION=0.3.21
 COPY deploy/scripts/install-opencode-v2-plugins.sh /usr/local/lib/workspace-scripts/install-opencode-v2-plugins.sh
 RUN sh /usr/local/lib/workspace-scripts/install-opencode-v2-plugins.sh \
       "@fro.bot/systematic@${SYSTEMATIC_VERSION}" \

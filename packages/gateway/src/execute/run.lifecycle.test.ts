@@ -1815,8 +1815,11 @@ describe('launchWork — in-memory sink tests', () => {
 
     // #then — task enqueued (FIFO gate)
     expect(queue.enqueue).toHaveBeenCalledOnce()
-    // #and — tryAcquire NOT consulted (pending work has priority)
-    expect(tryAcquireFn).not.toHaveBeenCalled()
+    // #and — the disposition did not consult tryAcquire (pending work has priority): it is asked only once the task
+    // is queued, to start the oldest one if the channel has no run
+    expect(vi.mocked(queue.enqueue).mock.invocationCallOrder[0]).toBeLessThan(
+      tryAcquireFn.mock.invocationCallOrder[0] as number,
+    )
   })
 
   // ── No Discord dependency ──────────────────────────────────────────────────

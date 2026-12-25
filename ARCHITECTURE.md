@@ -267,7 +267,7 @@ Per-repo S3 conditional-write locks (`If-None-Match` / `If-Match`) built by `get
 - With S3 configured, a lock error fails the Action closed; a contended Action exits 0 as `skipped`; a run without the lock never persists session state.
 - Ordinary renewal and release are guarded by the lock's ETag (`If-Match`). Adopting a renewal whose result was lost, and ownership-based cleanup (the gateway's release retry, the post hook's delete), check the acquisition instead: holder id, job or run id and the per-acquisition `acquisition_token`. A record without a token is never adopted.
 - The Action holder id stays `action:<runId>:<attempt>`; older agent versions match exactly that shape. The job identity rides in `holder_job`.
-- The gateway corroborates every expired lease before replacing it (`ConfirmExpiredHolder` `clear`, via `packages/gateway/src/execute/repo-quiescence-v2.ts`). Only the Action reclaims an expired lease directly, and only from an Action holder (`reclaimableWithoutConfirmation`). This is snapshot corroboration, not fencing.
+- The gateway corroborates every expired lease before replacing it (`ConfirmExpiredHolder` `clear`, via `packages/gateway/src/execute/repo-quiescence.ts`, which stops the server of the run the lock names). Only the Action reclaims an expired lease directly, and only from an Action holder (`reclaimableWithoutConfirmation`). This is snapshot corroboration, not fencing.
 
 > See also: [Execution Lifecycle](docs/wiki/Execution%20Lifecycle.md#s3-conditional-write-locks-gateway-repojson-action-actionjson)
 
@@ -276,7 +276,7 @@ Per-repo S3 conditional-write locks (`If-None-Match` / `If-Match`) built by `get
 `runMention` creates a per-run `OwnershipLedger` (`packages/runtime/src/agent/ownership-ledger.ts`) for `runOpenCodeCoreV2` (`packages/gateway/src/execute/run-core-v2.ts`), keyed on child session id (never job id). Entries are `outstanding`, `settled`, or `unknown`, and `unknown` blocks both `isDrainComplete()` and `isPersistenceSafe()`.
 
 - Root `session.idle` with a non-empty ledger enters drain. The drain-completion gate (`execute/drain-completion-v2.ts`) releases the run only when the ledger is drained, every queued notice has been delivered, root idle evidence is current, and the run's directory has stayed quiet. Reconciliation settles tracked entries only; it never adopts.
-- Teardown settles through `settleOwnedSessionsV2`; an unconfirmed root or child means `quarantined` (held lock, no slot hand-off).
+- Each run has its own OpenCode server, started after the repo lock is taken. Every way out stops it, and the lock is released only after the stop is confirmed (`execute/run-server.ts`); an unconfirmed stop means `quarantined` (held lock, no slot hand-off, the stop retried).
 - The `@fro.bot/opencode-plugin` guard refuses every `subagent` resume on the workspace server, so each background job has its own child session.
 - A run is admitted only when the workspace's `/readyz` `opencodeVersion` is major 2 or higher; the image refuses to build or start on anything else.
 

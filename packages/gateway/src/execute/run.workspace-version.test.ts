@@ -50,7 +50,7 @@ describe('run: workspace OpenCode version gate', () => {
 
     // #then the V2 loop runs with a V2 client and a form directory
     expect(mockRunOpenCodeCoreV2).toHaveBeenCalledOnce()
-    expect(attachOpencodeV2).toHaveBeenCalledWith('http://workspace:9200', 'secret-bearer-token')
+    expect(attachOpencodeV2).toHaveBeenCalledWith('http://workspace:9200', 'secret-bearer-token', expect.any(String))
     const params = mockRunOpenCodeCoreV2.mock.calls[0]?.[0]
     expect(params).toMatchObject({client: {kind: 'v2-client'}, directory: '/workspace/repos/acme/widget'})
     expect(params?.runId).toBeDefined()

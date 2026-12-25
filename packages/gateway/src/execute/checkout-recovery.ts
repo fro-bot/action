@@ -3,7 +3,8 @@
  *
  * When `update` refuses a checkout as `dirty` and the run still holds the repo lock, `run.ts` asks
  * this module to preserve-and-replace it through the same workspace routes the manual
- * `/fro-bot recover-checkout` flow uses: check the workspace is quiet, preview, then recover. The
+ * `/fro-bot recover-checkout` flow uses: preview, then recover. No OpenCode server runs on the
+ * checkout then: the run holds the repo lock and has not started its own (`run-server.ts`). The
  * result is a closed union that tells `run.ts` what it may SAY about the checkout afterwards:
  *
  * - `recovered`: the workspace confirmed the swap; the previous checkout is backup `backupId`.
@@ -31,7 +32,6 @@ import type {
   PreviewRecoveryWorkspaceError,
   RetentionUsage,
 } from '../workspace-api/types.js'
-import type {RepoQuiescenceChecker} from './repo-quiescence.js'
 
 // Re-exported: the pure budget sum lives in recovery-budget.ts so config.ts can use it without this module's graph.
 export {totalRecoveryBudgetMs} from './recovery-budget.js'
@@ -69,7 +69,6 @@ export type ListBackupsFn = (
 ) => Promise<Result<ListBackupsResult, ListBackupsWorkspaceError>>
 
 export interface CheckoutRecoveryDeps {
-  readonly checkRepoQuiescence: RepoQuiescenceChecker
   readonly previewRecovery: PreviewRecoveryFn
   readonly recover: RecoverFn
   readonly listBackups: ListBackupsFn
@@ -93,8 +92,6 @@ export interface AutoRecoverRequest {
 export type RecoveryDeclineReason =
   | 'budget-insufficient'
   | 'token-unavailable'
-  | 'workspace-busy'
-  | 'workspace-unknown'
   | 'preview-unavailable'
   | 'preview-not-ok'
   | 'size-incomplete'
@@ -280,7 +277,7 @@ async function lookUpOwnBackup(
 }
 
 /**
- * Runs the quiescence gate, preview and recover for one dirty refusal. Never throws: a throwing
+ * Runs preview and recover for one dirty refusal. Never throws: a throwing
  * dependency is classified by the step it broke (before recover: declined; recover itself: ambiguous).
  */
 export async function tryAutoRecoverDirtyCheckout(
@@ -295,18 +292,6 @@ export async function tryAutoRecoverDirtyCheckout(
   if (request.remainingBudgetMs < request.requiredBudgetMs) {
     return finish({kind: 'declined', reason: 'budget-insufficient'})
   }
-
-  // Preparation is not wired to the operator cancel signal (deferred), so this signal never aborts;
-  // the checker applies its own timeout (`REPO_QUIESCENCE_TIMEOUT_MS`). A throwing checker is
-  // `unknown`: fail closed.
-  let quiescence: Awaited<ReturnType<RepoQuiescenceChecker>> | undefined
-  try {
-    quiescence = await deps.checkRepoQuiescence({repo: request.repoSlug, signal: new AbortController().signal})
-  } catch {
-    quiescence = undefined
-  }
-  if (quiescence?.kind === 'busy') return finish({kind: 'declined', reason: 'workspace-busy'})
-  if (quiescence?.kind !== 'clear') return finish({kind: 'declined', reason: 'workspace-unknown'})
 
   let preview: PreviewDecision
   try {
