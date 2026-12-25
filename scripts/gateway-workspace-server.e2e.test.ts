@@ -71,6 +71,8 @@ const hasBinary = BINARY !== undefined && BINARY !== '' && existsSync(BINARY)
 const GATEWAY_BEARER = 'e2e-gateway-bearer'
 /** A prompt containing this is not answered until the test says so, which leaves the turn in flight. */
 const HOLD_TEXT = 'HOLD-THE-TURN'
+/** A prompt containing this starts the provider's background shell job, then is held like `HOLD_TEXT`. */
+const SHELL_TEXT = 'RUN-A-BACKGROUND-JOB'
 const ANSWER = 'the service answered'
 
 const cleanups: (() => Promise<void> | void)[] = []
@@ -110,6 +112,7 @@ function isProcessAlive(pid: number): boolean {
 async function startProvider() {
   let requests = 0
   let held: (() => void)[] = []
+  let shellCommand = ''
   const chunk = (delta: Record<string, unknown>, finish: string | null = null): string =>
     `data: ${JSON.stringify({
       id: 'c',
@@ -142,7 +145,19 @@ async function startProvider() {
         res.write(chunk({}, 'stop'))
         res.end('data: [DONE]\n\n')
       }
-      if ((body.tools?.length ?? 0) > 0 && asked.includes(HOLD_TEXT)) held.push(answer)
+      const shellRan = (body.messages ?? []).some(message => message.role === 'tool')
+      if ((body.tools?.length ?? 0) > 0 && asked.includes(SHELL_TEXT) && !shellRan) {
+        const args = JSON.stringify({command: shellCommand, background: true})
+        res.write(
+          chunk({
+            tool_calls: [{index: 0, id: 'call_shell', type: 'function', function: {name: 'shell', arguments: args}}],
+          }),
+        )
+        res.write(chunk({}, 'tool_calls'))
+        res.end('data: [DONE]\n\n')
+        return
+      }
+      if ((body.tools?.length ?? 0) > 0 && (asked.includes(HOLD_TEXT) || asked.includes(SHELL_TEXT))) held.push(answer)
       else answer()
     })
   })
@@ -155,6 +170,10 @@ async function startProvider() {
   return {
     baseURL: `http://127.0.0.1:${port}/v1`,
     requests: () => requests,
+    /** The command `SHELL_TEXT` runs as a background job. */
+    backgroundShell: (command: string) => {
+      shellCommand = command
+    },
     /** Answer every held request still open. */
     answerHeld: () => {
       const answers = held
@@ -489,6 +508,31 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
     const next = await launch(deps, 'widget', 'say hello')
     await next.done
     expect(next.answer()).toContain(ANSWER)
+  }, 90_000)
+
+  // Nothing stops a shell for a server that was killed: its own teardown has to, before the lock lets another run in.
+  it('leaves no shell behind when only its server is killed: the job writes nothing once the lock is free', async () => {
+    // #given a turn in flight with a background job that writes a marker after a delay
+    const {deps, store} = makeGateway(service)
+    const checkout = path.join(e2eCheckouts.root as string, 'acme', 'widget')
+    const started = path.join(checkout, 'shell-started')
+    const marker = path.join(checkout, 'shell-marker')
+    const delayMs = 8_000
+    service.provider.backgroundShell(`touch ${started} && sleep ${delayMs / 1000} && touch ${marker}`)
+    const requests = service.provider.requests()
+    const run = await launch(deps, 'widget', SHELL_TEXT)
+    // The model is asked again once the shell tool has returned, with the job still running.
+    await until(() => service.provider.requests() >= requests + 2 && existsSync(started), 'the background job')
+
+    // #when only the server is killed, not its process group
+    process.kill(service.pids.at(-1) as number, 'SIGKILL')
+    await run.done
+    expect(store.locks()).toEqual([])
+    expect(existsSync(marker)).toBe(false)
+    await sleep(delayMs + 2_000)
+
+    // #then
+    expect(existsSync(marker)).toBe(false)
   }, 90_000)
 
   it('stops the server of a run cancelled mid-turn', async () => {
