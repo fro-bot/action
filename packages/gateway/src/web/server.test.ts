@@ -39,8 +39,8 @@ import {makeDirectIngressPolicy, makeTrustedProxyIngressPolicy} from './ingress/
 import {unsafeResolvedClientAddressForTest} from './ingress/resolve-client.js'
 import {parseTrustedProxyAddress} from './ingress/trusted-proxy-address.js'
 import {EXPECTED_OPERATOR_ROUTES} from './operator-route-smoke.js'
-import {isPrivilegedRoute, isPublicCrossSiteRoute, isPublicRoute} from './operator-route.js'
-import {buildOperatorApp, createOperatorServer} from './server.js'
+import {isPrivilegedRoute, isPublicCrossSiteRoute, isPublicRoute, registerOperatorRoute} from './operator-route.js'
+import {buildOperatorApp, createOperatorServer, OPERATOR_MAX_BODY_BYTES} from './server.js'
 import {createRunObservationManager} from './sse/manager.js'
 
 /**
@@ -2865,5 +2865,232 @@ describe('GET /operator/session — push health through buildOperatorApp', () =>
     // #then
     expect(res.status).toBe(401)
     expect(await res.text()).not.toContain('degraded')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Default Cache-Control for the operator surface
+// ---------------------------------------------------------------------------
+
+describe('buildOperatorApp — operator responses default to Cache-Control: no-store, private', () => {
+  const ORIGIN = 'https://operator.example.com'
+  const DEFAULT_CACHE_CONTROL = 'no-store, private'
+
+  /** The fully wired app with one authorized run and a live session for the allowlisted operator. */
+  async function buildAuthedApp(overrides?: Partial<OperatorServerDeps>) {
+    const sessionStore = await createTestSessionStore()
+    const sessionId = await mintTestSession(sessionStore, {githubUserId: 42, login: 'octocat'})
+    const app = buildOperatorApp(
+      {
+        ...makeFullPrivilegedDeps(sessionStore),
+        runIndex: {...makeStubRunIndex(), lookup: async () => ({repo: 'acme/widget', surface: 'github' as const})},
+        bindingsLookup: {getBindingByRepo: async () => ({success: true, data: {databaseId: 42, nodeId: 'R_1'}})},
+        ...overrides,
+      },
+      makeStubConfig({publicOrigin: ORIGIN, githubOAuth: makeStubGitHubOAuthConfig()}),
+    )
+    const get = async (path: string): Promise<Response> =>
+      app.fetch(
+        new Request(`http://127.0.0.1${path}`, {
+          headers: {cookie: `${SESSION_COOKIE_NAME}=${sessionId}`, origin: ORIGIN},
+        }),
+      )
+    return {app, get}
+  }
+
+  it('sets the default on the pending approvals listing', async () => {
+    // #given
+    const {get} = await buildAuthedApp()
+
+    // #when
+    const res = await get('/operator/runs/run-1/approvals')
+
+    // #then
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({approvals: []})
+    expect(res.headers.get('cache-control')).toBe(DEFAULT_CACHE_CONTROL)
+  })
+
+  it('sets the default on the push subscription listing', async () => {
+    // #given
+    const {get} = await buildAuthedApp()
+
+    // #when
+    const res = await get('/operator/push/subscriptions')
+
+    // #then
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({subscriptions: []})
+    expect(res.headers.get('cache-control')).toBe(DEFAULT_CACHE_CONTROL)
+  })
+
+  it('sets the default on an OAuth start redirect', async () => {
+    // #given
+    const {get} = await buildAuthedApp()
+
+    // #when
+    const res = await get('/operator/auth/github/start')
+
+    // #then
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).not.toBeNull()
+    expect(res.headers.get('cache-control')).toBe(DEFAULT_CACHE_CONTROL)
+  })
+
+  it('sets the default on a guard rejection', async () => {
+    // #given
+    const {app} = await buildAuthedApp()
+
+    // #when — no session cookie
+    const res = await app.fetch(new Request('http://127.0.0.1/operator/repos', {headers: {origin: ORIGIN}}))
+
+    // #then
+    expect(res.status).toBe(401)
+    expect(res.headers.get('cache-control')).toBe(DEFAULT_CACHE_CONTROL)
+  })
+
+  it('sets the default on the not-found response for an unknown operator path', async () => {
+    // #given
+    const {get} = await buildAuthedApp()
+
+    // #when
+    const res = await get('/operator/does-not-exist')
+
+    // #then
+    expect(res.status).toBe(404)
+    expect(res.headers.get('cache-control')).toBe(DEFAULT_CACHE_CONTROL)
+  })
+
+  it('sets the default on the drain-gate rejection', async () => {
+    // #given
+    const {get} = await buildAuthedApp({isShuttingDown: () => true})
+
+    // #when
+    const res = await get('/operator/repos')
+
+    // #then
+    expect(res.status).toBe(503)
+    expect(res.headers.get('cache-control')).toBe(DEFAULT_CACHE_CONTROL)
+  })
+
+  it('sets the default on the body-limit rejection', async () => {
+    // #given
+    const {app} = await buildAuthedApp()
+    const body = 'x'.repeat(OPERATOR_MAX_BODY_BYTES + 1)
+
+    // #when
+    const res = await app.fetch(
+      new Request('http://127.0.0.1/operator/runs', {
+        method: 'POST',
+        headers: {'content-length': String(body.length)},
+        body,
+      }),
+    )
+
+    // #then
+    expect(res.status).toBe(413)
+    expect(res.headers.get('cache-control')).toBe(DEFAULT_CACHE_CONTROL)
+  })
+
+  it('sets the default on the forwarded-header rejection', async () => {
+    // #given
+    const {app} = await buildAuthedApp()
+
+    // #when — an untrusted peer supplies a forwarded host
+    const res = await app.fetch(
+      new Request('http://127.0.0.1/operator/repos', {headers: {'x-forwarded-host': 'operator.example.com'}}),
+    )
+
+    // #then
+    expect(res.status).toBe(400)
+    expect(res.headers.get('cache-control')).toBe(DEFAULT_CACHE_CONTROL)
+  })
+
+  it('sets the default on the error response when a handler throws', async () => {
+    // #given — a privileged route on the assembled app whose handler throws
+    const {app, get} = await buildAuthedApp()
+    registerOperatorRoute(app, 'GET', '/operator/test-throws', () => {
+      throw new Error('boom')
+    })
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    try {
+      // #when
+      const res = await get('/operator/test-throws')
+
+      // #then
+      expect(res.status).toBe(500)
+      expect(res.headers.get('cache-control')).toBe(DEFAULT_CACHE_CONTROL)
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it("keeps a route's own Cache-Control", async () => {
+    // #given — a privileged route on the assembled app that sets a different value
+    const {app, get} = await buildAuthedApp()
+    registerOperatorRoute(app, 'GET', '/operator/test-own-cache-control', c => {
+      c.header('Cache-Control', 'private, max-age=60')
+      return c.json({ok: true})
+    })
+
+    // #when
+    const res = await get('/operator/test-own-cache-control')
+
+    // #then
+    expect(res.status).toBe(200)
+    expect(res.headers.get('cache-control')).toBe('private, max-age=60')
+  })
+
+  it("leaves the run stream's Cache-Control unchanged and does not wait for the stream to end", async () => {
+    // #given
+    const {get} = await buildAuthedApp()
+
+    // #when — the stream stays open, so a buffering middleware would never return here
+    const res = await get('/operator/runs/run-1/stream')
+    const stream = openStream(res)
+
+    try {
+      // #then
+      expect(res.status).toBe(200)
+      expect(res.headers.get('content-type')).toBe('text/event-stream')
+      expect(res.headers.get('cache-control')).toBe('no-cache')
+      const {text, done} = await stream.readToEnd(150)
+      expect(eventNames(text)).toEqual(['ready'])
+      expect(done).toBe(false)
+    } finally {
+      await stream.cancel()
+    }
+  })
+
+  it.each([
+    ['the health check', {}, 200],
+    ['the health check while draining', {isShuttingDown: () => true}, 503],
+  ] as const)('adds no Cache-Control to %s', async (_name, overrides, status) => {
+    // #given — a real listener, since the health route resolves the socket address
+    const {port, close} = await startRealOperatorServer(makeStubDeps(overrides))
+
+    try {
+      // #when
+      const res = await fetch(`http://127.0.0.1:${port}/operator/health`)
+
+      // #then
+      expect(res.status).toBe(status)
+      expect(res.headers.get('cache-control')).toBeNull()
+    } finally {
+      await close()
+    }
+  })
+
+  it('adds no Cache-Control to a path outside the operator surface', async () => {
+    // #given
+    const {get} = await buildAuthedApp()
+
+    // #when
+    const res = await get('/not-operator')
+
+    // #then
+    expect(res.status).toBe(404)
+    expect(res.headers.get('cache-control')).toBeNull()
   })
 })
